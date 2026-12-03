@@ -1,5 +1,8 @@
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <expected>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -26,6 +29,9 @@ Status DatabaseEngine::MakeRoomForWrite(std::unique_lock<std::mutex>& lock, bool
     bool allow_delay = !force;
     while (true) {
         const std::size_t level0_files = versions_->current_raw()->files(0).size();
+        if (closing_) {
+            return std::unexpected(Error::Aborted("the database is closing"));
+        }
         if (sticky_error_.has_value()) {
             return StickyError();
         }
@@ -42,11 +48,12 @@ Status DatabaseEngine::MakeRoomForWrite(std::unique_lock<std::mutex>& lock, bool
             write_buffers_.mutable_table().memory_usage() <= policy_.memtable_size_threshold) {
             return {};
         }
-        if (write_buffers_.has_immutable() || level0_files >= WriteStallLevel0FileCountThreshold) {
+        if (write_buffers_.is_immutable_queue_full() ||
+            level0_files >= WriteStallLevel0FileCountThreshold) {
             background_finished_.wait(lock);
             continue;
         }
-        const Status switched = SwitchMemTable();
+        const Status switched = SwitchMemTable(lock);
         if (!switched.has_value()) {
             return switched;
         }
@@ -54,21 +61,34 @@ Status DatabaseEngine::MakeRoomForWrite(std::unique_lock<std::mutex>& lock, bool
     }
 }
 
-Status DatabaseEngine::SwitchMemTable() {
-    Result<PreparedRotation> prepared = PrepareRotation();
+Status DatabaseEngine::SwitchMemTable(std::unique_lock<std::mutex>& lock) {
+    const std::uint64_t number = versions_->NewFileNumber();
+    const std::filesystem::path path = LogFileName(directory_, number);
+    lock.unlock();
+    Result<PreparedRotation> prepared;
+    try {
+        prepared = PrepareRotation(number, path);
+    } catch (...) {
+        lock.lock();
+        throw;
+    }
+    lock.lock();
     if (!prepared.has_value()) {
         return std::unexpected(std::move(prepared).error());
     }
-    CloseOldLogForRotation();
+    if (sticky_error_.has_value()) {
+        return StickyError();
+    }
+    CloseOldLogForRotation(lock);
     write_buffers_.InstallRotation(std::move(prepared->log), prepared->log_number,
                                    std::move(prepared->memtable));
+    InstallSuperVersion(std::move(prepared->super_version));
     MaybeScheduleBackgroundWork();
     return {};
 }
 
-Result<DatabaseEngine::PreparedRotation> DatabaseEngine::PrepareRotation() {
-    const std::uint64_t number = versions_->NewFileNumber();
-    const std::filesystem::path path = LogFileName(directory_, number);
+Result<DatabaseEngine::PreparedRotation> DatabaseEngine::PrepareRotation(
+    std::uint64_t number, const std::filesystem::path& path) {
     Result<std::unique_ptr<WritableFile>> file = file_system_.get()->OpenWritable(path);
     if (!file.has_value()) {
         return std::unexpected(std::move(file).error());
@@ -77,6 +97,7 @@ Result<DatabaseEngine::PreparedRotation> DatabaseEngine::PrepareRotation() {
     // The file number and on-disk name may already have been reserved/created.
     auto new_log = std::make_unique<WalWriter>(std::move(*file));
     auto new_memtable = std::make_shared<MemTable>(comparator_.user_comparator());
+    auto next_super_version = AllocateSuperVersion();
     if (policy_.sync_wal_creation) {
         // The flush of the old memtable makes this the oldest log that recovery
         // replays, so its directory entry is durable before it takes writes.
@@ -85,19 +106,27 @@ Result<DatabaseEngine::PreparedRotation> DatabaseEngine::PrepareRotation() {
             return std::unexpected(synced.error());
         }
     }
-    PreparedRotation prepared{
-        .log = std::move(new_log), .memtable = std::move(new_memtable), .log_number = number};
+    PreparedRotation prepared{.log = std::move(new_log),
+                              .memtable = std::move(new_memtable),
+                              .super_version = std::move(next_super_version),
+                              .log_number = number};
     return prepared;
 }
 
-void DatabaseEngine::CloseOldLogForRotation() {
+void DatabaseEngine::CloseOldLogForRotation(std::unique_lock<std::mutex>& lock) {
+    // Only the queue leader rotates or writes the active log, so it stays alive
+    // while unlocked.
+    WalWriter& old_log = write_buffers_.log();
+    lock.unlock();
     Status closed;
     try {
-        closed = write_buffers_.log().Close();
+        closed = old_log.Close();
     } catch (...) {
+        lock.lock();
         RecordException("old WAL close threw during rotation");
         throw;
     }
+    lock.lock();
     if (!closed.has_value()) {
         RecordStickyError(closed.error());
     }
@@ -135,6 +164,9 @@ Status DatabaseEngine::CommitWrite(std::unique_lock<std::mutex>& lock, EncodedWr
 
 Status DatabaseEngine::FlushMemTable() {
     std::unique_lock lock(mutex_);
+    if (closing_) {
+        return std::unexpected(Error::Aborted("the database is closing"));
+    }
     auto prepare = [this](std::unique_lock<std::mutex>& owned_lock, bool force) {
         return MakeRoomForWrite(owned_lock, force);
     };
@@ -142,13 +174,16 @@ Status DatabaseEngine::FlushMemTable() {
     if (!forced.has_value()) {
         return forced;
     }
-    // The forced switch made the immutable memtable, and the lock stayed held.
-    const std::shared_ptr<const MemTable> flushing = write_buffers_.immutable_owner();
+    // The forced switch pushed the old mutable to the back of the FIFO queue.
+    const std::shared_ptr<const MemTable> flushing = write_buffers_.newest_immutable_owner();
     background_finished_.wait(lock, [&] {
-        return write_buffers_.immutable_owner() != flushing || sticky_error_.has_value();
+        return !write_buffers_.ContainsImmutable(flushing) || closing_ || sticky_error_.has_value();
     });
     if (sticky_error_.has_value()) {
         return StickyError();
+    }
+    if (closing_ && write_buffers_.ContainsImmutable(flushing)) {
+        return std::unexpected(Error::Aborted("the database is closing"));
     }
     return {};
 }

@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "format/internal_key.h"
@@ -100,20 +101,23 @@ private:
     std::uint64_t cache_id_;
 };
 
-// Keeps a data block alive: through its cache handle, or by owning it.
+// Keeps a data block alive: through its cache handle, or by owning it inline.
 class Table::BlockReference final {
 public:
-    explicit BlockReference(BlockCache::Handle handle) noexcept : handle_(std::move(handle)) {}
-    explicit BlockReference(std::unique_ptr<const Block> block) noexcept
-        : owned_(std::move(block)) {}
+    explicit BlockReference(BlockCache::Handle handle) noexcept
+        : storage_(std::in_place_type<BlockCache::Handle>, std::move(handle)) {}
+    explicit BlockReference(Block block) noexcept
+        : storage_(std::in_place_type<Block>, std::move(block)) {}
 
     [[nodiscard]] const Block& block() const noexcept {
-        return handle_.has_value() ? handle_->value() : *owned_;
+        if (const auto* handle = std::get_if<BlockCache::Handle>(&storage_)) {
+            return handle->value();
+        }
+        return std::get<Block>(storage_);
     }
 
 private:
-    std::optional<BlockCache::Handle> handle_;
-    std::unique_ptr<const Block> owned_;
+    std::variant<BlockCache::Handle, Block> storage_;
 };
 
 // Reads a table, which must outlive the iterator. A new iterator is not

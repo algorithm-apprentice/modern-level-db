@@ -7,6 +7,8 @@
 #include <source_location>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 
 #include "base/result_internal.h"
 
@@ -24,6 +26,14 @@ void ExpectErrorContext(const Error& error, ErrorCode code, std::string_view mes
 }
 
 TEST(ResultTest, DefaultStatusIsSuccessful) {
+    static_assert(sizeof(Error) == sizeof(void*));
+    static_assert(sizeof(Status) <= 2 * sizeof(void*));
+    static_assert(std::is_nothrow_copy_constructible_v<Error>);
+    static_assert(std::is_nothrow_copy_assignable_v<Error>);
+    static_assert(std::is_nothrow_move_constructible_v<Error>);
+    static_assert(std::is_nothrow_move_assignable_v<Error>);
+    static_assert(std::is_nothrow_destructible_v<Error>);
+
     const Status status;
 
     EXPECT_TRUE(status.has_value());
@@ -57,6 +67,44 @@ TEST(ResultTest, FormatsEmptyAndUnsupportedErrors) {
     EXPECT_EQ(empty.ToString(), "io");
     EXPECT_EQ(unsupported.code(), ErrorCode::NotSupported);
     EXPECT_EQ(unsupported.ToString(), "not_supported: direct I/O");
+}
+
+TEST(ResultTest, SupportsCopyMoveSelfAssignmentMovedFromInspectionAndFallback) {
+    Error original = Error::Io("disk error");
+    Error copied = original;
+    EXPECT_EQ(copied.code(), ErrorCode::Io);
+    EXPECT_EQ(copied.message(), "disk error");
+
+    // Self-copy and self-move leave the Error intact.
+    const Error& self_ref = copied;
+    copied = self_ref;
+    EXPECT_EQ(copied.message(), "disk error");
+    Error* self_ptr = &copied;
+    copied = std::move(*self_ptr);
+    EXPECT_EQ(copied.message(), "disk error");
+
+    // Move-construct and move-assign leave the moved-from Error safely inspectable.
+    Error moved(std::move(original));
+    EXPECT_EQ(moved.code(), ErrorCode::Io);
+    EXPECT_EQ(moved.message(), "disk error");
+    EXPECT_EQ(original.code(), ErrorCode::Aborted);
+    EXPECT_TRUE(original.message().empty());
+    EXPECT_EQ(original.ToString(), "aborted");
+
+    // Copying and assigning from a moved-from Error and from the terminal fallback.
+    Error copy_of_moved(original);
+    EXPECT_EQ(copy_of_moved.code(), ErrorCode::Aborted);
+    copy_of_moved = moved;
+    EXPECT_EQ(copy_of_moved.message(), "disk error");
+    moved = std::move(copy_of_moved);
+    EXPECT_EQ(moved.message(), "disk error");
+
+    const Error fallback = detail::MakeTerminalFallbackError();
+    EXPECT_EQ(fallback.code(), ErrorCode::Aborted);
+    EXPECT_FALSE(fallback.message().empty());
+    EXPECT_NE(fallback.ToString().find("allocation failure"), std::string::npos);
+    const Error fallback_copy = fallback;
+    EXPECT_EQ(fallback_copy.message(), fallback.message());
 }
 
 TEST(ResultTest, FactoryMessagesKeepLiteralNamesRawBytesAndOriginalLocations) {
@@ -148,10 +196,8 @@ TEST(ResultInternalTest, StickyContextAndReturnedOwnersRemainIndependent) {
     const Status first = RememberFirstError(retained, std::unexpected(winning));
     ASSERT_FALSE(first.has_value());
     ASSERT_TRUE(retained.has_value());
-    const char* const retained_address = retained->message().data();
     ExpectErrorContext(*retained, ErrorCode::Busy, message, location);
     ExpectErrorContext(first.error(), ErrorCode::Busy, message, location);
-    EXPECT_NE(first.error().message().data(), retained_address);
     Status later_success = RememberFirstError(retained, {});
     ASSERT_FALSE(later_success.has_value());
     const Status later_failure =
@@ -159,9 +205,6 @@ TEST(ResultInternalTest, StickyContextAndReturnedOwnersRemainIndependent) {
     ASSERT_FALSE(later_failure.has_value());
     ExpectErrorContext(later_success.error(), ErrorCode::Busy, message, location);
     ExpectErrorContext(later_failure.error(), ErrorCode::Busy, message, location);
-    EXPECT_EQ(retained->message().data(), retained_address);
-    EXPECT_NE(later_success.error().message().data(), retained_address);
-    EXPECT_NE(later_failure.error().message().data(), retained_address);
 
     later_success.error() = Error::Aborted("replace one returned owner");
 
@@ -196,8 +239,6 @@ TEST(ResultInternalTest, TerminalErrorKeepsTheFirstContextAndIndependentSnapshot
     auto snapshot = failure.Snapshot();
     ASSERT_TRUE(snapshot.has_value());
     ExpectErrorContext(*snapshot, ErrorCode::Io, message, location);
-    const Error& retained = *failure;
-    EXPECT_NE(snapshot->message().data(), retained.message().data());
     *snapshot = Error::Aborted("replace the observer's copy");
     ExpectErrorContext(*failure, ErrorCode::Io, message, location);
     ExpectErrorContext(first, ErrorCode::Io, message, location);

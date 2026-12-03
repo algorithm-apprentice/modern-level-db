@@ -14,8 +14,6 @@
 
 namespace modern_leveldb {
 
-class WriteBufferState;
-
 enum class MemTableLookupKind {
     Missing,
     Value,
@@ -91,8 +89,9 @@ public:
         const MemTable* table_ = nullptr;
     };
 
-    // The caller externally synchronizes pin creation and destruction.
+    // The caller externally synchronizes pin creation, observation, and destruction.
     [[nodiscard]] ReadPin PinRead() const noexcept { return ReadPin(*this); }
+    [[nodiscard]] bool has_read_pins() const noexcept { return read_pins_ != 0; }
 
     class Iterator final {
     public:
@@ -119,8 +118,6 @@ public:
     };
 
 private:
-    friend class WriteBufferState;
-
     EntryComparator entry_comparator_;
     Arena arena_;
     Table table_;

@@ -384,7 +384,8 @@ Result<Table::BlockReference> Table::ReadDataBlock(BlockHandle handle,
     std::array<std::byte, 2 * sizeof(std::uint64_t)> cache_key{};
     if (block_cache_ != nullptr) {
         cache_key = BlockCacheKey(cache_id_, handle.offset);
-        std::optional<BlockCache::Handle> cached = block_cache_->Lookup(cache_key);
+        std::optional<BlockCache::Handle> cached =
+            block_cache_->LookupFixed(BlockCache::FixedKey(cache_key));
         if (cached.has_value()) {
             return BlockReference(std::move(*cached));
         }
@@ -397,13 +398,13 @@ Result<Table::BlockReference> Table::ReadDataBlock(BlockHandle handle,
     if (block->empty()) {
         return std::unexpected(Error::Corruption("table data block is empty"));
     }
-    auto owned = std::make_unique<const Block>(std::move(*block));
-    if (CanCacheDataBlock(block_cache_, options, *owned)) {
-        const std::size_t charge = owned->size();
-        return BlockReference(
-            TakeTrusted(block_cache_->Insert(cache_key, std::move(owned), charge)));
+    if (CanCacheDataBlock(block_cache_, options, *block)) {
+        const std::size_t charge = block->size();
+        auto owned = std::make_unique<const Block>(std::move(*block));
+        return BlockReference(TakeTrusted(
+            block_cache_->InsertFixed(BlockCache::FixedKey(cache_key), std::move(owned), charge)));
     }
-    return BlockReference(std::move(owned));
+    return BlockReference(std::move(*block));
 }
 
 // GCOVR_EXCL_START: GCC emits duplicate constructor ABI clones

@@ -71,6 +71,8 @@ void DatabaseEngineOptions::Sanitize() noexcept {
     constexpr std::uint64_t MaxTargetFileSize = std::uint64_t{1} << 30U;
     constexpr std::size_t MinTableBlockSize = std::size_t{1} << 10U;
     constexpr std::size_t MaxTableBlockSize = std::size_t{4} << 20U;
+    constexpr std::size_t MinWriteBufferNumber = 2;
+    constexpr std::size_t MaxWriteBufferNumber = 64;
 
     max_open_files = std::clamp(max_open_files, MinOpenFiles, MaxOpenFiles);
     memtable_size_threshold =
@@ -78,6 +80,8 @@ void DatabaseEngineOptions::Sanitize() noexcept {
     max_file_size = std::clamp(max_file_size, MinTargetFileSize, MaxTargetFileSize);
     table_options.block_size =
         std::clamp(table_options.block_size, MinTableBlockSize, MaxTableBlockSize);
+    max_write_buffer_number =
+        std::clamp(max_write_buffer_number, MinWriteBufferNumber, MaxWriteBufferNumber);
 }
 
 Result<std::unique_ptr<DatabaseEngine>> DatabaseEngine::Open(DatabaseEngineOptions options,
@@ -105,26 +109,77 @@ DatabaseEngine::DatabaseEngine(PrivateTag, const DatabaseEngineOptions& options,
               .max_file_size = options.max_file_size,
               .sync_wal_creation = options.sync_wal_creation,
               .table_options = options.table_options},  // GCOVR_EXCL_LINE: GCC constructor clone
+      shared_executor_(options.executor != nullptr),
       directory_(std::move(directory)),
       comparator_(*options.comparator),
       table_cache_(*file_system_.get(), directory_, comparator_,
                    ReadTableOptions(options, block_cache_.get()),
                    options.max_open_files - ReservedNonTableFileCount, options.reuse_table_readers),
-      executor_(PrepareExecutor(options)) {}
+      write_buffers_(options.max_write_buffer_number),
+      flush_executor_(PrepareExecutor(options)),
+      compaction_executor_(PrepareExecutor(options)) {}
 
 DatabaseEngine::~DatabaseEngine() {
+    try {
+        static_cast<void>(Close());
+    } catch (...) {
+        // Destructors cannot report close failures; continue releasing resources.
+    }
+    const std::lock_guard lock(mutex_);
+    super_versions_.Shutdown();
+}
+
+Status DatabaseEngine::Close() {
     std::unique_lock lock(mutex_);
     closing_ = true;
-    // No write can use the log any longer. Destruction has no caller to receive
-    // a close error; resource release is not a data-durability acknowledgment.
-    if (write_buffers_.has_log()) {
+    stop_compaction_.store(true, std::memory_order_release);
+    background_finished_.notify_all();
+    Status close_status;
+    if (!log_closed_ && write_buffers_.has_log()) {
+        log_closed_ = true;
         try {
-            static_cast<void>(write_buffers_.log().Close());
+            close_status = write_buffers_.log().Close();
         } catch (...) {
-            // Destructors cannot report close failures; continue releasing resources.
+            background_finished_.wait(lock, [this] { return !HasScheduledBackgroundWork(); });
+            super_versions_.SweepIdle();
+            throw;
         }
     }
-    background_finished_.wait(lock, [this] { return !background_scheduled_; });
+    background_finished_.wait(lock, [this] { return !HasScheduledBackgroundWork(); });
+    super_versions_.SweepIdle();
+    if (sticky_error_.has_value()) {
+        return StickyError();
+    }
+    return close_status;
+}
+
+std::unique_ptr<SuperVersion> DatabaseEngine::AllocateSuperVersion() const {
+    auto sv = std::make_unique<SuperVersion>();
+    sv->ReserveImmutables(write_buffers_.max_immutables());
+    return sv;
+}
+
+void DatabaseEngine::InstallSuperVersion(std::unique_ptr<SuperVersion> storage) noexcept {
+    storage->mutable_memtable = write_buffers_.mutable_owner();
+    const std::size_t count = write_buffers_.immutable_count();
+    if (count <= SuperVersion::InlineImmutableCapacity) {
+        storage->inline_immutable_count = count;
+        std::size_t out = 0;
+        for (std::size_t i = count; i-- > 0;) {
+            const std::shared_ptr<const MemTable>& imm = write_buffers_.immutable_at(i).memtable;
+            storage->inline_immutables[out] = imm;
+            storage->inline_immutable_ptrs[out] = imm.get();
+            ++out;
+        }
+    } else {
+        for (std::size_t i = count; i-- > 0;) {
+            const std::shared_ptr<const MemTable>& imm = write_buffers_.immutable_at(i).memtable;
+            storage->overflow_immutables.push_back(imm);
+            storage->overflow_immutable_ptrs.push_back(imm.get());
+        }
+    }
+    storage->version = versions_->current();
+    super_versions_.Install(std::move(storage));
 }
 
 Status DatabaseEngine::Recover(const DatabaseEngineOptions& options) {
@@ -143,6 +198,7 @@ Status DatabaseEngine::Recover(const DatabaseEngineOptions& options) {
     versions_ = std::move(recovered->versions);
     write_buffers_.InstallRecovered(std::move(recovered->log), recovered->log_number,
                                     std::make_shared<MemTable>(comparator_.user_comparator()));
+    InstallSuperVersion(AllocateSuperVersion());
     RemoveObsoleteFiles(lock);
     // Only a task that cannot be scheduled records an error here.
     MaybeScheduleBackgroundWork();

@@ -1194,5 +1194,49 @@ TEST(TableReaderReuseStateTest, ConcurrentOpenEventsCannotUndoSaturation) {
     EXPECT_FALSE(state.enabled(Capacity));
 }
 
+TEST(TableReaderReuseStateTest, ExplicitEvictionsReturnCapacityWithoutReopeningClosedShards) {
+    table_cache_detail::ReuseShard state;
+    constexpr std::size_t Capacity = 3;
+    // Evicting when opens == 0 is a no-op and never underflows.
+    state.RecordEvict(Capacity);
+    EXPECT_EQ(state.opens.load(), 0U);
+
+    for (int cycle = 0; cycle < 20; ++cycle) {
+        state.RecordOpen(Capacity);
+        EXPECT_TRUE(state.enabled(Capacity));
+        state.RecordEvict(Capacity);
+        EXPECT_TRUE(state.enabled(Capacity));
+        EXPECT_EQ(state.opens.load(), 0U);
+    }
+
+    // Concurrent opens and evictions under capacity pressure exercise the CAS retry loop.
+    {
+        table_cache_detail::ReuseShard contended;
+        constexpr std::size_t HighCapacity = 10000;
+        std::barrier start(4);
+        std::vector<std::jthread> workers;
+        for (int worker = 0; worker < 4; ++worker) {
+            workers.emplace_back([&] {
+                start.arrive_and_wait();
+                for (int i = 0; i < 500; ++i) {
+                    contended.RecordOpen(HighCapacity);
+                    contended.RecordEvict(HighCapacity);
+                }
+            });
+        }
+        workers.clear();
+        EXPECT_TRUE(contended.enabled(HighCapacity));
+    }
+
+    // Once genuine capacity pressure closes the gate, later evictions cannot reopen it.
+    for (std::size_t i = 0; i <= Capacity; ++i) {
+        state.RecordOpen(Capacity);
+    }
+    EXPECT_FALSE(state.enabled(Capacity));
+    state.RecordEvict(Capacity);
+    EXPECT_FALSE(state.enabled(Capacity));
+    EXPECT_EQ(state.opens.load(), Capacity + 1);
+}
+
 }  // namespace
 }  // namespace modern_leveldb

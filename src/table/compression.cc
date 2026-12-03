@@ -26,7 +26,61 @@ DecodedBlockBytes::DecodedBlockBytes(DecodedBlockBytes&& other) noexcept
     : data(std::move(other.data)), size(std::exchange(other.size, 0)) {}
 // GCOVR_EXCL_STOP
 
+ZstdCompressionContext::ZstdCompressionContext(ZstdCompressionContext&& other) noexcept
+    : context_(std::exchange(other.context_, nullptr)) {}
+
+ZstdCompressionContext& ZstdCompressionContext::operator=(ZstdCompressionContext&& other) noexcept {
+    if (this != &other) {
+        Reset();
+        context_ = std::exchange(other.context_, nullptr);
+    }
+    return *this;
+}
+
+ZstdCompressionContext::~ZstdCompressionContext() { Reset(); }
+
+void* ZstdCompressionContext::Acquire() noexcept {
+    if (context_ == nullptr) {
+        context_ = ZSTD_createCCtx();
+    }
+    return context_;
+}
+
+void ZstdCompressionContext::Reset() noexcept {
+    if (context_ != nullptr) {
+        static_cast<void>(ZSTD_freeCCtx(static_cast<ZSTD_CCtx*>(context_)));
+        context_ = nullptr;
+    }
+}
+
 namespace {
+
+class ZstdDecompressionContext final {
+public:
+    ZstdDecompressionContext() noexcept = default;
+    ZstdDecompressionContext(const ZstdDecompressionContext&) = delete;
+    ZstdDecompressionContext& operator=(const ZstdDecompressionContext&) = delete;
+    ~ZstdDecompressionContext() {
+        if (context_ != nullptr) {
+            static_cast<void>(ZSTD_freeDCtx(context_));
+        }
+    }
+
+    [[nodiscard]] ZSTD_DCtx* Acquire() noexcept {
+        if (context_ == nullptr) {
+            context_ = ZSTD_createDCtx();
+        }
+        return context_;
+    }
+
+private:
+    ZSTD_DCtx* context_ = nullptr;
+};
+
+ZSTD_DCtx* ThreadLocalZstdDCtx() noexcept {
+    thread_local ZstdDecompressionContext context;
+    return context.Acquire();
+}
 
 constexpr std::size_t MaxBlockSize = std::numeric_limits<std::uint32_t>::max();
 constexpr std::size_t MaxDecodedSize = std::min(MaxBlockSize, std::vector<std::byte>{}.max_size());
@@ -53,14 +107,20 @@ bool CompressSnappyBlock(ByteView raw, std::vector<std::byte>& scratch) {
     return true;
 }
 
-bool CompressZstdBlock(ByteView raw, int zstd_level, std::vector<std::byte>& scratch) {
+bool CompressZstdBlock(ByteView raw, int zstd_level, std::vector<std::byte>& scratch,
+                       ZstdCompressionContext* zstd_context) {
     const std::size_t bound = ZSTD_compressBound(raw.size());
     if (ZSTD_isError(bound) != 0U || !PrepareOutput(bound, scratch)) {
         scratch.clear();
         return false;
     }
+    ZSTD_CCtx* const context =
+        zstd_context != nullptr ? static_cast<ZSTD_CCtx*>(zstd_context->Acquire()) : nullptr;
     const std::size_t compressed_size =
-        ZSTD_compress(scratch.data(), scratch.size(), raw.data(), raw.size(), zstd_level);
+        context != nullptr ? ZSTD_compressCCtx(context, scratch.data(), scratch.size(), raw.data(),
+                                               raw.size(), zstd_level)
+                           : ZSTD_compress(scratch.data(), scratch.size(), raw.data(), raw.size(),
+                                           zstd_level);
     if (ZSTD_isError(compressed_size) != 0U) {
         scratch.clear();
         return false;
@@ -101,7 +161,11 @@ Result<DecodedBlockBytes> DecompressZstdBlock(ByteView stored) {
     }
     const auto size = static_cast<std::size_t>(declared);
     auto output = std::make_unique_for_overwrite<std::byte[]>(size);
-    const std::size_t actual = ZSTD_decompress(output.get(), size, stored.data(), stored.size());
+    ZSTD_DCtx* const context = ThreadLocalZstdDCtx();
+    const std::size_t actual =
+        context != nullptr
+            ? ZSTD_decompressDCtx(context, output.get(), size, stored.data(), stored.size())
+            : ZSTD_decompress(output.get(), size, stored.data(), stored.size());
     if (ZSTD_isError(actual) != 0U || actual != size) {
         return std::unexpected(CorruptCompression("compressed Zstd block has invalid contents"));
     }
@@ -125,7 +189,7 @@ Status ValidateCompressionOptions(BlockCompression type, int zstd_level) {
 }
 
 bool TryCompressBlock(ByteView raw, BlockCompression requested, int zstd_level,
-                      std::vector<std::byte>& scratch) {
+                      std::vector<std::byte>& scratch, ZstdCompressionContext* zstd_context) {
     scratch.clear();
     if (raw.empty()) {
         return false;
@@ -140,7 +204,7 @@ bool TryCompressBlock(ByteView raw, BlockCompression requested, int zstd_level,
             }
             break;
         case BlockCompression::Zstd:
-            if (!CompressZstdBlock(raw, zstd_level, scratch)) {
+            if (!CompressZstdBlock(raw, zstd_level, scratch, zstd_context)) {
                 return false;
             }
             break;

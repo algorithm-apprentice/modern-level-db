@@ -361,7 +361,7 @@ struct VersionSet::ManifestRecovery {
     void PublishRecoveredCounters(VersionSet& set, std::uint64_t selected_number) {
         set.manifest_file_number_ = std::max(next_file.value(), selected_number + 1);
         set.next_file_number_ = set.manifest_file_number_ + 1;
-        set.last_sequence_ = last_sequence.value();
+        set.last_sequence_.store(last_sequence.value(), std::memory_order_relaxed);
         set.log_number_ = log_number.value();
         set.prev_log_number_ = prev_log_number;
     }
@@ -438,6 +438,20 @@ Status VersionSet::LogAndApply(VersionEdit edit) {
 }
 
 Status VersionSet::LogAndApply(VersionEdit edit, std::unique_lock<std::mutex>& lock) {
+    manifest_written_.wait(lock, [this] { return !manifest_writing_; });
+    struct ManifestWriteGuard {
+        bool& writing;
+        std::optional<std::uint64_t>& pending_manifest;
+        std::condition_variable& finished;
+        ~ManifestWriteGuard() {
+            writing = false;
+            pending_manifest.reset();
+            finished.notify_one();
+        }
+    };
+    manifest_writing_ = true;
+    const ManifestWriteGuard guard{manifest_writing_, pending_manifest_number_, manifest_written_};
+
     if (failure_.has_value()) {
         return std::unexpected(*failure_);
     }
@@ -453,25 +467,39 @@ Status VersionSet::ApplyPrepared(VersionEdit edit, Version version,
                                  std::unique_lock<std::mutex>* lock) {
     const std::uint64_t log_number = edit.log_number().value_or(log_number_);
     const std::uint64_t prev_log_number = edit.prev_log_number().value_or(prev_log_number_);
+    const bool rotating = manifest_ != nullptr && max_manifest_file_size_ > 0 &&
+                          manifest_file_size_ >= max_manifest_file_size_ &&
+                          next_file_number_ < FileNumberLimit;
+    const bool needs_new_manifest = manifest_ == nullptr || rotating;
+    const std::uint64_t target_manifest_number =
+        rotating ? NewFileNumber() : manifest_file_number_;
+    if (needs_new_manifest && lock != nullptr) {
+        pending_manifest_number_ = target_manifest_number;
+    }
+
     PrepareRuntimeEditCounters(edit, log_number, prev_log_number);
     auto compact_pointers = std::make_unique<CompactPointers>(*compact_pointers_);
     ApplyCompactPointerEdits(edit, *compact_pointers);
     std::optional<std::vector<std::byte>> new_manifest_snapshot;
-    PrepareManifestSnapshot(new_manifest_snapshot);
+    PrepareManifestSnapshot(needs_new_manifest, new_manifest_snapshot);
     // Prepare ownership/capacity before I/O: after the durable edit succeeds,
     // publishing its topology must not need another allocation.
     auto candidate = std::make_shared<const Version>(std::move(version));
     ReserveInstall();
 
     const std::vector<std::byte> encoded_edit = edit.Encode();
-    Status written = WritePrepared(encoded_edit, new_manifest_snapshot, lock);
+    PreparedManifestWrite written_manifest;
+    Status written = WritePrepared(encoded_edit, new_manifest_snapshot, target_manifest_number,
+                                   written_manifest, lock);
     if (!written.has_value()) {
         failure_.Record(written.error());
         return written;
     }
     // Persist first, publish second. Readers keep the old Version during I/O;
     // an uncertain write failure must not authorize cleanup using the candidate.
-    PublishPreparedEdit(compact_pointers, candidate, log_number, prev_log_number);
+    std::unique_ptr<WalWriter> retired_manifest;
+    PublishPreparedEdit(compact_pointers, candidate, written_manifest, retired_manifest, log_number,
+                        prev_log_number);
     return {};
 }
 
@@ -480,12 +508,12 @@ void VersionSet::PrepareRuntimeEditCounters(VersionEdit& edit, std::uint64_t log
     edit.SetLogNumber(log_number);
     edit.SetPrevLogNumber(prev_log_number);
     static_cast<void>(edit.SetNextFileNumber(next_file_number_));
-    static_cast<void>(edit.SetLastSequence(last_sequence_));
+    static_cast<void>(edit.SetLastSequence(last_sequence_.load(std::memory_order_acquire)));
 }
 
 void VersionSet::PrepareManifestSnapshot(
-    std::optional<std::vector<std::byte>>& new_manifest_snapshot) const {
-    if (manifest_ == nullptr) {
+    bool needs_new_manifest, std::optional<std::vector<std::byte>>& new_manifest_snapshot) const {
+    if (needs_new_manifest) {
         new_manifest_snapshot =
             Snapshot(comparator_->user_comparator(), *compact_pointers_, *current_).Encode();
     }
@@ -493,10 +521,18 @@ void VersionSet::PrepareManifestSnapshot(
 
 void VersionSet::PublishPreparedEdit(std::unique_ptr<CompactPointers>& compact_pointers,
                                      std::shared_ptr<const Version>& candidate,
+                                     PreparedManifestWrite& written_manifest,
+                                     std::unique_ptr<WalWriter>& retired_manifest,
                                      std::uint64_t log_number,
                                      std::uint64_t prev_log_number) noexcept {
     // Even a noexcept vector move can allocate Debug iterator bookkeeping.
     compact_pointers_.swap(compact_pointers);
+    if (written_manifest.created != nullptr) {
+        retired_manifest = std::move(manifest_);
+        manifest_ = std::move(written_manifest.created);
+        manifest_file_number_ = written_manifest.manifest_number;
+    }
+    manifest_file_size_ = written_manifest.file_size;
     log_number_ = log_number;
     prev_log_number_ = prev_log_number;
     InstallPrepared(std::move(candidate));
@@ -504,11 +540,14 @@ void VersionSet::PublishPreparedEdit(std::unique_ptr<CompactPointers>& compact_p
 
 Status VersionSet::WritePrepared(ByteView encoded_edit,
                                  const std::optional<std::vector<std::byte>>& new_manifest_snapshot,
+                                 std::uint64_t target_manifest_number,
+                                 PreparedManifestWrite& written_manifest,
                                  std::unique_lock<std::mutex>* lock) {
     Status written;
     if (lock == nullptr) {
         try {
-            written = Write(encoded_edit, new_manifest_snapshot);
+            written = Write(encoded_edit, new_manifest_snapshot, target_manifest_number,
+                            written_manifest);
         } catch (...) {
             failure_.RecordException("metadata persistence stopped with an exception");
             throw;
@@ -516,7 +555,8 @@ Status VersionSet::WritePrepared(ByteView encoded_edit,
     } else {
         lock->unlock();
         try {
-            written = Write(encoded_edit, new_manifest_snapshot);
+            written = Write(encoded_edit, new_manifest_snapshot, target_manifest_number,
+                            written_manifest);
         } catch (...) {
             lock->lock();
             failure_.RecordException("metadata persistence stopped with an exception");
@@ -548,10 +588,13 @@ Status VersionSet::Validate(const VersionEdit& edit) const {
 }
 
 Status VersionSet::Write(ByteView encoded_edit,
-                         const std::optional<std::vector<std::byte>>& new_manifest_snapshot) {
+                         const std::optional<std::vector<std::byte>>& new_manifest_snapshot,
+                         std::uint64_t target_manifest_number,
+                         PreparedManifestWrite& written_manifest) {
     std::unique_ptr<WalWriter> created;
-    if (manifest_ == nullptr) {
-        Result<std::unique_ptr<WalWriter>> writer = CreateManifest(*new_manifest_snapshot);
+    if (new_manifest_snapshot.has_value()) {
+        Result<std::unique_ptr<WalWriter>> writer =
+            CreateManifest(target_manifest_number, *new_manifest_snapshot);
         if (!writer.has_value()) {
             return std::unexpected(std::move(writer).error());
         }
@@ -567,6 +610,8 @@ Status VersionSet::Write(ByteView encoded_edit,
         return synced;
     }
     if (created == nullptr) {
+        written_manifest.manifest_number = manifest_file_number_;
+        written_manifest.file_size = manifest_file_size_ + WalHeaderSize + encoded_edit.size();
         return {};
     }
     // Persist the new MANIFEST's name before CURRENT can durably refer to it.
@@ -575,17 +620,21 @@ Status VersionSet::Write(ByteView encoded_edit,
     if (!directory.has_value()) {
         return directory;
     }
-    const Status installed = InstallCurrent();
+    const Status installed = InstallCurrent(target_manifest_number);
     if (!installed.has_value()) {
         return installed;
     }
-    manifest_ = std::move(created);
+    written_manifest.created = std::move(created);
+    written_manifest.manifest_number = target_manifest_number;
+    written_manifest.file_size =
+        (WalHeaderSize + new_manifest_snapshot->size()) + (WalHeaderSize + encoded_edit.size());
     return {};
 }
 
-Result<std::unique_ptr<WalWriter>> VersionSet::CreateManifest(ByteView snapshot) {
+Result<std::unique_ptr<WalWriter>> VersionSet::CreateManifest(std::uint64_t manifest_number,
+                                                              ByteView snapshot) {
     Result<std::unique_ptr<WritableFile>> file =
-        file_system_->OpenWritable(DescriptorFileName(directory_, manifest_file_number_));
+        file_system_->OpenWritable(DescriptorFileName(directory_, manifest_number));
     if (!file.has_value()) {
         return std::unexpected(std::move(file).error());
     }
@@ -599,13 +648,13 @@ Result<std::unique_ptr<WalWriter>> VersionSet::CreateManifest(ByteView snapshot)
 
 // Selects metadata through a synced temporary file, rename, then namespace barrier.
 // File bytes and the selected name are separate persistence obligations.
-Status VersionSet::InstallCurrent() const {
-    const std::filesystem::path temporary = TempFileName(directory_, manifest_file_number_);
+Status VersionSet::InstallCurrent(std::uint64_t manifest_number) const {
+    const std::filesystem::path temporary = TempFileName(directory_, manifest_number);
     Result<std::unique_ptr<WritableFile>> file = file_system_->OpenWritable(temporary);
     if (!file.has_value()) {
         return std::unexpected(std::move(file).error());
     }
-    const std::string contents = CurrentFileContents(manifest_file_number_);
+    const std::string contents = CurrentFileContents(manifest_number);
     Status persisted = WriteCurrentTemporary(**file, AsBytes(contents));
     if (!persisted.has_value()) {
         return std::unexpected(std::move(persisted).error());

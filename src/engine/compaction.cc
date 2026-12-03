@@ -237,9 +237,14 @@ private:
 Status ProcessEntry(InternalIterator& input, SequenceNumber smallest_snapshot,
                     const CompactionHooks& hooks, GrandparentOverlap& grandparents,
                     BaseLevel& base_level, VisibleHistory& history, Outputs& outputs) {
-    const Status before = hooks.before_entry();
-    if (!before.has_value()) {
-        return std::unexpected(before.error());
+    if (hooks.stop_flag != nullptr && hooks.stop_flag->load(std::memory_order_relaxed)) {
+        return std::unexpected(Error::Aborted("compaction stopped"));
+    }
+    if (hooks.before_entry) {
+        const Status before = hooks.before_entry();
+        if (!before.has_value()) {
+            return std::unexpected(before.error());
+        }
     }
     const ByteView key = input.key();
     // Overlap advances for every entry, including records history drops.

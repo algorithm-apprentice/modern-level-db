@@ -1,5 +1,6 @@
 #include "table/table_builder.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -92,13 +93,21 @@ Status TableBuilder::AddValid(ByteView key, ByteView value) {
 }
 
 bool TableBuilder::AddFilterKey(ByteView key) {
+    const ByteView user_key = key.first(key.size() - InternalKeyTrailerSize);
     if (full_filter_.has_value()) {
-        return Record(full_filter_->AddKey(key.first(key.size() - InternalKeyTrailerSize)));
+        if (entry_count_ > 0) {
+            const ByteView previous_user_key =
+                ByteView(last_key_).first(last_key_.size() - InternalKeyTrailerSize);
+            if (std::ranges::equal(user_key, previous_user_key)) {
+                return true;
+            }
+        }
+        return Record(full_filter_->AddKey(user_key));
     }
     if (!filter_block_.has_value()) {
         return true;
     }
-    return Record(filter_block_->AddKey(key.first(key.size() - InternalKeyTrailerSize)));
+    return Record(filter_block_->AddKey(user_key));
 }
 
 void TableBuilder::FinishPendingIndexEntry(ByteView next_key) {
@@ -170,8 +179,8 @@ void TableBuilder::WriteBlock(ByteView contents, BlockHandle& handle) {
     if (first_error_.has_value()) {
         return;
     }
-    const bool compressed =
-        TryCompressBlock(contents, compression_, zstd_compression_level_, compressed_output_);
+    const bool compressed = TryCompressBlock(contents, compression_, zstd_compression_level_,
+                                           compressed_output_, &zstd_context_);
     const ByteView stored = compressed ? ByteView(compressed_output_) : contents;
     const BlockCompression type = compressed ? compression_ : BlockCompression::None;
     WriteRawBlock(stored, type, handle);

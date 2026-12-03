@@ -28,13 +28,14 @@
 #include "base/result_internal.h"
 #include "modern_leveldb/base/bytes.h"
 #include "modern_leveldb/base/result.h"
+#include "platform/buffered_writable_file.h"
 #include "platform/file_system.h"
+#include "platform/mapped_random_access_file.h"
 #include "platform/mapped_read_limiter.h"
 
 namespace modern_leveldb {
 namespace {
 
-constexpr std::size_t WritableBufferSize = 64U * 1'024U;
 constexpr std::size_t DefaultMmapCount = sizeof(void*) >= 8 ? 1'000U : 0U;
 
 std::string PathText(const std::filesystem::path& path) { return path.native(); }
@@ -368,163 +369,30 @@ private:
     std::size_t length_;
 };
 
-class PosixMmapRandomAccessFile final : public RandomAccessFile {
-public:
-    explicit PosixMmapRandomAccessFile(PosixMappedRegion&& region) noexcept
-        : region_(std::move(region)) {}
-
-    ~PosixMmapRandomAccessFile() override = default;
-
-    Result<std::size_t> Read(std::uint64_t offset, MutableByteView output) const override {
-        if (output.empty()) {
-            return 0U;
-        }
+struct PosixMappedRequestValidator {
+    Result<std::size_t> operator()(std::uint64_t offset, std::size_t size) const {
         const Result<off_t> posix_offset = PosixOffset(offset, "read offset");
         if (!posix_offset.has_value()) {
             return std::unexpected(posix_offset.error());
         }
-        if (offset >= region_.length()) {
-            return 0U;
-        }
-        const std::size_t start = static_cast<std::size_t>(offset);
-        const std::size_t count = std::min(output.size(), region_.length() - start);
-        std::memcpy(output.data(), region_.data() + start, count);
-        return count;
+        return size;
     }
-
-    std::optional<ByteView> TryReadView(std::uint64_t offset,
-                                        std::size_t size) const noexcept override {
-        if (offset > region_.length()) {
-            return std::nullopt;
-        }
-        const std::size_t start = static_cast<std::size_t>(offset);
-        if (size > region_.length() - start) {
-            return std::nullopt;
-        }
-        return ByteView(region_.data() + start, size);
-    }
-
-private:
-    PosixMappedRegion region_;
 };
 
-class PosixWritableFile final : public WritableFile {
+using PosixMmapRandomAccessFile =
+    MappedRandomAccessFile<PosixMappedRegion, PosixMappedRequestValidator>;
+
+class PosixWritableSink final {
 public:
-    PosixWritableFile(int descriptor, std::filesystem::path path)
-        : descriptor_(descriptor), path_(std::move(path)) {}
+    PosixWritableSink(ScopedDescriptor descriptor, std::filesystem::path path) noexcept
+        : descriptor_(std::move(descriptor)), path_(std::move(path)) {}
 
-    ~PosixWritableFile() override {
-        if (!close_attempted_) {
-            close_attempted_ = true;
-            const int descriptor = std::exchange(descriptor_, -1);
-            if (descriptor >= 0) {
-                if (!first_error_.has_value() && buffer_size_ > 0) {
-                    BestEffortWriteAll(descriptor, ByteView(buffer_.data(), buffer_size_));
-                }
-                (void)::close(descriptor);
-            }
-        }
-    }
-
-    Status Append(ByteView data) override {
-        Status open = CheckOpen("append");
-        if (!open.has_value()) {
-            return open;
-        }
-        if (first_error_.has_value()) {
-            return std::unexpected(*first_error_);
-        }
-        if (data.empty()) {
-            return {};
-        }
-
-        const std::size_t copy_size = std::min(data.size(), buffer_.size() - buffer_size_);
-        std::memcpy(buffer_.data() + buffer_size_, data.data(), copy_size);
-        buffer_size_ += copy_size;
-        data = data.subspan(copy_size);
-        if (data.empty()) {
-            return {};
-        }
-
-        Status status = FlushBuffer(descriptor_);
-        if (!status.has_value()) {
-            return status;
-        }
-        if (data.size() < buffer_.size()) {
-            std::memcpy(buffer_.data(), data.data(), data.size());
-            buffer_size_ = data.size();
-            return {};
-        }
-        return RememberFirstError(first_error_, WriteAll(descriptor_, data));
-    }
-
-    Status Flush() override {
-        Status open = CheckOpen("flush");
-        if (!open.has_value()) {
-            return open;
-        }
-        return FlushBuffer(descriptor_);
-    }
-
-    Status Sync() override {
-        Status open = CheckOpen("sync");
-        if (!open.has_value()) {
-            return open;
-        }
-        Status status = FlushBuffer(descriptor_);
-        if (!status.has_value()) {
-            return status;
-        }
-        return RememberFirstError(first_error_, SyncDescriptor(descriptor_, path_, true));
-    }
-
-    Status Close() override {
-        if (close_attempted_) {
-            if (first_error_.has_value()) {
-                return std::unexpected(*first_error_);
-            }
-            return {};
-        }
-        close_attempted_ = true;
-
-        ScopedDescriptor descriptor(std::exchange(descriptor_, -1));
-        Status status = FlushBuffer(descriptor.get());
-        Status close_status = CloseDescriptor(descriptor.Release(), path_);
-        if (!status.has_value()) {
-            return status;
-        }
-        return RememberFirstError(first_error_, std::move(close_status));
-    }
-
-private:
-    Status CheckOpen(std::string_view operation,
-                     std::source_location location = std::source_location::current()) const {
-        if (close_attempted_) {
-            return std::unexpected(Error::InvalidArgument(
-                std::string(operation) + " called after file close", location));
-        }
-        return {};
-    }
-
-    Status FlushBuffer(int descriptor) {
-        if (first_error_.has_value()) {
-            return std::unexpected(*first_error_);
-        }
-        if (buffer_size_ == 0) {
-            return {};
-        }
-
-        const ByteView data(buffer_.data(), buffer_size_);
-        buffer_size_ = 0;
-        return RememberFirstError(first_error_, WriteAll(descriptor, data));
-    }
-
-    Status WriteAll(int descriptor, ByteView data) {
+    Status WriteAll(ByteView data) {
         while (!data.empty()) {
             const std::size_t request = MaximumIoSize(data.size());
             ssize_t written;
             do {
-                written = ::write(descriptor, data.data(), request);
+                written = ::write(descriptor_.get(), data.data(), request);
             } while (written < 0 && errno == EINTR);
             if (written < 0) {
                 return std::unexpected(FileError("write", path_, errno));
@@ -540,6 +408,19 @@ private:
         return {};
     }
 
+    Status SyncRaw() { return SyncDescriptor(descriptor_.get(), path_, true); }
+
+    Status CloseRaw() { return CloseDescriptor(descriptor_.Release(), path_); }
+
+    void BestEffortFinish(ByteView buffered) noexcept {
+        const int descriptor = descriptor_.Release();
+        if (!buffered.empty()) {
+            BestEffortWriteAll(descriptor, buffered);
+        }
+        (void)::close(descriptor);
+    }
+
+private:
     static void BestEffortWriteAll(int descriptor, ByteView data) noexcept {
         while (!data.empty()) {
             const std::size_t request = MaximumIoSize(data.size());
@@ -554,13 +435,11 @@ private:
         }
     }
 
-    std::array<std::byte, WritableBufferSize> buffer_{};
-    std::size_t buffer_size_ = 0;
-    int descriptor_;
-    const std::filesystem::path path_;
-    std::optional<Error> first_error_;
-    bool close_attempted_ = false;
+    ScopedDescriptor descriptor_;
+    std::filesystem::path path_;
 };
+
+using PosixWritableFile = BufferedWritableFile<PosixWritableSink>;
 
 class LockRegistry {
 public:
@@ -712,10 +591,7 @@ Result<std::unique_ptr<WritableFile>> PosixFileSystem::OpenWritable(
     if (!descriptor.has_value()) {
         return std::unexpected(descriptor.error());
     }
-    std::unique_ptr<WritableFile> file =
-        std::make_unique<PosixWritableFile>(descriptor->get(), path);
-    (void)descriptor->Release();
-    return file;
+    return std::make_unique<PosixWritableFile>(PosixWritableSink(std::move(*descriptor), path));
 }
 
 Result<std::unique_ptr<WritableFile>> PosixFileSystem::OpenAppendable(
@@ -724,10 +600,7 @@ Result<std::unique_ptr<WritableFile>> PosixFileSystem::OpenAppendable(
     if (!descriptor.has_value()) {
         return std::unexpected(descriptor.error());
     }
-    std::unique_ptr<WritableFile> file =
-        std::make_unique<PosixWritableFile>(descriptor->get(), path);
-    (void)descriptor->Release();
-    return file;
+    return std::make_unique<PosixWritableFile>(PosixWritableSink(std::move(*descriptor), path));
 }
 
 Result<bool> PosixFileSystem::FileExists(const std::filesystem::path& path) const {

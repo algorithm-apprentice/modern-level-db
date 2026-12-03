@@ -22,6 +22,7 @@ option(MODERN_LEVELDB_BUILD_FUZZERS "Build coverage-guided libFuzzer targets" OF
 option(MODERN_LEVELDB_BUILD_STRESS "Build the local database stress driver" OFF)
 option(MODERN_LEVELDB_BUILD_BENCHMARKS "Build the comparative database benchmark" OFF)
 option(MODERN_LEVELDB_BUILD_PERFORMANCE_TESTS "Build the selected-workload profiling harness" OFF)
+option(MODERN_LEVELDB_INSTALL "Generate install rules for Modern LevelDB" OFF)
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/WindowsBackend.cmake")
 set(MODERN_LEVELDB_BUILD_TOOLS_DEFAULT OFF)
 if(PROJECT_IS_TOP_LEVEL AND
@@ -77,6 +78,7 @@ set(
     src/base/coding.cc
     src/base/comparator.cc
     src/base/crc32c.cc
+    src/base/error.cc
     src/base/hash.cc
     src/base/result_internal.cc
     src/cache/sharded_lru_cache_core.cc
@@ -96,6 +98,7 @@ set(
     src/engine/recovery.cc
     src/engine/seek_statistics.cc
     src/engine/snapshot_registry.cc
+    src/engine/super_version.cc
     src/engine/table_cache.cc
     src/engine/write_buffer_state.cc
     src/engine/write_path.cc
@@ -169,6 +172,17 @@ endfunction()
 
 modern_leveldb_add_library(modern_leveldb)
 add_library(modern_leveldb::modern_leveldb ALIAS modern_leveldb)
+
+if(MODERN_LEVELDB_INSTALL)
+  include(GNUInstallDirs)
+  install(
+    TARGETS modern_leveldb
+    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+  )
+  install(DIRECTORY "${PROJECT_SOURCE_DIR}/include/" DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+endif()
 
 if(MODERN_LEVELDB_BUILD_TESTS)
   include(CTest)

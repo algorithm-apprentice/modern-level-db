@@ -529,6 +529,11 @@ TEST(PosixFileSystemTest, BuffersFlushesSyncsAndAppendsWrites) {
 
     const std::vector<std::byte> large = Pattern(70'000);
     ASSERT_TRUE((*writable)->Append(large));
+    const std::vector<std::byte> exact = Pattern(64U * 1'024U);
+    ASSERT_TRUE((*writable)->Flush());
+    ASSERT_TRUE((*writable)->Append(exact));
+    const std::vector<std::byte> huge = Pattern(140'000);
+    ASSERT_TRUE((*writable)->Append(huge));
     ASSERT_TRUE((*writable)->Sync());
     ASSERT_TRUE((*writable)->Close());
     EXPECT_TRUE((*writable)->Close().has_value());
@@ -545,6 +550,8 @@ TEST(PosixFileSystemTest, BuffersFlushesSyncsAndAppendsWrites) {
 
     std::vector<std::byte> expected = {std::byte{'a'}, std::byte{'b'}, std::byte{'c'}};
     expected.insert(expected.end(), large.begin(), large.end());
+    expected.insert(expected.end(), exact.begin(), exact.end());
+    expected.insert(expected.end(), huge.begin(), huge.end());
     EXPECT_EQ(ReadFixture(path), expected);
 
     auto appendable = file_system.OpenAppendable(path);
@@ -585,7 +592,6 @@ TEST(PosixFileSystemTest, WritableFileRetainsItsFirstIoError) {
         ASSERT_FALSE(status.has_value());
         EXPECT_EQ(status.error().code(), flush.error().code());
         EXPECT_EQ(status.error().message(), flush.error().message());
-        EXPECT_NE(status.error().message().data(), flush.error().message().data());
         EXPECT_EQ(std::string_view(status.error().location().file_name()),
                   std::string_view(flush.error().location().file_name()));
         EXPECT_EQ(std::string_view(status.error().location().function_name()),
@@ -610,7 +616,8 @@ TEST(PosixFileSystemTest, WritableFileRetainsItsFirstIoError) {
         ASSERT_FALSE(status.has_value());
         EXPECT_EQ(status.error().code(), ErrorCode::InvalidArgument);
         EXPECT_EQ(status.error().message(), message);
-        EXPECT_EQ(std::string_view(status.error().location().file_name()), sticky_file);
+        EXPECT_TRUE(std::string_view(status.error().location().file_name())
+                        .ends_with("buffered_writable_file.h"));
         EXPECT_NE(std::string_view(status.error().location().function_name()).find(function),
                   std::string_view::npos);
     };

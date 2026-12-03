@@ -10,6 +10,7 @@
 #include <optional>
 #include <utility>
 
+#include "cache/sharding.h"
 #include "modern_leveldb/base/bytes.h"
 #include "modern_leveldb/base/hash.h"
 
@@ -25,17 +26,17 @@ private:
 public:
     using ValueDeleter = void (*)(const void*) noexcept;
 
-    static constexpr std::size_t ShardCount = 16;
-    static constexpr unsigned int ShardBits = 4;
+    static constexpr std::size_t ShardCount = CacheShardCount;
+    static constexpr unsigned int ShardBits = CacheShardBits;
 
     [[nodiscard]] static std::uint32_t HashKey(const ByteView& key) noexcept {
-        return Hash32(key, 0U);
+        return HashCacheKey(key);
     }
     [[nodiscard]] static constexpr std::size_t ShardIndex(std::uint32_t hash) noexcept {
-        return hash >> (32U - ShardBits);
+        return CacheShardIndex(hash);
     }
     [[nodiscard]] static constexpr std::size_t ShardCapacity(std::size_t capacity) noexcept {
-        return capacity / ShardCount + (capacity % ShardCount != 0U ? 1U : 0U);
+        return CacheShardCapacity(capacity);
     }
 
     class Pin final {
@@ -68,7 +69,7 @@ public:
     [[nodiscard]] Pin Insert(const ByteView& key, const void* value, ValueDeleter deleter,
                              std::size_t charge);
     [[nodiscard]] std::optional<Pin> Lookup(const ByteView& key);
-    void Erase(const ByteView& key);
+    bool Erase(const ByteView& key);
     // Charge of entries still indexed in the cache, not all retained values or
     // physical memory. Uncached/erased pins are outside this accounting.
     [[nodiscard]] std::size_t total_charge() const;
@@ -132,7 +133,11 @@ private:
         std::unique_ptr<Entry*[]> buckets_;
     };
 
-    struct Shard {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)  // Intentional cache-line padding to prevent false sharing.
+#endif
+    struct alignas(64) Shard {
         Shard();
 
         mutable std::mutex mutex;
@@ -144,6 +149,10 @@ private:
         Entry lru;
         Entry in_use;
     };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+    static_assert(alignof(Shard) >= 64);
 
     struct ErasedValueDeleter {
         ValueDeleter deleter;
@@ -170,7 +179,7 @@ private:
     [[nodiscard]] static Entry* LookupAndRef(Shard& shard, const ByteView& key,
                                              std::uint32_t hash) noexcept;
     [[nodiscard]] Entry* LookupAndRef(const ByteView& key);
-    static void EraseMapping(Shard& shard, const ByteView& key, std::uint32_t hash,
+    static bool EraseMapping(Shard& shard, const ByteView& key, std::uint32_t hash,
                              Entry*& retired) noexcept;
     static void FinishErase(Shard& shard, Entry* entry, Entry*& retired) noexcept;
     static void EvictOldest(Shard& shard, Entry*& retired) noexcept;

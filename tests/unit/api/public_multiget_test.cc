@@ -8,6 +8,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -170,6 +171,41 @@ TEST_F(PublicMultiGetTest, MovedDatabaseIsAnOuterErrorRatherThanAnEmptySuccess) 
     const auto empty = retained.MultiGet({});
     ASSERT_TRUE(empty.has_value());
     EXPECT_TRUE(empty->empty());
+}
+
+TEST_F(PublicMultiGetTest, ConcurrentCallersShareTheBoundedPoolWithoutDeadlocking) {
+    std::vector<std::string> key_storage;
+    std::vector<ByteView> keys;
+    for (int index = 0; index < 64; ++index) {
+        const std::string key = "k-" + std::to_string(63 - index);
+        const std::string value = "v-" + std::to_string(63 - index);
+        ASSERT_TRUE(database_->Put(AsBytes(key), AsBytes(value)).has_value());
+        key_storage.push_back(key);
+    }
+    ASSERT_TRUE(database_->Flush().has_value());
+    for (const auto& key : key_storage) {
+        keys.push_back(AsBytes(key));
+    }
+
+    std::vector<std::thread> callers;
+    for (int caller = 0; caller < 8; ++caller) {
+        callers.emplace_back([&] {
+            MultiGetOptions options;
+            options.max_concurrency = 8;
+            for (int round = 0; round < 5; ++round) {
+                const auto batch = database_->MultiGet(keys, options);
+                ASSERT_TRUE(batch.has_value());
+                ASSERT_EQ(batch->size(), keys.size());
+                for (std::size_t i = 0; i < keys.size(); ++i) {
+                    ExpectValue((*batch)[i], "v-" + std::to_string(63 - static_cast<int>(i)));
+                }
+            }
+        });
+    }
+    for (auto& caller : callers) {
+        caller.join();
+    }
+    EXPECT_EQ(database_->GetState().value().snapshot_count, 0U);
 }
 
 }  // namespace

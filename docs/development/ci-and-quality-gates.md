@@ -32,6 +32,8 @@ documentation corpus on every pull request and push to `main`:
 ```console
 python3 tests/tools/ci_changes_test.py
 python3 tests/tools/check_documentation_test.py
+python3 tests/tools/check_layer_dag_test.py
+python3 tools/check_layer_dag.py
 python3 tools/check_documentation.py
 ```
 

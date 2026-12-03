@@ -493,6 +493,7 @@ TEST_F(TableTest, UnknownFullFilterVersionDoesNotSuppressRecognizedLegacyFilteri
         ASSERT_TRUE(legacy.StartBlock(0).has_value());
         ASSERT_TRUE(legacy.AddKey(AsBytes("key")).has_value());
         auto payload = Materialize(legacy.Finish());
+        ASSERT_FALSE(payload.empty());
         if (!legacy_valid) {
             payload.back() = std::byte{10};
         }

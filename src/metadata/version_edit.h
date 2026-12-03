@@ -1,6 +1,7 @@
 #ifndef MODERN_LEVELDB_METADATA_VERSION_EDIT_H_
 #define MODERN_LEVELDB_METADATA_VERSION_EDIT_H_
 
+#include <atomic>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
@@ -19,13 +20,42 @@ namespace modern_leveldb {
 
 inline constexpr std::uint32_t NumLevels = 7;
 
+// Copyable atomic wrapper so FileMetadata stays a C++20 aggregate while allowing
+// lock-free concurrent seek-budget decrements across reader threads.
+struct SeekBudget {
+    std::atomic<std::int64_t> value{0};
+
+    SeekBudget() noexcept = default;
+    // Implicit conversion preserves existing literal/int64 initializations and tests.
+    SeekBudget(std::int64_t initial) noexcept : value(initial) {}
+    SeekBudget(const SeekBudget& other) noexcept
+        : value(other.value.load(std::memory_order_relaxed)) {}
+    SeekBudget& operator=(const SeekBudget& other) noexcept {
+        value.store(other.value.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        return *this;
+    }
+    SeekBudget& operator=(std::int64_t next) noexcept {
+        value.store(next, std::memory_order_relaxed);
+        return *this;
+    }
+
+    [[nodiscard]] std::int64_t Load() const noexcept {
+        return value.load(std::memory_order_relaxed);
+    }
+    // Atomically decrements by 1 and returns the post-decrement remaining budget.
+    [[nodiscard]] std::int64_t Decrement() noexcept {
+        return value.fetch_sub(1, std::memory_order_relaxed) - 1;
+    }
+    operator std::int64_t() const noexcept { return Load(); }
+};
+
 struct FileMetadata {
     std::uint64_t number;
     std::uint64_t file_size;
     InternalKey smallest;
     InternalKey largest;
     // Runtime seek budget; not encoded in the MANIFEST.
-    mutable std::int64_t allowed_seeks = 0;
+    mutable SeekBudget allowed_seeks{};
 };
 
 struct CompactPointer {

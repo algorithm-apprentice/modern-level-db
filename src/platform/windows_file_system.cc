@@ -16,6 +16,8 @@
 #include <vector>
 
 #include "base/result_internal.h"
+#include "platform/buffered_writable_file.h"
+#include "platform/mapped_random_access_file.h"
 #include "platform/mapped_read_limiter.h"
 #include "platform/path.h"
 #include "platform/windows_file_system_internal.h"
@@ -23,7 +25,6 @@
 namespace modern_leveldb {
 namespace {
 
-constexpr std::size_t WritableBufferSize = 64U * 1'024U;
 constexpr DWORD MetadataSharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
 std::shared_ptr<MappedReadLimiter> ProcessMmapLimiter() {
@@ -579,42 +580,18 @@ private:
     std::size_t length_;
 };
 
-class WindowsMappedRandomAccessFile final : public RandomAccessFile {
-public:
-    explicit WindowsMappedRandomAccessFile(WindowsMappedView&& view) noexcept
-        : view_(std::move(view)) {}
-    ~WindowsMappedRandomAccessFile() override = default;
-    Result<std::size_t> Read(std::uint64_t offset, MutableByteView output) const override {
-        if (output.empty()) {
-            return 0U;
-        }
-        auto request = PositionedReadRequest(offset, output.size());
+struct WindowsMappedRequestValidator {
+    Result<std::size_t> operator()(std::uint64_t offset, std::size_t size) const {
+        auto request = PositionedReadRequest(offset, size);
         if (!request.has_value()) {
             return std::unexpected(std::move(request).error());
         }
-        if (offset >= view_.length()) {
-            return 0U;
-        }
-        const auto start = static_cast<std::size_t>(offset);
-        const auto count = std::min(static_cast<std::size_t>(*request), view_.length() - start);
-        std::memcpy(output.data(), view_.data() + start, count);
-        return count;
+        return static_cast<std::size_t>(*request);
     }
-    std::optional<ByteView> TryReadView(std::uint64_t offset,
-                                        std::size_t size) const noexcept override {
-        if (offset > view_.length()) {
-            return std::nullopt;
-        }
-        const auto start = static_cast<std::size_t>(offset);
-        if (size > view_.length() - start) {
-            return std::nullopt;
-        }
-        return ByteView(view_.data() + start, size);
-    }
-
-private:
-    WindowsMappedView view_;
 };
+
+using WindowsMappedRandomAccessFile =
+    MappedRandomAccessFile<WindowsMappedView, WindowsMappedRequestValidator>;
 
 Result<ScopedHandle> OpenMappingSection(HANDLE file, const std::filesystem::path& path,
                                         const std::shared_ptr<WindowsFileOperations>& operations) {
@@ -666,81 +643,11 @@ Result<std::unique_ptr<RandomAccessFile>> CreateMappedRandomFile(
     return std::make_unique<WindowsMappedRandomAccessFile>(std::move(pending));
 }
 
-class WindowsWritableFile final : public WritableFile {
+class WindowsWritableSink final {
 public:
-    WindowsWritableFile(ScopedHandle file, std::filesystem::path path,
-                        std::shared_ptr<WindowsFileOperations> operations)
+    WindowsWritableSink(ScopedHandle file, std::filesystem::path path,
+                        std::shared_ptr<WindowsFileOperations> operations) noexcept
         : file_(std::move(file)), path_(std::move(path)), operations_(std::move(operations)) {}
-    ~WindowsWritableFile() override {
-        if (file_.valid() && !first_error_.has_value()) {
-            std::size_t remaining = buffer_size_;
-            const std::byte* data = buffer_.data();
-            while (remaining != 0) {
-                DWORD written = 0;
-                if (!operations_->Write(file_.get(), data, WindowsIoRequestSize(remaining),
-                                        &written) ||
-                    written == 0) {
-                    break;
-                }
-                data += written;
-                remaining -= written;
-            }
-        }
-    }
-    Status Append(ByteView data) override {
-        if (first_error_.has_value()) {
-            return std::unexpected(*first_error_);
-        }
-        const std::size_t copied = std::min(data.size(), buffer_.size() - buffer_size_);
-        if (copied != 0) {
-            std::memcpy(buffer_.data() + buffer_size_, data.data(), copied);
-        }
-        buffer_size_ += copied;
-        data = data.subspan(copied);
-        if (data.empty()) {
-            return {};
-        }
-        const Status flushed = Flush();
-        if (!flushed.has_value()) {
-            return flushed;
-        }
-        if (data.size() < buffer_.size()) {
-            std::memcpy(buffer_.data(), data.data(), data.size());
-            buffer_size_ = data.size();
-            return {};
-        }
-        return RememberFirstError(first_error_, WriteAll(data));
-    }
-    Status Flush() override { return FlushBuffer(); }
-    Status Sync() override {
-        const Status flushed = Flush();
-        if (!flushed.has_value()) {
-            return flushed;
-        }
-        if (!operations_->Sync(file_.get())) {
-            return RememberFirstError(first_error_,
-                                      std::unexpected(FileError("sync", path_, ::GetLastError())));
-        }
-        return {};
-    }
-    Status Close() override {
-        const Status flushed = Flush();
-        Status closed = CloseHandle(file_, path_);
-        if (!flushed.has_value()) {
-            return flushed;
-        }
-        return RememberFirstError(first_error_, std::move(closed));
-    }
-
-private:
-    Status FlushBuffer() {
-        if (first_error_.has_value()) {
-            return std::unexpected(*first_error_);
-        }
-        const ByteView bytes(buffer_.data(), buffer_size_);
-        buffer_size_ = 0;
-        return RememberFirstError(first_error_, WriteAll(bytes));
-    }
 
     Status WriteAll(ByteView data) {
         while (!data.empty()) {
@@ -757,13 +664,39 @@ private:
         return {};
     }
 
+    Status SyncRaw() {
+        if (!operations_->Sync(file_.get())) {
+            return std::unexpected(FileError("sync", path_, ::GetLastError()));
+        }
+        return {};
+    }
+
+    Status CloseRaw() { return CloseHandle(file_, path_); }
+
+    void BestEffortFinish(ByteView buffered) noexcept {
+        if (file_.valid()) {
+            std::size_t remaining = buffered.size();
+            const std::byte* data = buffered.data();
+            while (remaining != 0) {
+                DWORD written = 0;
+                if (!operations_->Write(file_.get(), data, WindowsIoRequestSize(remaining),
+                                        &written) ||
+                    written == 0) {
+                    break;
+                }
+                data += written;
+                remaining -= written;
+            }
+        }
+    }
+
+private:
     ScopedHandle file_;
-    const std::filesystem::path path_;
-    const std::shared_ptr<WindowsFileOperations> operations_;
-    std::array<std::byte, WritableBufferSize> buffer_{};
-    std::size_t buffer_size_ = 0;
-    std::optional<Error> first_error_;
+    std::filesystem::path path_;
+    std::shared_ptr<WindowsFileOperations> operations_;
 };
+
+using WindowsWritableFile = BufferedWritableFile<WindowsWritableSink>;
 
 class WindowsFileLock final : public FileLock {
 public:
@@ -811,7 +744,8 @@ Result<std::unique_ptr<WritableFile>> OpenWriter(
             return std::unexpected(FileError("seek to append", path, ::GetLastError()));
         }
     }
-    return std::make_unique<WindowsWritableFile>(std::move(*handle), path, operations);
+    return std::make_unique<WindowsWritableFile>(
+        WindowsWritableSink(std::move(*handle), path, operations));
 }
 
 }  // namespace

@@ -75,6 +75,16 @@ public:
     // Copies topology/maintenance state without I/O or waiting for background work.
     // This observation is not a visibility pin and cannot be passed to ReadOptions.
     [[nodiscard]] Result<DatabaseStateSnapshot> GetState();
+    // Flushes the current mutable memtable to an SSTable and waits for completion.
+    [[nodiscard]] Status Flush();
+    // Compacts files overlapping [begin, end] (unbounded when omitted).
+    [[nodiscard]] Status CompactRange(std::optional<ByteView> begin = std::nullopt,
+                                      std::optional<ByteView> end = std::nullopt);
+    // Explicitly closes the database WAL, drains background tasks, and surfaces
+    // any sticky or close error before releasing this handle. Must not race with
+    // other calls on the same Database handle; live Snapshot or Iterator handles
+    // continue retaining the underlying engine and directory lock until destroyed.
+    [[nodiscard]] Status Close();
 
 private:
     explicit Database(std::shared_ptr<detail::DatabaseState> state) noexcept;

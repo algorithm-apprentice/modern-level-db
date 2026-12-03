@@ -18,7 +18,13 @@ std::function<std::uint64_t()> ReadSamplingPeriods(std::uint32_t seed) {
 bool SeekStatistics::Charge(const Version& version, const Version& current,
                             const SeekCharge& charge) {
     const FileMetadata& file = **charge.file;
-    --file.allowed_seeks;
+    static_cast<void>(file.allowed_seeks.Decrement());
+    return RecordDepleted(version, current, charge);
+}
+
+bool SeekStatistics::RecordDepleted(const Version& version, const Version& current,
+                                    const SeekCharge& charge) {
+    const FileMetadata& file = **charge.file;
     if (!ShouldRecord(version, current, file)) {
         return false;
     }
@@ -27,12 +33,13 @@ bool SeekStatistics::Charge(const Version& version, const Version& current,
         .level = charge.level,
         .file = charge.file,
     };
+    has_recorded_.store(true, std::memory_order_release);
     return true;
 }
 
 bool SeekStatistics::ShouldRecord(const Version& version, const Version& current,
                                   const FileMetadata& file) const noexcept {
-    if (file.allowed_seeks > 0) {
+    if (file.allowed_seeks.Load() > 0) {
         return false;
     }
     if (&version != &current) {
@@ -58,6 +65,7 @@ std::optional<SeekCompaction> SeekStatistics::FileToCompact(const Version& curre
 void SeekStatistics::Retain(const Version& current) {
     if (!IsRecordedFor(current)) {
         recorded_.reset();
+        has_recorded_.store(false, std::memory_order_release);
     }
 }
 

@@ -15,22 +15,26 @@ TEST(DatabaseOptionsTest, ClipsOptionsToLevelDbsRanges) {
     small.memtable_size_threshold = 1;
     small.max_file_size = 1;
     small.table_options.block_size = 1;
+    small.max_write_buffer_number = 0;
     small.Sanitize();
     EXPECT_EQ(small.max_open_files, 74U);
     EXPECT_EQ(small.memtable_size_threshold, std::size_t{64} << 10U);
     EXPECT_EQ(small.max_file_size, std::uint64_t{1} << 20U);
     EXPECT_EQ(small.table_options.block_size, std::size_t{1} << 10U);
+    EXPECT_EQ(small.max_write_buffer_number, 2U);
 
     DatabaseEngineOptions large;
     large.max_open_files = 1000000;
     large.memtable_size_threshold = std::size_t{1} << 40U;
     large.max_file_size = std::uint64_t{1} << 40U;
     large.table_options.block_size = std::size_t{1} << 30U;
+    large.max_write_buffer_number = 1000;
     large.Sanitize();
     EXPECT_EQ(large.max_open_files, 50000U);
     EXPECT_EQ(large.memtable_size_threshold, std::size_t{1} << 30U);
     EXPECT_EQ(large.max_file_size, std::uint64_t{1} << 30U);
     EXPECT_EQ(large.table_options.block_size, std::size_t{4} << 20U);
+    EXPECT_EQ(large.max_write_buffer_number, 64U);
 
     DatabaseEngineOptions defaults;
     defaults.Sanitize();
@@ -39,6 +43,7 @@ TEST(DatabaseOptionsTest, ClipsOptionsToLevelDbsRanges) {
     EXPECT_EQ(defaults.memtable_size_threshold, std::size_t{4} << 20U);
     EXPECT_EQ(defaults.max_file_size, std::uint64_t{2} << 20U);
     EXPECT_EQ(defaults.table_options.block_size, std::size_t{4} << 10U);
+    EXPECT_EQ(defaults.max_write_buffer_number, 2U);
 }
 
 TEST(DatabaseOptionsTest, PreservesUnrelatedOptionsAndIsIdempotent) {

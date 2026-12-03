@@ -1,6 +1,7 @@
 #ifndef MODERN_LEVELDB_ENGINE_SEEK_STATISTICS_H_
 #define MODERN_LEVELDB_ENGINE_SEEK_STATISTICS_H_
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -30,6 +31,17 @@ public:
     [[nodiscard]] bool Charge(const Version& version, const Version& current,
                               const SeekCharge& charge);
 
+    // Records a file whose atomic seek budget was already decremented to <= 0
+    // on a lock-free read path. Requires the database mutex.
+    [[nodiscard]] bool RecordDepleted(const Version& version, const Version& current,
+                                      const SeekCharge& charge);
+
+    // Lock-free hint indicating whether a seek compaction is already recorded
+    // for the current version (avoids mutex acquisition on repeated charges).
+    [[nodiscard]] bool HasRecordedHint() const noexcept {
+        return has_recorded_.load(std::memory_order_acquire);
+    }
+
     // Reports a recorded file without materializing its shared owner.
     [[nodiscard]] bool HasFileToCompact(const Version& current) const noexcept;
 
@@ -51,6 +63,7 @@ private:
     [[nodiscard]] bool IsRecordedFor(const Version& version) const noexcept;
 
     std::optional<Recorded> recorded_;
+    std::atomic<bool> has_recorded_{false};
 };
 
 }  // namespace modern_leveldb

@@ -396,6 +396,14 @@ TEST_F(DatabaseTest, SlowsEachWriteOnceWhileLevel0HasEightFiles) {
         std::async(std::launch::async, [&] { return database->FlushMemTable(); });
     switched.WaitUntilReached();
     switched.Open();
+    while (true) {
+        const auto state = database->GetState();
+        ASSERT_TRUE(state.has_value());
+        if (state->immutable_memtable_bytes.has_value()) {
+            break;
+        }
+        std::this_thread::yield();
+    }
     ASSERT_TRUE(executor_.RunOne());
     EXPECT_TRUE(flushed.get().has_value());
     file_system_.SetOperationHook({});
@@ -428,6 +436,144 @@ TEST_F(DatabaseTest, StopsWritesThatNeedAMemtableWhileLevel0HasTwelveFiles) {
     EXPECT_EQ(executor_.RunAll(), 1);
     EXPECT_EQ(Get(*database, "b"), Large());
     EXPECT_EQ(Get(*database, "c"), "1");
+}
+
+TEST_F(DatabaseTest, ReadsAndStateProceedWhileWalRotationSyncsDirectory) {
+    const auto database = Open();
+    Fill(*database, "a");
+    Gate sync_gate;
+    sync_gate.Close([](std::string_view operation) { return operation == "sync_directory db"; });
+    file_system_.SetOperationHook(std::ref(sync_gate));
+
+    std::future<Status> rotating =
+        std::async(std::launch::async, [&] { return Put(*database, "b", "1"); });
+    sync_gate.WaitUntilReached();
+
+    // Reads, snapshots, and state inspection do not block on rotation I/O.
+    EXPECT_EQ(Get(*database, "a"), Large());
+    auto* snapshot = database->GetSnapshot();
+    ASSERT_NE(snapshot, nullptr);
+    database->ReleaseSnapshot(snapshot);
+    const auto state = database->GetState();
+    ASSERT_TRUE(state.has_value());
+    EXPECT_FALSE(state->immutable_memtable_bytes.has_value());
+
+    sync_gate.Open();
+    ASSERT_TRUE(rotating.get().has_value());
+    file_system_.SetOperationHook({});
+    EXPECT_EQ(Get(*database, "b"), "1");
+    EXPECT_EQ(executor_.RunAll(), 1);
+}
+
+TEST_F(DatabaseTest, ReadsAndStateProceedWhileWalRotationClosesOldLog) {
+    const auto database = Open();
+    Fill(*database, "a");
+    Gate close_gate;
+    close_gate.Close(ClosesTheLog());
+    file_system_.SetOperationHook(std::ref(close_gate));
+
+    std::future<Status> rotating =
+        std::async(std::launch::async, [&] { return Put(*database, "b", "1"); });
+    close_gate.WaitUntilReached();
+
+    EXPECT_EQ(Get(*database, "a"), Large());
+    const auto state = database->GetState();
+    ASSERT_TRUE(state.has_value());
+
+    close_gate.Open();
+    ASSERT_TRUE(rotating.get().has_value());
+    file_system_.SetOperationHook({});
+    EXPECT_EQ(Get(*database, "b"), "1");
+    EXPECT_EQ(executor_.RunAll(), 1);
+}
+
+TEST_F(DatabaseTest, WriteAndFlushReturnAbortedAfterCloseAndRotationHandlesUnlockedErrors) {
+    {
+        const auto database = Open();
+        ASSERT_TRUE(Put(*database, "a", "1").has_value());
+        ASSERT_TRUE(database->Close().has_value());
+        const Status write_after_close = Put(*database, "b", "2");
+        ASSERT_FALSE(write_after_close.has_value());
+        EXPECT_EQ(write_after_close.error().code(), ErrorCode::Aborted);
+        const Status flush_after_close = database->FlushMemTable();
+        ASSERT_FALSE(flush_after_close.has_value());
+        EXPECT_EQ(flush_after_close.error().code(), ErrorCode::Aborted);
+    }
+
+    // Exception during unlocked PrepareRotation restores mutex cleanly.
+    {
+        const auto database = Open();
+        Fill(*database, "a");
+        file_system_.SetOperationHook([](std::string_view operation) -> Status {
+            if (operation.starts_with("open_writable ") && operation.ends_with(".log")) {
+                throw std::runtime_error("prepare rotation boom");
+            }
+            return {};
+        });
+        EXPECT_THROW(static_cast<void>(Put(*database, "b", "1")), std::runtime_error);
+        file_system_.SetOperationHook({});
+        EXPECT_EQ(Get(*database, "a"), Large());
+    }
+
+    // FlushMemTable waiting on a queued immutable wakes and returns Aborted when Close() runs.
+    {
+        auto opened = DatabaseEngine::Open(options_, directory_ / "close-flush");
+        ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+        const auto database = std::move(*opened);
+        ASSERT_TRUE(Put(*database, "a", "1").has_value());
+        std::future<Status> flushing =
+            std::async(std::launch::async, [&] { return database->FlushMemTable(); });
+        executor_.WaitForTask();
+        Gate close_log;
+        close_log.Close([](std::string_view op) {
+            return op.starts_with("close ") && op.ends_with(".log");
+        });
+        file_system_.SetOperationHook(std::ref(close_log));
+        std::future<Status> closing =
+            std::async(std::launch::async, [&] { return database->Close(); });
+        close_log.WaitUntilReached();
+        close_log.Open();
+        // Close() already set closing_ = true; running the queued task now skips the flush.
+        ASSERT_EQ(executor_.RunAll(), 1);
+        file_system_.SetOperationHook({});
+        EXPECT_TRUE(closing.get().has_value());
+        const Status flush_status = flushing.get();
+        ASSERT_FALSE(flush_status.has_value());
+        EXPECT_EQ(flush_status.error().code(), ErrorCode::Aborted);
+    }
+
+    // Sticky error latched while PrepareRotation is unlocked is surfaced cleanly on lock reacquire.
+    {
+        DatabaseEngineOptions multi_options = options_;
+        multi_options.max_write_buffer_number = 3;
+        auto opened = DatabaseEngine::Open(multi_options, directory_ / "rot-sticky");
+        ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+        const auto database = std::move(*opened);
+        Fill(*database, "a");
+        ASSERT_TRUE(Put(*database, "b", "1").has_value());  // queues 1st immutable + flush task
+        Fill(*database, "c");
+
+        Gate rotation_gate;
+        rotation_gate.Close([](std::string_view operation) {
+            return operation.starts_with("open_writable ") && operation.ends_with(".log");
+        });
+        file_system_.SetOperationHook([&](std::string_view operation) -> Status {
+            if (OpensATable(operation)) {
+                return std::unexpected(Error::Io("background flush failed during rotation"));
+            }
+            return rotation_gate(operation);
+        });
+        std::future<Status> rotating =
+            std::async(std::launch::async, [&] { return Put(*database, "d", "1"); });
+        rotation_gate.WaitUntilReached();
+        // Run the pending flush so it records sticky_error_ while PrepareRotation is unlocked.
+        ASSERT_TRUE(executor_.RunOne());
+        rotation_gate.Open();
+        const Status rot_status = rotating.get();
+        file_system_.SetOperationHook({});
+        ASSERT_FALSE(rot_status.has_value());
+        EXPECT_EQ(rot_status.error().message(), "background flush failed during rotation");
+    }
 }
 
 }  // namespace database_test

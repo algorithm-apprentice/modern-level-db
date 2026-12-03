@@ -3,12 +3,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <memory>
 #include <optional>
 #include <utility>
 #include <variant>
 
 #include "cache/sharded_lru_cache.h"
+#include "modern_leveldb/base/bytes.h"
 #include "modern_leveldb/block_cache.h"
 #include "table/block.h"
 #include "table/clock_block_cache.h"
@@ -18,10 +20,13 @@ namespace modern_leveldb {
 // The public cache is opaque; typed block operations stay inside the table layer.
 class BlockCache final {
     using Lru = ShardedLruCache<Block>;
-    // Monostate is construction-only; the selected backend never changes.
-    using Backends = std::variant<std::monostate, Lru, ClockBlockCache>;
+    using LruOwner = std::unique_ptr<Lru>;
+    // Heap-owning LRU avoids embedding inactive 16-shard storage inside CLOCK caches.
+    using Backends = std::variant<std::monostate, LruOwner, ClockBlockCache>;
 
 public:
+    using FixedKey = ClockBlockCache::Key;
+
     class Handle final {
     public:
         Handle(const Handle&) = delete;
@@ -53,7 +58,7 @@ public:
             backends_.emplace<ClockBlockCache>(
                 capacity, clock_cache_detail::OwnerFootprint{sizeof(BlockCache)});
         } else {
-            backends_.emplace<Lru>(capacity);
+            backends_.emplace<LruOwner>(std::make_unique<Lru>(capacity));
         }
     }
     BlockCache(const BlockCache&) = delete;
@@ -62,41 +67,75 @@ public:
     BlockCache& operator=(BlockCache&&) = delete;
     ~BlockCache() = default;
 
-    [[nodiscard]] Result<Handle> Insert(const ByteView& key, std::unique_ptr<const Block> value,
-                                        std::size_t charge) {
-        if (auto* lru = std::get_if<Lru>(&backends_)) {
-            return lru->Insert(key, std::move(value), charge).transform([](Lru::Handle pin) {
-                return Handle(std::move(pin));
-            });
+    [[nodiscard]] Result<Handle> InsertFixed(FixedKey key, std::unique_ptr<const Block> value,
+                                             std::size_t charge) {
+        if (auto* lru = std::get_if<LruOwner>(&backends_)) {
+            return (*lru)->Insert(ByteView(key), std::move(value), charge)
+                .transform([](Lru::Handle pin) { return Handle(std::move(pin)); });
         }
         return std::get<ClockBlockCache>(backends_)
-            .Insert(ClockKey(key), std::move(value), charge)
+            .Insert(key, std::move(value), charge)
             .transform([](ClockBlockCache::Handle pin) { return Handle(std::move(pin)); });
     }
 
-    [[nodiscard]] std::optional<Handle> Lookup(const ByteView& key) {
-        if (auto* lru = std::get_if<Lru>(&backends_)) {
-            auto found = lru->Lookup(key);
+    [[nodiscard]] Result<Handle> Insert(const ByteView& key, std::unique_ptr<const Block> value,
+                                        std::size_t charge) {
+        if (auto* lru = std::get_if<LruOwner>(&backends_)) {
+            return (*lru)->Insert(key, std::move(value), charge).transform([](Lru::Handle pin) {
+                return Handle(std::move(pin));
+            });
+        }
+        if (key.size() != FixedKey::extent) {
+            return std::unexpected(
+                Error::InvalidArgument("CLOCK block cache requires 16-byte keys"));
+        }
+        return std::get<ClockBlockCache>(backends_)
+            .Insert(FixedKey(key.data(), FixedKey::extent), std::move(value), charge)
+            .transform([](ClockBlockCache::Handle pin) { return Handle(std::move(pin)); });
+    }
+
+    [[nodiscard]] std::optional<Handle> LookupFixed(FixedKey key) {
+        if (auto* lru = std::get_if<LruOwner>(&backends_)) {
+            auto found = (*lru)->Lookup(ByteView(key));
             if (!found.has_value()) {
                 return std::nullopt;
             }
             return Handle(std::move(*found));
         }
-        auto found = std::get<ClockBlockCache>(backends_).Lookup(ClockKey(key));
+        auto found = std::get<ClockBlockCache>(backends_).Lookup(key);
+        if (!found.has_value()) {
+            return std::nullopt;
+        }
+        return Handle(std::move(*found));
+    }
+
+    [[nodiscard]] std::optional<Handle> Lookup(const ByteView& key) {
+        if (auto* lru = std::get_if<LruOwner>(&backends_)) {
+            auto found = (*lru)->Lookup(key);
+            if (!found.has_value()) {
+                return std::nullopt;
+            }
+            return Handle(std::move(*found));
+        }
+        if (key.size() != FixedKey::extent) {
+            return std::nullopt;
+        }
+        auto found =
+            std::get<ClockBlockCache>(backends_).Lookup(FixedKey(key.data(), FixedKey::extent));
         if (!found.has_value()) {
             return std::nullopt;
         }
         return Handle(std::move(*found));
     }
     [[nodiscard]] std::uint64_t NewId() noexcept {
-        if (auto* lru = std::get_if<Lru>(&backends_)) {
-            return lru->NewId();
+        if (auto* lru = std::get_if<LruOwner>(&backends_)) {
+            return (*lru)->NewId();
         }
         return std::get<ClockBlockCache>(backends_).NewId();
     }
     [[nodiscard]] std::size_t total_charge() const {
-        if (const auto* lru = std::get_if<Lru>(&backends_)) {
-            return lru->total_charge();
+        if (const auto* lru = std::get_if<LruOwner>(&backends_)) {
+            return (*lru)->total_charge();
         }
         return std::get<ClockBlockCache>(backends_).total_charge();
     }
@@ -108,11 +147,6 @@ public:
     }
 
 private:
-    // Table's fixed identity/offset key establishes this shape for CLOCK.
-    [[nodiscard]] static ClockBlockCache::Key ClockKey(const ByteView& key) noexcept {
-        return ClockBlockCache::Key(key.data(), ClockBlockCache::Key::extent);
-    }
-
     Backends backends_;
 };
 

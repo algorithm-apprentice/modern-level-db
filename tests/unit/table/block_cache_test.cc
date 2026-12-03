@@ -197,6 +197,7 @@ TEST(BlockCacheFacadeTest, CheckedFactoryAndAutomaticSelectTheIntendedTypedBacke
 }
 
 TEST(BlockCacheFacadeTest, ClockStatsAccountForTheCompleteOwningVariantNotJustItsMember) {
+    static_assert(sizeof(BlockCache) <= 32U);
     constexpr std::size_t Capacity = 16 * 4096;
     ClockBlockCache standalone(Capacity);
     BlockCache facade(Capacity, BlockCachePolicy::Clock);
@@ -204,9 +205,8 @@ TEST(BlockCacheFacadeTest, ClockStatsAccountForTheCompleteOwningVariantNotJustIt
     const auto wrapped = facade.GetClockStats();
     ASSERT_TRUE(wrapped.has_value());
     constexpr auto Extra = sizeof(BlockCache) - sizeof(ClockBlockCache);
-    ASSERT_GT(Extra, 15U);
-    EXPECT_GE(wrapped->metadata_bytes, base.metadata_bytes + Extra - 15);
-    EXPECT_LE(wrapped->metadata_bytes, base.metadata_bytes + Extra + 15);
+    EXPECT_GE(wrapped->metadata_bytes, base.metadata_bytes);
+    EXPECT_LE(wrapped->metadata_bytes, base.metadata_bytes + Extra + 15U);
     EXPECT_EQ(wrapped->metadata_allowance, base.metadata_allowance);
     EXPECT_LE(wrapped->metadata_bytes, wrapped->metadata_allowance);
 }
@@ -234,6 +234,17 @@ TEST(BlockCacheFacadeTest, FacadeClockMetadataBudgetStillBoundsTinyChargedAdmiss
     EXPECT_GT(stats->admission_rejections, 0U);
     EXPECT_LE(stats->metadata_bytes, stats->metadata_allowance);
     EXPECT_EQ(stats->standalone_bytes, 0U);
+}
+
+TEST(BlockCacheFacadeTest, ClockRejectsNonSixteenByteDynamicKeysWithoutUndefinedBehavior) {
+    BlockCache cache(16 * 4096, BlockCachePolicy::Clock);
+    for (const std::string_view bad_key : {"", "short", "seventeen-bytes!!"}) {
+        const auto inserted = cache.Insert(AsBytes(bad_key), ValueOf("value"), 4096);
+        ASSERT_FALSE(inserted.has_value());
+        EXPECT_EQ(inserted.error().code(), ErrorCode::InvalidArgument);
+        EXPECT_FALSE(cache.Lookup(AsBytes(bad_key)).has_value());
+    }
+    EXPECT_EQ(cache.total_charge(), 0U);
 }
 
 }  // namespace

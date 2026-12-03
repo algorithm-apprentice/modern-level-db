@@ -87,13 +87,19 @@ LookupKey MakeLookup(std::string_view user_key, SequenceNumber sequence) {
 
 TEST(MemTableTest, ReadPinSurvivesMovesAndReadsThePinnedTable) {
     MemTable table(BytewiseComparator());
+    EXPECT_FALSE(table.has_read_pins());
     table.Add(1, ValueKind::Value, AsBytes("key"), AsBytes("value"));
-    MemTable::ReadPin source = table.PinRead();
-    MemTable::ReadPin pin(std::move(source));
+    {
+        MemTable::ReadPin source = table.PinRead();
+        EXPECT_TRUE(table.has_read_pins());
+        MemTable::ReadPin pin(std::move(source));
+        EXPECT_TRUE(table.has_read_pins());
 
-    const MemTableLookup found = pin.value().Lookup(MakeLookup("key", 1));
-    ASSERT_EQ(found.kind, MemTableLookupKind::Value);
-    EXPECT_EQ(AsStringView(found.value), "value");
+        const MemTableLookup found = pin.value().Lookup(MakeLookup("key", 1));
+        ASSERT_EQ(found.kind, MemTableLookupKind::Value);
+        EXPECT_EQ(AsStringView(found.value), "value");
+    }
+    EXPECT_FALSE(table.has_read_pins());
 }
 
 InternalKey MakeInternalKey(ByteView user_key, SequenceNumber sequence, ValueKind kind) {
