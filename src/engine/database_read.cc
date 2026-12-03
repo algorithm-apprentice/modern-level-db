@@ -12,7 +12,6 @@
 #include <numeric>
 #include <optional>
 #include <span>
-#include <stop_token>
 #include <string>
 #include <utility>
 #include <vector>
@@ -119,55 +118,6 @@ Result<bool> DatabaseEngine::Get(const ByteView& key, std::vector<std::byte>& va
     return read;
 }
 
-DatabaseEngine::ReadWorkerPool::~ReadWorkerPool() {
-    {
-        const std::lock_guard lock(mutex_);
-        stopping_ = true;
-        queue_.clear();
-    }
-    for (auto& worker : workers_) {
-        worker.request_stop();
-    }
-    available_.notify_all();
-    workers_.clear();
-}
-
-void DatabaseEngine::ReadWorkerPool::EnsureWorkers(std::size_t desired) {
-    const std::size_t target = std::min(desired, MaxWorkers);
-    const std::lock_guard lock(mutex_);
-    if (workers_.size() >= target) {
-        return;
-    }
-    workers_.reserve(target);
-    while (workers_.size() < target) {
-        workers_.emplace_back([this](std::stop_token stop_token) { Run(stop_token); });
-    }
-}
-
-void DatabaseEngine::ReadWorkerPool::Submit(std::function<void()> task) {
-    {
-        const std::lock_guard lock(mutex_);
-        queue_.push_back(std::move(task));
-    }
-    available_.notify_one();
-}
-
-void DatabaseEngine::ReadWorkerPool::Run(std::stop_token stop_token) {
-    while (true) {
-        std::function<void()> task;
-        {
-            std::unique_lock lock(mutex_);
-            available_.wait(lock, stop_token, [this] { return stopping_ || !queue_.empty(); });
-            if (stopping_) {
-                return;
-            }
-            task = std::move(queue_.front());
-            queue_.pop_front();
-        }
-        task();
-    }
-}
-
 std::vector<Result<std::optional<std::vector<std::byte>>>> DatabaseEngine::MultiGet(
     std::span<const ByteView> keys, const DatabaseEngineReadOptions& options,
     std::size_t max_concurrency) {
@@ -176,6 +126,7 @@ std::vector<Result<std::optional<std::vector<std::byte>>>> DatabaseEngine::Multi
     if (keys.empty()) {
         return results;
     }
+    stats_.RecordMultiGet(keys.size());
 
     // Sort larger batches by user key for SSTable/block locality; small batches
     // skip the permutation allocation and scan in input order.
@@ -324,34 +275,42 @@ std::vector<Result<std::optional<std::vector<std::byte>>>> DatabaseEngine::Multi
     return results;
 }
 
-std::unique_ptr<DbIterator> DatabaseEngine::NewIterator(const DatabaseEngineReadOptions& options) {
-    std::unique_lock lock(mutex_);
-    const SequenceNumber sequence =
-        options.snapshot.has_value() ? *options.snapshot : versions_->last_sequence();
-    std::vector<std::shared_ptr<const MemTable>> immutables;
-    const std::size_t immutable_count = write_buffers_.immutable_count();
-    immutables.reserve(immutable_count);
-    for (std::size_t i = immutable_count; i-- > 0;) {
-        immutables.push_back(write_buffers_.immutable_at(i).memtable);
+std::unique_ptr<DbIterator> DatabaseEngine::NewIterator(const DatabaseEngineReadOptions& options,
+                                                        std::optional<ByteView> lower_bound,
+                                                        std::optional<ByteView> upper_bound) {
+    std::optional<std::vector<std::byte>> owned_lower;
+    if (lower_bound.has_value()) {
+        owned_lower.emplace(lower_bound->begin(), lower_bound->end());
     }
-    std::unique_ptr<InternalIterator> internal = NewInternalIterator(
-        write_buffers_.mutable_owner(), immutables, versions_->current(), table_cache_, comparator_,
-        ReadOptionsFor(options));
+    std::optional<std::vector<std::byte>> owned_upper;
+    if (upper_bound.has_value()) {
+        owned_upper.emplace(upper_bound->begin(), upper_bound->end());
+    }
+    SuperVersionGuard sources(*this);
+    const SequenceNumber sequence = CaptureReadSequence(sources, options);
+    std::unique_ptr<InternalIterator> internal =
+        NewInternalIterator(sources->mutable_memtable, sources->immutable_owners(),
+                            sources->version, table_cache_, comparator_, ReadOptionsFor(options),
+                            lower_bound, upper_bound);
     ReadSampling sampling;
-    sampling.next_period = ReadSamplingPeriods(++seed_);
+    sampling.next_period = ReadSamplingPeriods(seed_.fetch_add(1, std::memory_order_relaxed) + 1);
     sampling.sample = [this](ByteView internal_key) { RecordReadSample(internal_key); };
-    lock.unlock();
     return std::make_unique<DbIterator>(std::move(internal), comparator_.user_comparator(),
-                                        sequence, std::move(sampling));
+                                        sequence, std::move(sampling), std::move(owned_lower),
+                                        std::move(owned_upper));
 }
 
 void DatabaseEngine::RecordReadSample(ByteView internal_key) {
-    const std::lock_guard lock(mutex_);
-    const Version& current = *versions_->current_raw();
+    SuperVersionGuard sources(*this);
+    const Version& current = *sources->version;
     const std::optional<SeekCharge> charge = SampleCharge(current, comparator_, internal_key);
-    if (charge.has_value() && seek_statistics_.Charge(current, current, *charge)) {
-        MaybeScheduleBackgroundWork();
+    if (charge.has_value()) {
+        ChargeSeekLockFree(current, *charge);
     }
+}
+
+DatabaseEngineStats DatabaseEngine::GetStats() const noexcept {
+    return stats_.Snapshot(versions_->manifest_rotations());
 }
 
 DatabaseEngine::SnapshotRegistration* DatabaseEngine::GetSnapshot() {

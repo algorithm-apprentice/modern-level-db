@@ -5,6 +5,7 @@
 #include <string_view>
 #include <vector>
 
+#include "modern_leveldb/database_stats.h"
 #include "modern_leveldb/db.h"
 
 namespace {
@@ -60,6 +61,10 @@ int main(int argc, char** argv) {
     }
     if (!db.CompactRange(std::nullopt, std::nullopt).has_value()) {
         return 15;
+    }
+    const auto stats = db.GetStats();
+    if (!stats.has_value() || stats->flushes_completed == 0) {
+        return 17;
     }
     if (!db.Close().has_value()) {
         return 16;

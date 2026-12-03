@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -11,6 +12,7 @@
 #include "format/internal_key.h"
 #include "memory/memtable.h"
 #include "metadata/version.h"
+#include "modern_leveldb/base/bytes.h"
 #include "table/table.h"
 
 namespace modern_leveldb {
@@ -36,16 +38,21 @@ std::unique_ptr<InternalIterator> NewLevelIterator(std::shared_ptr<const Version
                                                    const TableReadOptions& options) = delete;
 
 // Appends each L0 file separately, or one ordered nonzero-level run, without I/O.
-// Children retain the Version, but borrow the supplied list storage, which must
-// remain unchanged and outlive them. Empty inputs leave existing children alone.
+// Optional half-open user-key bounds [lower_bound, upper_bound) prune non-overlapping
+// files before creating child iterators. Children retain the Version, but borrow the
+// supplied list storage, which must remain unchanged and outlive them.
 void AppendLevelIterators(std::shared_ptr<const Version> version, std::uint32_t level,
                           std::span<const Version::File> files, TableCache& table_cache,
                           const InternalKeyComparator& comparator, const TableReadOptions& options,
-                          std::vector<std::unique_ptr<InternalIterator>>& children);
+                          std::vector<std::unique_ptr<InternalIterator>>& children,
+                          std::optional<ByteView> lower_bound = std::nullopt,
+                          std::optional<ByteView> upper_bound = std::nullopt);
 void AppendLevelIterators(std::shared_ptr<const Version> version, std::uint32_t level,
                           std::span<const Version::File> files, TableCache& table_cache,
                           const InternalKeyComparator&& comparator, const TableReadOptions& options,
-                          std::vector<std::unique_ptr<InternalIterator>>& children) = delete;
+                          std::vector<std::unique_ptr<InternalIterator>>& children,
+                          std::optional<ByteView> lower_bound = std::nullopt,
+                          std::optional<ByteView> upper_bound = std::nullopt) = delete;
 
 // Merges the children. Among equal keys, it yields the first child's entry
 // first when it moves forward and the last child's when it moves backward.
@@ -65,12 +72,16 @@ std::unique_ptr<InternalIterator> NewMergingIterator(
     std::shared_ptr<const MemTable> memtable,
     std::span<const std::shared_ptr<const MemTable>> immutables,
     std::shared_ptr<const Version> version, TableCache& table_cache,
-    const InternalKeyComparator& comparator, const TableReadOptions& options);
+    const InternalKeyComparator& comparator, const TableReadOptions& options,
+    std::optional<ByteView> lower_bound = std::nullopt,
+    std::optional<ByteView> upper_bound = std::nullopt);
 std::unique_ptr<InternalIterator> NewInternalIterator(
     std::shared_ptr<const MemTable> memtable,
     std::span<const std::shared_ptr<const MemTable>> immutables,
     std::shared_ptr<const Version> version, TableCache& table_cache,
-    const InternalKeyComparator&& comparator, const TableReadOptions& options) = delete;
+    const InternalKeyComparator&& comparator, const TableReadOptions& options,
+    std::optional<ByteView> lower_bound = std::nullopt,
+    std::optional<ByteView> upper_bound = std::nullopt) = delete;
 
 [[nodiscard]] std::unique_ptr<InternalIterator> NewInternalIterator(
     std::shared_ptr<const MemTable> memtable, std::shared_ptr<const MemTable> immutable,

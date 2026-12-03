@@ -412,6 +412,7 @@ TEST_F(DatabaseTest, SlowsEachWriteOnceWhileLevel0HasEightFiles) {
 
     EXPECT_EQ(executor_.RunAll(), 1);
     EXPECT_EQ(Levels(), "0 1 1 0 0 0 0");
+    EXPECT_EQ(database->GetStats().write_delays, 3U);
 }
 
 TEST_F(DatabaseTest, StopsWritesThatNeedAMemtableWhileLevel0HasTwelveFiles) {
@@ -436,6 +437,7 @@ TEST_F(DatabaseTest, StopsWritesThatNeedAMemtableWhileLevel0HasTwelveFiles) {
     EXPECT_EQ(executor_.RunAll(), 1);
     EXPECT_EQ(Get(*database, "b"), Large());
     EXPECT_EQ(Get(*database, "c"), "1");
+    EXPECT_GE(database->GetStats().write_stalls, 1U);
 }
 
 TEST_F(DatabaseTest, ReadsAndStateProceedWhileWalRotationSyncsDirectory) {

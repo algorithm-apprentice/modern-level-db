@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 
+#include "modern_leveldb/base/bytes.h"
 #include "modern_leveldb/base/comparator.h"
 
 namespace modern_leveldb {
@@ -85,6 +86,11 @@ struct ReadOptions {
     const Snapshot* snapshot = nullptr;
     // Controls new block-cache insertions, not existing hits, table reuse, or OS caching.
     bool fill_cache = true;
+    // Optional inclusive lower bound and exclusive upper bound [lower, upper)
+    // for Database::NewIterator. Copied during NewIterator so caller storage need
+    // only outlive that call; ignored by Get and MultiGet.
+    std::optional<ByteView> iterate_lower_bound{};
+    std::optional<ByteView> iterate_upper_bound{};
 };
 
 struct MultiGetOptions {

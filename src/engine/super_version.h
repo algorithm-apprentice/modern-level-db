@@ -46,6 +46,14 @@ struct SuperVersion final {
         return {inline_immutable_ptrs.data(), inline_immutable_count};
     }
 
+    [[nodiscard]] std::span<const std::shared_ptr<const MemTable>> immutable_owners()
+        const noexcept {
+        if (!overflow_immutables.empty()) {
+            return overflow_immutables;
+        }
+        return {inline_immutables.data(), inline_immutable_count};
+    }
+
     // Pre-reserve overflow buffers before an allocation-sensitive commit point.
     void ReserveImmutables(std::size_t max_immutables) {
         if (max_immutables > InlineImmutableCapacity) {

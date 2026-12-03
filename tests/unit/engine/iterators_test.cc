@@ -970,5 +970,92 @@ TEST_F(InternalIteratorTest, OpensNoTableWhenCreated) {
     EXPECT_FALSE(merged->valid());
 }
 
+TEST_F(InternalIteratorTest, RangeBoundsPruneNonOverlappingL0AndSortedLevelFiles) {
+    const auto version = MakeVersion({
+        {0, WriteTable(10, {{"a", 1}, {"b", 1}})},
+        {0, WriteTable(11, {{"d", 2}, {"f", 2}})},
+        {0, WriteTable(12, {{"h", 3}, {"i", 3}})},
+        {1, WriteTable(20, {{"a", 1}, {"c", 1}})},
+        {1, WriteTable(21, {{"d", 1}, {"f", 1}})},
+        {1, WriteTable(22, {{"g", 1}, {"i", 1}})},
+    });
+    auto mem = std::make_shared<MemTable>(BytewiseComparator());
+    const std::span<const std::shared_ptr<const MemTable>> no_immutables;
+
+    // [d, g): keeps L0#11 and L1#21 only; files 10, 12, 20, 22 are never opened.
+    {
+        const std::size_t start = Now();
+        const auto it = NewInternalIterator(mem, no_immutables, version, cache_, comparator_, {},
+                                            AsBytes("d"), AsBytes("g"));
+        const std::vector<std::string> forward = ScanForward(*it);
+        EXPECT_EQ(forward, (std::vector<std::string>{"d@2=d", "d@1=d", "f@2=f", "f@1=f"}));
+        EXPECT_EQ(OpenedSince(start), (std::vector<std::uint64_t>{11, 21}));
+    }
+
+    // Exact boundary behavior: lower=="c" includes L1#20 (largest=="c");
+    // upper=="d" excludes L0#11 and L1#21 (smallest=="d").
+    {
+        const std::size_t start = Now();
+        const auto it = NewInternalIterator(mem, no_immutables, version, cache_, comparator_, {},
+                                            AsBytes("c"), AsBytes("d"));
+        const std::vector<std::string> forward = ScanForward(*it);
+        EXPECT_EQ(forward, (std::vector<std::string>{"a@1=a", "c@1=c"}));
+        EXPECT_EQ(OpenedSince(start), (std::vector<std::uint64_t>{20}));
+    }
+
+    // Lower bound only [g, inf) prunes lower files while keeping every upper file.
+    {
+        const std::size_t start = Now();
+        const auto it = NewInternalIterator(mem, no_immutables, version, cache_, comparator_, {},
+                                            AsBytes("g"), std::nullopt);
+        const std::vector<std::string> forward = ScanForward(*it);
+        EXPECT_EQ(forward, (std::vector<std::string>{"g@1=g", "h@3=h", "i@3=i", "i@1=i"}));
+        EXPECT_EQ(OpenedSince(start), (std::vector<std::uint64_t>{12, 22}));
+    }
+
+    // Range past all files opens zero tables.
+    {
+        const std::size_t start = Now();
+        const auto it = NewInternalIterator(mem, no_immutables, version, cache_, comparator_, {},
+                                            AsBytes("x"), AsBytes("z"));
+        EXPECT_TRUE(ScanForward(*it).empty());
+        EXPECT_TRUE(OpenedSince(start).empty());
+    }
+
+    // Inverted/empty range [g, d) and [e, e) skip memtables and open zero tables.
+    {
+        mem->Add(9, ValueKind::Value, AsBytes("e"), AsBytes("mem-e"));
+        const std::size_t start = Now();
+        const auto it = NewInternalIterator(mem, no_immutables, version, cache_, comparator_, {},
+                                            AsBytes("g"), AsBytes("d"));
+        EXPECT_TRUE(ScanForward(*it).empty());
+        EXPECT_TRUE(OpenedSince(start).empty());
+        // Direct AppendLevelIterators also prunes inverted/empty ranges falling inside a file.
+        std::vector<std::unique_ptr<InternalIterator>> direct_children;
+        AppendLevelIterators(version, 0, version->files(0), cache_, comparator_, {},
+                             direct_children, AsBytes("e"), AsBytes("e"));
+        AppendLevelIterators(version, 1, version->files(1), cache_, comparator_, {},
+                             direct_children, AsBytes("f"), AsBytes("e"));
+        EXPECT_TRUE(direct_children.empty());
+    }
+
+    // Engaged empty ByteView{} upper bound excludes every non-empty key, while empty lower bound
+    // includes all keys >= "".
+    {
+        const std::size_t start = Now();
+        const auto empty_upper =
+            NewInternalIterator(std::make_shared<MemTable>(BytewiseComparator()), no_immutables,
+                                version, cache_, comparator_, {}, std::nullopt, ByteView{});
+        EXPECT_TRUE(ScanForward(*empty_upper).empty());
+        EXPECT_TRUE(OpenedSince(start).empty());
+
+        const auto empty_lower =
+            NewInternalIterator(std::make_shared<MemTable>(BytewiseComparator()), no_immutables,
+                                version, cache_, comparator_, {}, ByteView{}, AsBytes("b"));
+        EXPECT_EQ(ScanForward(*empty_lower),
+                  (std::vector<std::string>{"a@1=a", "a@1=a", "b@1=b", "c@1=c"}));
+    }
+}
+
 }  // namespace
 }  // namespace modern_leveldb

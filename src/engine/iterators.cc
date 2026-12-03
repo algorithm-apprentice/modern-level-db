@@ -456,6 +456,51 @@ private:
     bool forward_ = true;
 };
 
+bool IsEmptyRange(const Comparator& user_comparator, std::optional<ByteView> lower_bound,
+                  std::optional<ByteView> upper_bound) noexcept {
+    return lower_bound.has_value() && upper_bound.has_value() &&
+           user_comparator.Compare(*lower_bound, *upper_bound) >= 0;
+}
+
+bool FileOverlapsBounds(const FileMetadata& file, const Comparator& user_comparator,
+                        std::optional<ByteView> lower_bound,
+                        std::optional<ByteView> upper_bound) noexcept {
+    if (lower_bound.has_value() &&
+        user_comparator.Compare(file.largest.user_key(), *lower_bound) < 0) {
+        return false;
+    }
+    if (upper_bound.has_value() &&
+        user_comparator.Compare(file.smallest.user_key(), *upper_bound) >= 0) {
+        return false;
+    }
+    return true;
+}
+
+std::span<const Version::File> PruneSortedLevel(std::span<const Version::File> files,
+                                                const Comparator& user_comparator,
+                                                std::optional<ByteView> lower_bound,
+                                                std::optional<ByteView> upper_bound) noexcept {
+    std::size_t begin = 0;
+    if (lower_bound.has_value()) {
+        const auto it = std::lower_bound(
+            files.begin(), files.end(), *lower_bound,
+            [&](const Version::File& file, ByteView bound) {
+                return user_comparator.Compare(file->largest.user_key(), bound) < 0;
+            });
+        begin = static_cast<std::size_t>(it - files.begin());
+    }
+    std::size_t end = files.size();
+    if (upper_bound.has_value()) {
+        const auto it = std::lower_bound(
+            files.begin() + static_cast<std::ptrdiff_t>(begin), files.end(), *upper_bound,
+            [&](const Version::File& file, ByteView bound) {
+                return user_comparator.Compare(file->smallest.user_key(), bound) < 0;
+            });
+        end = static_cast<std::size_t>(it - files.begin());
+    }
+    return files.subspan(begin, end - begin);
+}
+
 }  // namespace
 
 std::unique_ptr<InternalIterator> NewMemTableIterator(std::shared_ptr<const MemTable> memtable) {
@@ -474,15 +519,28 @@ std::unique_ptr<InternalIterator> NewLevelIterator(std::shared_ptr<const Version
 void AppendLevelIterators(std::shared_ptr<const Version> version, std::uint32_t level,
                           std::span<const Version::File> files, TableCache& table_cache,
                           const InternalKeyComparator& comparator, const TableReadOptions& options,
-                          std::vector<std::unique_ptr<InternalIterator>>& children) {
+                          std::vector<std::unique_ptr<InternalIterator>>& children,
+                          std::optional<ByteView> lower_bound,
+                          std::optional<ByteView> upper_bound) {
+    const Comparator& user_comparator = comparator.user_comparator();
+    if (IsEmptyRange(user_comparator, lower_bound, upper_bound)) {
+        return;
+    }
     if (level == 0) {
         for (std::size_t index = 0; index < files.size(); ++index) {
+            if (!FileOverlapsBounds(*files[index], user_comparator, lower_bound, upper_bound)) {
+                continue;
+            }
             children.push_back(NewLevelIterator(version, files.subspan(index, 1), table_cache,
                                                 comparator, options));
         }
     } else if (!files.empty()) {
-        children.push_back(
-            NewLevelIterator(std::move(version), files, table_cache, comparator, options));
+        const std::span<const Version::File> pruned =
+            PruneSortedLevel(files, user_comparator, lower_bound, upper_bound);
+        if (!pruned.empty()) {
+            children.push_back(
+                NewLevelIterator(std::move(version), pruned, table_cache, comparator, options));
+        }
     }
 }
 
@@ -499,7 +557,11 @@ std::unique_ptr<InternalIterator> NewInternalIterator(
     std::shared_ptr<const MemTable> memtable,
     std::span<const std::shared_ptr<const MemTable>> immutables,
     std::shared_ptr<const Version> version, TableCache& table_cache,
-    const InternalKeyComparator& comparator, const TableReadOptions& options) {
+    const InternalKeyComparator& comparator, const TableReadOptions& options,
+    std::optional<ByteView> lower_bound, std::optional<ByteView> upper_bound) {
+    if (IsEmptyRange(comparator.user_comparator(), lower_bound, upper_bound)) {
+        return NewMergingIterator(comparator, {});
+    }
     std::vector<std::unique_ptr<InternalIterator>> children;
     children.push_back(NewMemTableIterator(std::move(memtable)));
     for (const std::shared_ptr<const MemTable>& immutable : immutables) {
@@ -507,7 +569,7 @@ std::unique_ptr<InternalIterator> NewInternalIterator(
     }
     for (std::uint32_t level = 0; level < NumLevels; ++level) {
         AppendLevelIterators(version, level, version->files(level), table_cache, comparator,
-                             options, children);
+                             options, children, lower_bound, upper_bound);
     }
     return NewMergingIterator(comparator, std::move(children));
 }
