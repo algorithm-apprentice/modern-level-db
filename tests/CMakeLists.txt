@@ -387,6 +387,24 @@ set_tests_properties(
   PROPERTIES LABELS cmake FIXTURES_REQUIRED shared_codec TIMEOUT 180
 )
 
+if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR MODERN_LEVELDB_HAVE_WINDOWS_FILE_SYSTEM)
+  add_test(
+    NAME cmake.install_package
+    COMMAND "${CMAKE_COMMAND}"
+      "-DBINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}/cmake/install_package"
+      "-DGENERATOR=${CMAKE_GENERATOR}"
+      "-DCOMPILER=${CMAKE_CXX_COMPILER}"
+      "-DC_COMPILER=${CMAKE_C_COMPILER}"
+      "-DBUILD_CONFIG=$<CONFIG>"
+      "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
+      "-DSNAPPY_SOURCE=${MODERN_LEVELDB_SNAPPY_SOURCE_DIR}"
+      "-DZSTD_SOURCE=${MODERN_LEVELDB_ZSTD_SOURCE_DIR}"
+      "-DCRC32C_SOURCE=${MODERN_LEVELDB_CRC32C_SOURCE_DIR}"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/install_package.cmake"
+  )
+  set_tests_properties(cmake.install_package PROPERTIES LABELS cmake TIMEOUT 300)
+endif()
+
 if(MODERN_LEVELDB_BUILD_EXTENDED_TESTS)
   add_subdirectory(extended)
 endif()

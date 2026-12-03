@@ -24,13 +24,19 @@ inline constexpr std::size_t PinAttempts = 8;
 struct Shard;
 struct Entry;
 
-struct Slot {
-    std::atomic<std::uint64_t> metadata{Empty};
-    std::array<std::byte, 16> key{};
+// Minimal 24-byte lease header shared by pooled Slot objects and Entry's
+// standalone uncached fallback so every indexed Entry avoids embedding a full
+// hash/clock Slot.
+struct LeaseBase {
     const Block* value = nullptr;
     Entry* owner = nullptr;
-    // These identities never change after the position becomes reachable.
     Shard* shard = nullptr;
+};
+
+struct Slot : LeaseBase {
+    std::atomic<std::uint64_t> metadata{Empty};
+    std::array<std::byte, 16> key{};
+    // These identities never change after the position becomes reachable.
     std::size_t clock_position = 0;
     // Writer-only membership bookkeeping is not read by a lookup or lease.
     std::size_t bucket_position = 0;
@@ -126,8 +132,8 @@ enum class PositionClaim { Skipped, LiveClaim, ErasedClaim };
 }
 
 // Only a pooled Erased last-pin transition returns pending cleanup. Null can
-// mean a standalone slot was destroyed; never inspect that slot afterward.
-[[nodiscard]] Shard* DropPin(Slot& slot) noexcept;
+// mean a standalone lease was destroyed; never inspect that lease afterward.
+[[nodiscard]] Shard* DropPin(LeaseBase& lease) noexcept;
 // Rechecks current eligibility under the permanent shard's writer mutex.
 void FinishRelease(Slot& slot, Shard& shard) noexcept;
 

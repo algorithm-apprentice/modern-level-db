@@ -224,6 +224,8 @@ private:
 
     [[nodiscard]] std::unique_ptr<SuperVersion> AllocateSuperVersion() const;
     void InstallSuperVersion(std::unique_ptr<SuperVersion> storage) noexcept;
+    [[nodiscard]] SequenceNumber CaptureReadSequence(SuperVersionGuard& sources,
+                                                     const DatabaseEngineReadOptions& options);
     void RecordDepletedSeek(const Version& version, const SeekCharge& seek);
     void ChargeSeekLockFree(const Version& version, const SeekCharge& seek);
 

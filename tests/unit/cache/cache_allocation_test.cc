@@ -33,6 +33,7 @@
 #include "table/block_builder.h"
 #include "table/block_cache.h"
 #include "table/clock_block_cache.h"
+#include "table/table.h"
 #include "table/table_builder.h"
 
 namespace {
@@ -965,6 +966,89 @@ TEST(CacheAllocationTest, VariableSizeEntryUsesUnsizedDeallocation) {
 
     EXPECT_EQ(deallocation.target_unsized_calls, 1U);
     EXPECT_EQ(deallocation.target_sized_calls, 0U);
+}
+
+TEST(CacheAllocationTest, UncompressedMappedTablePointReadAllocatesNoBlockOnHeap) {
+    class MappedBufferFile final : public RandomAccessFile {
+    public:
+        explicit MappedBufferFile(std::vector<std::byte> bytes) : bytes_(std::move(bytes)) {}
+
+        Result<std::size_t> Read(std::uint64_t offset, MutableByteView scratch) const override {
+            if (offset >= bytes_.size()) {
+                return std::size_t{0};
+            }
+            const std::size_t available = bytes_.size() - static_cast<std::size_t>(offset);
+            const std::size_t count = std::min(scratch.size(), available);
+            std::copy_n(bytes_.data() + offset, count, scratch.data());
+            return count;
+        }
+
+        std::optional<ByteView> TryReadView(std::uint64_t offset,
+                                            std::size_t size) const noexcept override {
+            if (offset > bytes_.size() || size > bytes_.size() - static_cast<std::size_t>(offset)) {
+                return std::nullopt;
+            }
+            return ByteView(bytes_.data() + static_cast<std::size_t>(offset), size);
+        }
+
+    private:
+        std::vector<std::byte> bytes_;
+    };
+
+    test_support::MemoryFileSystem file_system;
+    const std::filesystem::path dir("mapped-zero-alloc");
+    ASSERT_TRUE(file_system.CreateDir(dir).has_value());
+    const std::filesystem::path path = TableFileName(dir, 1);
+    auto writable = file_system.OpenWritable(path);
+    ASSERT_TRUE(writable.has_value());
+
+    const InternalKeyComparator comparator(BytewiseComparator());
+    TableBuilderOptions builder_options;
+    builder_options.compression = BlockCompression::None;
+    TableBuilder builder(std::move(*writable), comparator, builder_options);
+    const auto key_a = InternalKey::Create(AsBytes("alpha"), 1, ValueKind::Value).value();
+    const auto key_b = InternalKey::Create(AsBytes("beta"), 2, ValueKind::Value).value();
+    ASSERT_TRUE(builder.Add(key_a.encoded(), AsBytes("v1")).has_value());
+    ASSERT_TRUE(builder.Add(key_b.encoded(), AsBytes("v2")).has_value());
+    ASSERT_TRUE(builder.Finish().has_value());
+
+    const auto contents = file_system.Contents(path);
+    ASSERT_TRUE(contents.has_value());
+
+    BlockCache cache(64 * 1024);
+    for (BlockCache* active_cache : {static_cast<BlockCache*>(nullptr), &cache}) {
+        TableOptions read_table_options;
+        read_table_options.block_cache = active_cache;
+        auto opened = Table::Open(std::make_unique<MappedBufferFile>(*contents), contents->size(),
+                                  comparator, read_table_options);
+        ASSERT_TRUE(opened.has_value());
+        const auto& table = *opened;
+
+        const LookupKey lookup = LookupKey::CreateTrusted(AsBytes("beta"), 10);
+        std::vector<std::byte> value;
+        value.reserve(64);
+        AllocationSnapshot read_allocations;
+        Result<TableLookupKind> kind = TableLookupKind::Missing;
+        {
+            AllocationSession record(read_allocations);
+            kind = table->Get(lookup, value, TableReadOptions{});
+        }
+        ASSERT_TRUE(kind.has_value());
+        EXPECT_EQ(*kind, TableLookupKind::Value);
+        EXPECT_EQ(AsStringView(value), "v2");
+        if (active_cache != nullptr) {
+            EXPECT_EQ(active_cache->total_charge(), 0U);
+        }
+        // Uncompressed mapped reads construct Block inline inside BlockReference
+        // without heap-allocating Block.
+        for (std::size_t i = 0; i < std::min(read_allocations.calls, read_allocations.sizes.size());
+             ++i) {
+            EXPECT_LT(read_allocations.sizes[i], sizeof(Block));
+        }
+#if !defined(_ITERATOR_DEBUG_LEVEL) || _ITERATOR_DEBUG_LEVEL == 0
+        EXPECT_EQ(read_allocations.calls, 0U);
+#endif
+    }
 }
 
 }  // namespace
