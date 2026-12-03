@@ -243,11 +243,15 @@ private:
                                      bool sync);
     [[nodiscard]] Status CheckManualCompactionState() const;
     [[nodiscard]] bool NeedsCompaction() const;
+    [[nodiscard]] bool CanScheduleCompaction() const;
+    [[nodiscard]] bool CanRunBackgroundWork() const noexcept;
     [[nodiscard]] bool HasScheduledBackgroundWork() const noexcept;
     [[nodiscard]] bool HasActiveCompaction() const noexcept;
+    void WaitForDeeperLevelFlush(std::unique_lock<std::mutex>& lock);
     void MaybeScheduleBackgroundWork();
-    void FlushCall();
-    void CompactionCall();
+    void RunDualLaneTask(bool& scheduled,
+                         void (DatabaseEngine::*work)(std::unique_lock<std::mutex>&),
+                         const char* exception_message);
     void SharedBackgroundCall();
     void FlushImmutable(std::unique_lock<std::mutex>& lock);
     void BackgroundCompaction(std::unique_lock<std::mutex>& lock);

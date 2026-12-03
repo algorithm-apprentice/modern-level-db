@@ -131,11 +131,7 @@ SuperVersionCache::Lease SuperVersionCache::Acquire(std::mutex& engine_mutex) {
         return Lease{.sv = acquire_current(), .slot = nullptr, .from_tls = false};
     }
     if (prev != nullptr) {
-        auto* const cached = static_cast<SuperVersion*>(prev);
-        if (cached->version_number == version_number_.load(std::memory_order_acquire)) {
-            return Lease{.sv = cached, .slot = slot, .from_tls = true};
-        }
-        UnrefSuperVersion(cached);
+        return Lease{.sv = static_cast<SuperVersion*>(prev), .slot = slot, .from_tls = true};
     }
     SuperVersion* const fresh = acquire_current();
     return Lease{.sv = fresh, .slot = slot, .from_tls = true};

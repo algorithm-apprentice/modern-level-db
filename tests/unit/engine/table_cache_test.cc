@@ -1212,13 +1212,13 @@ TEST(TableReaderReuseStateTest, ExplicitEvictionsReturnCapacityWithoutReopeningC
     // Concurrent opens and evictions under capacity pressure exercise the CAS retry loop.
     {
         table_cache_detail::ReuseShard contended;
-        constexpr std::size_t HighCapacity = 10000;
+        constexpr std::size_t HighCapacity = 200000;
         std::barrier start(4);
         std::vector<std::jthread> workers;
         for (int worker = 0; worker < 4; ++worker) {
             workers.emplace_back([&] {
                 start.arrive_and_wait();
-                for (int i = 0; i < 500; ++i) {
+                for (int i = 0; i < 50000; ++i) {
                     contended.RecordOpen(HighCapacity);
                     contended.RecordEvict(HighCapacity);
                 }
@@ -1226,6 +1226,7 @@ TEST(TableReaderReuseStateTest, ExplicitEvictionsReturnCapacityWithoutReopeningC
         }
         workers.clear();
         EXPECT_TRUE(contended.enabled(HighCapacity));
+        EXPECT_EQ(contended.opens.load(), 0U);
     }
 
     // Once genuine capacity pressure closes the gate, later evictions cannot reopen it.

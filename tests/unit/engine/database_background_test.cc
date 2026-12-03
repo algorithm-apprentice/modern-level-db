@@ -1465,6 +1465,213 @@ TEST_F(DatabaseTest, CompactRangeAndBackgroundPathsHandleExceptionsAndStickyErro
         EXPECT_EQ(Get(*database, "k7"), "v7");
         EXPECT_EQ(Get(*database, "k8"), "v8");
     }
+
+    // 6. PickCompaction returning nullopt when a flush clears a queued seek compaction,
+    //    shared-executor CompactRange concurrency (manual_compaction_active_,
+    //    manual_compactions_waiting_, flush_running_ == true, compaction_running_ == true),
+    //    CompactRange waking to sticky_error_ after waiting on active compaction, and
+    //    CompactRange waiting on flush_committing_deeper_level_.
+    {
+        auto dir = directory_ / "seek-cleared-by-flush";
+        auto opened = DatabaseEngine::Open(options_, dir);
+        ASSERT_TRUE(opened.has_value());
+        const auto database = std::move(*opened);
+        ASSERT_TRUE(Put(*database, "z", "1").has_value());
+        for (int i = 0; i < 2; ++i) {
+            Fill(*database, "a");
+            ASSERT_TRUE(Put(*database, "z", "2").has_value());
+            ASSERT_TRUE(executor_.RunOne());
+        }
+        for (int i = 0; i < 105; ++i) {
+            ASSERT_EQ(Get(*database, "m"), "<none>");
+        }
+        // Seek compaction queued 1 task. Switching memtable queues a 2nd task; the first
+        // RunOne prioritizes Flush (installing a new Version that clears seek_statistics_),
+        // and the second RunOne enters Compact() where PickCompaction returns nullopt.
+        ASSERT_EQ(executor_.queued(), 1U);
+        Fill(*database, "b");
+        ASSERT_TRUE(Put(*database, "c", "1").has_value());
+        ASSERT_EQ(executor_.queued(), 2U);
+        ASSERT_TRUE(executor_.RunOne());
+        ASSERT_TRUE(executor_.RunOne());
+    }
+
+    // Shared-executor: concurrent Flush + Compaction (hits flush_running_ == true on 2nd worker),
+    // CompactRange waking to sticky_error_ after waiting behind failing compaction, and
+    // SharedBackgroundCall seeing manual_compaction_active_ == true.
+    {
+        auto dir = directory_ / "shared-overlap";
+        auto opened = DatabaseEngine::Open(options_, dir);
+        ASSERT_TRUE(opened.has_value());
+        const auto database = std::move(*opened);
+        // Warm up L2, L1, and 4 L0 tables.
+        for (int i = 0; i < 6; ++i) {
+            ASSERT_TRUE(Put(*database, "z", "1").has_value());
+            Fill(*database, "a");
+            EncodedWriteBatch empty;
+            ASSERT_TRUE(database->Write(empty, false).has_value());
+            ASSERT_TRUE(executor_.RunOne());
+        }
+        // 1 compaction task is queued. Switch memtable -> 2nd task queued.
+        // Hold Flush on OpensATable so worker 2 enters SharedBackgroundCall while flush_running_ == true
+        // and starts Compaction (which then fails with IO while CompactRange waits behind it!).
+        ASSERT_EQ(executor_.queued(), 1U);
+        Fill(*database, "b");
+        ASSERT_TRUE(Put(*database, "c", "1").has_value());
+        ASSERT_EQ(executor_.queued(), 2U);
+
+        Gate flush_gate;
+        Gate compact_gate;
+        struct HookReset {
+            MemoryFileSystem& fs;
+            Gate& g1;
+            Gate& g2;
+            ~HookReset() {
+                g1.Open();
+                g2.Open();
+                fs.SetOperationHook({});
+            }
+        } reset{file_system_, flush_gate, compact_gate};
+        std::atomic<int> opens = 0;
+        flush_gate.Close([](std::string_view) { return true; });
+        compact_gate.Close([](std::string_view) { return true; });
+        file_system_.SetOperationHook([&](std::string_view op) -> Status {
+            if (OpensATable(op)) {
+                const int n = ++opens;
+                if (n == 1) {
+                    return flush_gate(op);
+                }
+                if (n == 2) {
+                    static_cast<void>(compact_gate(op));
+                    return std::unexpected(Error::Io("shared compaction io failed"));
+                }
+            }
+            return {};
+        });
+
+        std::thread flush_worker([&] { ASSERT_TRUE(executor_.RunOne()); });
+        flush_gate.WaitUntilReached();
+        std::thread compact_worker([&] { ASSERT_TRUE(executor_.RunOne()); });
+        compact_gate.WaitUntilReached();
+
+        // Now compaction_running_ == true and flush_running_ == true. Release flush so
+        // CompactRange's FlushMemTable finishes and CompactRange enters wait behind compaction_running_.
+        flush_gate.Open();
+        flush_worker.join();
+        std::future<Status> manual = std::async(
+            std::launch::async, [&] { return database->CompactRange(std::nullopt, std::nullopt); });
+        executor_.WaitForTask();
+        ASSERT_TRUE(executor_.RunOne());  // Completes CompactRange's FlushMemTable.
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        // Release compact_gate -> compaction fails with IO -> CompactRange wakes and returns StickyError.
+        compact_gate.Open();
+        compact_worker.join();
+        const Status manual_status = manual.get();
+        ASSERT_FALSE(manual_status.has_value());
+        EXPECT_EQ(manual_status.error().code(), ErrorCode::Io);
+    }
+
+    // Shared-executor: manual_compactions_waiting_ > 0 prevents re-scheduling background compaction
+    // when an active compaction finishes while CompactRange is waiting for the compaction slot.
+    {
+        auto dir = directory_ / "shared-waiting-manual";
+        auto opened = DatabaseEngine::Open(options_, dir);
+        ASSERT_TRUE(opened.has_value());
+        const auto database = std::move(*opened);
+        for (int i = 0; i < 6; ++i) {
+            ASSERT_TRUE(Put(*database, "z", "1").has_value());
+            Fill(*database, "a");
+            EncodedWriteBatch empty;
+            ASSERT_TRUE(database->Write(empty, false).has_value());
+            ASSERT_TRUE(executor_.RunOne());
+        }
+        ASSERT_EQ(executor_.queued(), 1U);
+
+        Gate compact_gate;
+        struct HookReset {
+            MemoryFileSystem& fs;
+            Gate& g;
+            ~HookReset() {
+                g.Open();
+                fs.SetOperationHook({});
+            }
+        } reset{file_system_, compact_gate};
+        std::atomic<bool> hold_compact = true;
+        compact_gate.Close([](std::string_view) { return true; });
+        file_system_.SetOperationHook([&](std::string_view op) -> Status {
+            if (OpensATable(op) && hold_compact.exchange(false, std::memory_order_acq_rel)) {
+                return compact_gate(op);
+            }
+            return {};
+        });
+
+        std::thread compact_worker([&] { ASSERT_TRUE(executor_.RunOne()); });
+        compact_gate.WaitUntilReached();
+
+        ASSERT_TRUE(Put(*database, "q", "1").has_value());
+        std::future<Status> manual = std::async(
+            std::launch::async, [&] { return database->CompactRange(std::nullopt, std::nullopt); });
+        executor_.WaitForTask();
+        ASSERT_TRUE(executor_.RunOne());  // Completes CompactRange's FlushMemTable.
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        // Now CompactRange is parked in wait with manual_compactions_waiting_ == 1.
+        compact_gate.Open();
+        compact_worker.join();
+        ASSERT_TRUE(manual.get().has_value());
+    }
+
+    // Shared-executor: manual_compaction_active_ == true seen by SharedBackgroundCall &
+    // MaybeScheduleBackgroundWork.
+    {
+        auto dir = directory_ / "shared-manual-active";
+        auto opened = DatabaseEngine::Open(options_, dir);
+        ASSERT_TRUE(opened.has_value());
+        const auto database = std::move(*opened);
+        // Seed L2, L1, and 4 L0 tables so 1 background compaction task is queued.
+        for (int i = 0; i < 6; ++i) {
+            ASSERT_TRUE(Put(*database, "z", "1").has_value());
+            Fill(*database, "a");
+            EncodedWriteBatch empty;
+            ASSERT_TRUE(database->Write(empty, false).has_value());
+            ASSERT_TRUE(executor_.RunOne());
+        }
+        ASSERT_EQ(executor_.queued(), 1U);
+
+        ASSERT_TRUE(Put(*database, "p", "1").has_value());
+        Gate manual_gate;
+        struct HookReset {
+            MemoryFileSystem& fs;
+            Gate& g;
+            ~HookReset() {
+                g.Open();
+                fs.SetOperationHook({});
+            }
+        } reset{file_system_, manual_gate};
+        std::atomic<int> opens = 0;
+        manual_gate.Close([](std::string_view) { return true; });
+        file_system_.SetOperationHook([&](std::string_view op) -> Status {
+            // Open #1 is CompactRange's FlushMemTable(); open #2 is RewriteCompaction.
+            if (OpensATable(op) && ++opens == 2) {
+                return manual_gate(op);
+            }
+            return {};
+        });
+        std::future<Status> manual = std::async(
+            std::launch::async, [&] { return database->CompactRange(std::nullopt, std::nullopt); });
+        while (executor_.queued() < 2U) {
+            std::this_thread::yield();
+        }
+        // Run CompactRange's flush; CompactRange then enters RewriteCompaction and blocks on manual_gate.
+        ASSERT_TRUE(executor_.RunOne());
+        manual_gate.WaitUntilReached();
+
+        // Now manual_compaction_active_ == true and 1 background task is still queued in executor_.
+        // Running it hits !manual_compaction_active_ == false in SharedBackgroundCall, and
+        // MaybeScheduleBackgroundWork sees !manual_compaction_active_ == false.
+        ASSERT_TRUE(executor_.RunOne());
+        manual_gate.Open();
+        ASSERT_TRUE(manual.get().has_value());
+    }
 }
 
 TEST_F(DatabaseTest, QueuesMoreThanFourImmutablesThroughSuperVersionOverflowPath) {

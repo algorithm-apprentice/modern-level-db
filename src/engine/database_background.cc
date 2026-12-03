@@ -1,3 +1,4 @@
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -114,12 +115,26 @@ Status DatabaseEngine::CompactRange(std::optional<ByteView> begin, std::optional
                 }
                 ~ManualWaitGuard() { Release(); }
             };
+            struct ManualActiveGuard {
+                bool& active_flag;
+                std::condition_variable& cv;
+                bool owned = true;
+                void Release() noexcept {
+                    if (owned) {
+                        active_flag = false;
+                        owned = false;
+                        cv.notify_all();
+                    }
+                }
+                ~ManualActiveGuard() { Release(); }
+            };
             ++manual_compactions_waiting_;
             ManualWaitGuard wait_guard{manual_compactions_waiting_};
-            background_finished_.wait(lock, [this] {
-                return !HasActiveCompaction() && !flush_committing_deeper_level_;
-            });
+            background_finished_.wait(lock, [this] { return !HasActiveCompaction(); });
             wait_guard.Release();
+            manual_compaction_active_ = true;
+            ManualActiveGuard active_guard{manual_compaction_active_, background_finished_};
+            WaitForDeeperLevelFlush(lock);
             if (const Status state = CheckManualCompactionState(); !state.has_value()) {
                 return state;
             }
@@ -128,11 +143,11 @@ Status DatabaseEngine::CompactRange(std::optional<ByteView> begin, std::optional
                 PickRangeCompaction(current, comparator_, level, current_begin, end,
                                     policy_.max_file_size, begin_exclusive);
             if (!compaction.has_value()) {
+                active_guard.Release();
                 MaybeScheduleBackgroundWork();
                 break;
             }
             const InternalKey last_key = compaction->compact_pointer;
-            manual_compaction_active_ = true;
             std::vector<std::uint64_t> outputs;
             bool compacted = false;
             try {
@@ -147,8 +162,6 @@ Status DatabaseEngine::CompactRange(std::optional<ByteView> begin, std::optional
                     pending_outputs_.erase(number);
                 }
                 RecordException("manual compaction stopped with an exception");
-                manual_compaction_active_ = false;
-                background_finished_.notify_all();
                 throw;
             }
             for (const std::uint64_t number : outputs) {
@@ -157,9 +170,8 @@ Status DatabaseEngine::CompactRange(std::optional<ByteView> begin, std::optional
             if (compacted) {
                 RemoveObsoleteFiles(lock);
             }
-            manual_compaction_active_ = false;
+            active_guard.Release();
             MaybeScheduleBackgroundWork();
-            background_finished_.notify_all();
             if (const Status state = CheckManualCompactionState(); !state.has_value()) {
                 return state;
             }
@@ -189,6 +201,14 @@ bool DatabaseEngine::NeedsCompaction() const {
     return seek_statistics_.HasFileToCompact(current);
 }
 
+bool DatabaseEngine::CanScheduleCompaction() const {
+    return !manual_compaction_active_ && manual_compactions_waiting_ == 0 && NeedsCompaction();
+}
+
+bool DatabaseEngine::CanRunBackgroundWork() const noexcept {
+    return !closing_ && !sticky_error_.has_value();
+}
+
 bool DatabaseEngine::HasScheduledBackgroundWork() const noexcept {
     return flush_scheduled_ || compaction_scheduled_ || flush_running_ || compaction_running_ ||
            shared_pending_tasks_ > 0 || manual_compaction_active_;
@@ -198,8 +218,12 @@ bool DatabaseEngine::HasActiveCompaction() const noexcept {
     return compaction_scheduled_ || compaction_running_ || manual_compaction_active_;
 }
 
+void DatabaseEngine::WaitForDeeperLevelFlush(std::unique_lock<std::mutex>& lock) {
+    background_finished_.wait(lock, [this] { return !flush_committing_deeper_level_; });
+}
+
 void DatabaseEngine::MaybeScheduleBackgroundWork() {
-    if (closing_ || sticky_error_.has_value()) {
+    if (!CanRunBackgroundWork()) {
         return;
     }
     if (!shared_executor_) {
@@ -207,8 +231,10 @@ void DatabaseEngine::MaybeScheduleBackgroundWork() {
             flush_scheduled_ = true;
             Status scheduled;
             try {
-                scheduled =
-                    flush_executor_.get()->Schedule([this](std::stop_token) { FlushCall(); });
+                scheduled = flush_executor_.get()->Schedule([this](std::stop_token) {
+                    RunDualLaneTask(flush_scheduled_, &DatabaseEngine::FlushImmutable,
+                                    "background flush stopped with an exception");
+                });
             } catch (...) {  // GCOVR_EXCL_START: owned SerialExecutor only fails on OOM
                 flush_scheduled_ = false;
                 RecordException("scheduling background flush threw an exception");
@@ -220,13 +246,14 @@ void DatabaseEngine::MaybeScheduleBackgroundWork() {
                 return;
             }  // GCOVR_EXCL_STOP
         }
-        if (!compaction_scheduled_ && !manual_compaction_active_ &&
-            manual_compactions_waiting_ == 0 && NeedsCompaction()) {
+        if (!compaction_scheduled_ && CanScheduleCompaction()) {
             compaction_scheduled_ = true;
             Status scheduled;
             try {
-                scheduled = compaction_executor_.get()->Schedule(
-                    [this](std::stop_token) { CompactionCall(); });
+                scheduled = compaction_executor_.get()->Schedule([this](std::stop_token) {
+                    RunDualLaneTask(compaction_scheduled_, &DatabaseEngine::BackgroundCompaction,
+                                    "background compaction stopped with an exception");
+                });
             } catch (...) {  // GCOVR_EXCL_START: owned SerialExecutor only fails on OOM
                 compaction_scheduled_ = false;
                 RecordException("scheduling background compaction threw an exception");
@@ -244,8 +271,7 @@ void DatabaseEngine::MaybeScheduleBackgroundWork() {
     if (!flush_running_ && write_buffers_.has_immutable()) {
         ++needed;
     }
-    if (!compaction_running_ && !manual_compaction_active_ && manual_compactions_waiting_ == 0 &&
-        NeedsCompaction()) {
+    if (!compaction_running_ && CanScheduleCompaction()) {
         ++needed;
     }
     while (shared_pending_tasks_ < needed) {
@@ -267,30 +293,18 @@ void DatabaseEngine::MaybeScheduleBackgroundWork() {
     }
 }
 
-void DatabaseEngine::FlushCall() {
+void DatabaseEngine::RunDualLaneTask(
+    bool& scheduled, void (DatabaseEngine::*work)(std::unique_lock<std::mutex>&),
+    const char* exception_message) {
     std::unique_lock lock(mutex_);
-    if (!closing_ && !sticky_error_.has_value()) {
+    if (CanRunBackgroundWork()) {
         try {
-            FlushImmutable(lock);
+            (this->*work)(lock);
         } catch (...) {
-            RecordException("background flush stopped with an exception");
+            RecordException(exception_message);
         }
     }
-    flush_scheduled_ = false;
-    MaybeScheduleBackgroundWork();
-    background_finished_.notify_all();
-}
-
-void DatabaseEngine::CompactionCall() {
-    std::unique_lock lock(mutex_);
-    if (!closing_ && !sticky_error_.has_value() && !manual_compaction_active_) {
-        try {
-            BackgroundCompaction(lock);
-        } catch (...) {
-            RecordException("background compaction stopped with an exception");
-        }
-    }
-    compaction_scheduled_ = false;
+    scheduled = false;
     MaybeScheduleBackgroundWork();
     background_finished_.notify_all();
 }
@@ -298,7 +312,7 @@ void DatabaseEngine::CompactionCall() {
 void DatabaseEngine::SharedBackgroundCall() {
     std::unique_lock lock(mutex_);
     --shared_pending_tasks_;
-    if (!closing_ && !sticky_error_.has_value()) {
+    if (CanRunBackgroundWork()) {
         if (!flush_running_ && write_buffers_.has_immutable()) {
             flush_running_ = true;
             try {
@@ -307,7 +321,8 @@ void DatabaseEngine::SharedBackgroundCall() {
                 RecordException("background flush stopped with an exception");
             }
             flush_running_ = false;
-        } else if (!compaction_running_ && !manual_compaction_active_) {
+        } else if (!manual_compaction_active_) {
+            assert(!compaction_running_);
             compaction_running_ = true;
             try {
                 BackgroundCompaction(lock);
@@ -436,7 +451,7 @@ void DatabaseEngine::BackgroundCompaction(std::unique_lock<std::mutex>& lock) {
 
 bool DatabaseEngine::Compact(std::unique_lock<std::mutex>& lock,
                              std::vector<std::uint64_t>& outputs) {
-    background_finished_.wait(lock, [this] { return !flush_committing_deeper_level_; });
+    WaitForDeeperLevelFlush(lock);
     const std::shared_ptr<const Version> current = versions_->current();
     const std::optional<Compaction> compaction =
         PickCompaction(current, comparator_, versions_->compact_pointers(),

@@ -684,6 +684,8 @@ TEST_F(DatabaseSeekTest, EngineMultiGetHandlesEmptyImplicitSnapshotSeekChargingA
     }
 
     // Repeat with concurrent workers over a fresh database with L1+L2 tables.
+    // Give each of the 4 workers >100 seeks so multiple slices observe budget depletion
+    // and exercise the post-join HasRecordedHint() short-circuit deterministically.
     auto second_opened = DatabaseEngine::Open(options_, directory_ / "concurrent-seek");
     ASSERT_TRUE(second_opened.has_value()) << second_opened.error().ToString();
     const auto second = std::move(*second_opened);
@@ -693,8 +695,9 @@ TEST_F(DatabaseSeekTest, EngineMultiGetHandlesEmptyImplicitSnapshotSeekChargingA
         ASSERT_TRUE(Put(*second, "z", "2").has_value());
         ASSERT_TRUE(executor_.RunOne());
     }
-    const auto charged = second->MultiGet(missing_keys, {}, 4);
-    ASSERT_EQ(charged.size(), missing_keys.size());
+    std::vector<ByteView> concurrent_missing_keys(500, AsBytes("m"));
+    const auto charged = second->MultiGet(concurrent_missing_keys, {}, 4);
+    ASSERT_EQ(charged.size(), concurrent_missing_keys.size());
     for (const auto& entry : charged) {
         ASSERT_TRUE(entry.has_value());
         EXPECT_FALSE(entry->has_value());
