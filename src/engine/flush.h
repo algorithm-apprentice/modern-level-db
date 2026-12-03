@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 
 #include "engine/table_cache.h"
 #include "format/internal_key.h"
@@ -39,6 +40,13 @@ inline constexpr std::uint32_t MaxMemTableOutputLevel = 2;
                                                        ByteView smallest_user_key,
                                                        ByteView largest_user_key,
                                                        std::uint64_t target_file_size);
+
+// Builds and syncs the flushed table without selecting its placement level yet.
+// Returns std::nullopt when the memtable is empty (no file created).
+[[nodiscard]] Result<std::optional<FileMetadata>> BuildFlushedTable(
+    FileSystem& file_system, const std::filesystem::path& directory,
+    const InternalKeyComparator& comparator, const FlushOptions& options, TableCache& table_cache,
+    const MemTable& memtable, std::uint64_t number);
 
 // Writes the memtable to table `number` with BuildTable, syncs the directory,
 // and returns an edit that adds the table at the level that

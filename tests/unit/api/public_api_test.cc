@@ -62,9 +62,12 @@ TEST(PublicOptionsTest, DefaultsToComparatorSafeAutomaticFullFiltering) {
 TEST(PublicOptionsTest, ReaderReuseHasAnExplicitCopyableControl) {
     Options options;
     EXPECT_FALSE(options.reuse_table_readers);
+    EXPECT_EQ(options.max_write_buffer_number, 2U);
     options.reuse_table_readers = true;
+    options.max_write_buffer_number = 4U;
     const Options copied = options;
     EXPECT_TRUE(copied.reuse_table_readers);
+    EXPECT_EQ(copied.max_write_buffer_number, 4U);
 }
 
 TEST(PublicOptionsTest, InvalidFilterLayoutIsRejectedEvenWhenFiltersAreDisabled) {

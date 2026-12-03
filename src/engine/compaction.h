@@ -1,6 +1,7 @@
 #ifndef MODERN_LEVELDB_ENGINE_COMPACTION_H_
 #define MODERN_LEVELDB_ENGINE_COMPACTION_H_
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -29,9 +30,11 @@ struct CompactionHooks {
     // Returns a fresh file number for an output and protects it from
     // obsolete-file cleanup.
     std::function<std::uint64_t()> new_file_number;
-    // Runs before each input entry, where the engine flushes a pending immutable
-    // memtable. An error stops the compaction, such as when the database closes.
+    // Optional callback invoked before each input entry. An error stops the
+    // compaction.
     std::function<Status()> before_entry;
+    // Optional fast lock-free stop flag checked before each input entry.
+    const std::atomic<bool>* stop_flag = nullptr;
 };
 
 // Merges overlapping level-0 files individually and each deeper level as a

@@ -824,5 +824,28 @@ TEST_F(TableBuilderTest, ReadsBackEveryEntryWithMatchingFiltersAndIndexKeys) {
     }
 }
 
+TEST_F(TableBuilderTest, DeduplicatesAdjacentUserKeysInFullTableFilter) {
+    TableBuilderOptions options;
+    options.filter_policy = BloomFilterPolicy(10);
+    options.filter_layout = FilterLayout::FullTable;
+    auto builder = MakeBuilder(options);
+    // 100 MVCC versions of one user key plus one distinct key: deduplicated to 2
+    // distinct user keys (1 region = 80 bytes) instead of 101 keys (2 regions = 144 bytes).
+    for (SequenceNumber seq = 100; seq >= 1; --seq) {
+        const ValueKind kind = (seq % 2 == 0) ? ValueKind::Value : ValueKind::Deletion;
+        ASSERT_TRUE(builder->Add(Key("dup", seq, kind), AsBytes("v")).has_value());
+    }
+    ASSERT_TRUE(builder->Add(Key("other", 1), AsBytes("w")).has_value());
+    ASSERT_TRUE(builder->Finish().has_value());
+
+    TableContents table;
+    ReadTable(state_->data, comparator_, table);
+    ASSERT_TRUE(table.filter_handle.has_value());
+    EXPECT_EQ(table.filter_handle->size, 80U);
+    ASSERT_TRUE(table.full_filter.has_value());
+    EXPECT_TRUE(table.full_filter->KeyMayMatch(AsBytes("dup")));
+    EXPECT_TRUE(table.full_filter->KeyMayMatch(AsBytes("other")));
+}
+
 }  // namespace
 }  // namespace modern_leveldb

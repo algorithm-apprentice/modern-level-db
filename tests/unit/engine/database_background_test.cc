@@ -750,45 +750,117 @@ TEST_F(DatabaseTest, FlushesDuringACompactionSoThatWritersProceed) {
         Cycle(*database);
     }
     ASSERT_EQ(executor_.queued(), 1U);
-    // Hold the compaction at its output's open.
+    // Hold ONLY the first table open (the compaction's output) while letting
+    // concurrent flush table opens proceed unimpeded.
     Gate output;
-    output.Close(OpensATable);
-    Gate cleanup;
-    file_system_.SetOperationHook([&](std::string_view operation) {
-        static_cast<void>(output(operation));
-        return cleanup(operation);
+    std::atomic<int> table_opens = 0;
+    file_system_.SetOperationHook([&](std::string_view operation) -> Status {
+        if (OpensATable(operation) && ++table_opens == 1) {
+            return output(operation);
+        }
+        return {};
     });
-    std::optional<bool> ran;
-    std::thread runner([&] { ran = executor_.RunOne(); });
+    output.Close([](std::string_view) { return true; });
+    std::optional<bool> compaction_ran;
+    std::thread compaction_runner([&] { compaction_ran = executor_.RunOne(); });
     output.WaitUntilReached();
 
-    // A switch makes an immutable memtable, and a write that needs another
-    // switch waits for it.
-    const std::uint64_t old_log = Numbers(FileType::Log).back();
+    // A switch makes an immutable memtable and schedules a concurrent flush task,
+    // and a write that needs another switch waits for the immutable slot.
     Fill(*database, "b");
     ASSERT_TRUE(Put(*database, "c", "1").has_value());
+    EXPECT_EQ(executor_.queued(), 1U);
     Fill(*database, "d");
     std::future<Status> written =
         std::async(std::launch::async, [&] { return Put(*database, "e", "1"); });
     EXPECT_EQ(written.wait_for(std::chrono::milliseconds(20)), std::future_status::timeout);
 
-    // The compaction flushes the immutable memtable before its next entry, and
-    // the write proceeds while the compaction is held in that flush's cleanup.
-    const std::string removal = "remove " + Numbered(old_log, ".log");
-    cleanup.Close([removal](std::string_view operation) { return operation == removal; });
-    output.Open();
-    cleanup.WaitUntilReached();
+    // Run the queued flush while compaction remains paused at its output open:
+    // the writer unblocks immediately without waiting on compaction.
+    ASSERT_TRUE(executor_.RunOne());
     EXPECT_EQ(written.wait_for(std::chrono::seconds(10)), std::future_status::ready);
-    cleanup.Open();
-    runner.join();
+    EXPECT_TRUE(written.get().has_value());
+    ASSERT_TRUE(executor_.RunOne());
+
+    output.Open();
+    compaction_runner.join();
     file_system_.SetOperationHook({});
 
-    EXPECT_TRUE(written.get().has_value());
-    EXPECT_EQ(ran, true);
-    // The writer's switch made another immutable memtable, which the compaction
-    // flushed before its next entry too. Neither flush was among its inputs.
+    EXPECT_EQ(compaction_ran, true);
     EXPECT_EQ(Levels(), "2 1 1 0 0 0 0");
     EXPECT_EQ(executor_.queued(), 0U);
+    EXPECT_EQ(Get(*database, "b"), Large());
+    EXPECT_EQ(Get(*database, "d"), Large());
+    EXPECT_EQ(Get(*database, "e"), "1");
+}
+
+TEST_F(DatabaseTest, ConcurrentFlushCompletesAndUnblocksWritersWhileCompactionIsPaused) {
+    // Declare hook state before database so teardown cannot destroy locals while
+    // default background threads are still running.
+    std::atomic<bool> compaction_paused = false;
+    Gate compaction_gate;
+    std::atomic<int> table_opens = 0;
+    struct HookCleanup {
+        MemoryFileSystem& fs;
+        Gate& gate;
+        ~HookCleanup() {
+            gate.Open();
+            fs.SetOperationHook({});
+        }
+    } cleanup{file_system_, compaction_gate};
+
+    // Use default dual SerialExecutor lanes (no injected executor).
+    DatabaseEngineOptions options = options_;
+    options.executor = nullptr;
+    auto opened = DatabaseEngine::Open(options, directory_);
+    ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+    const auto database = std::move(*opened);
+
+    // Warm up levels 2 and 1, then trigger L0 compaction by writing 4 L0 tables.
+    auto flush_cycle = [&] {
+        ASSERT_TRUE(Put(*database, "z", "1").has_value());
+        Fill(*database, "a");
+        ASSERT_TRUE(database->FlushMemTable().has_value());
+    };
+    flush_cycle();
+    flush_cycle();
+    ASSERT_EQ(Levels(), "0 1 1 0 0 0 0");
+
+    // Pause the FIRST compaction table open (which starts once L0 hits 4).
+    compaction_gate.Close([](std::string_view) { return true; });
+    file_system_.SetOperationHook([&](std::string_view operation) -> Status {
+        // Hold only the 5th table open (after 4 L0 flushes, that is compaction's output).
+        if (OpensATable(operation) && ++table_opens == 5) {
+            compaction_paused.store(true, std::memory_order_release);
+            return compaction_gate(operation);
+        }
+        return {};
+    });
+
+    for (std::uint32_t i = 0; i < Level0CompactionTrigger; ++i) {
+        flush_cycle();
+    }
+    compaction_gate.WaitUntilReached();
+    ASSERT_TRUE(compaction_paused.load(std::memory_order_acquire));
+
+    // While compaction is completely blocked at its table open, writers switch
+    // memtables and the dedicated flush lane completes BOTH flushes and unblocks
+    // the writer WITHOUT resuming compaction!
+    Fill(*database, "b");
+    ASSERT_TRUE(Put(*database, "c", "1").has_value());
+    Fill(*database, "d");
+    ASSERT_TRUE(Put(*database, "e", "1").has_value());
+    ASSERT_TRUE(database->FlushMemTable().has_value());
+
+    // Compaction is STILL paused, yet both flushes landed in L0 and reads see all keys.
+    EXPECT_EQ(Get(*database, "b"), Large());
+    EXPECT_EQ(Get(*database, "d"), Large());
+    EXPECT_EQ(Get(*database, "e"), "1");
+
+    compaction_gate.Open();
+    ASSERT_TRUE(database->WaitForBackgroundWork().has_value());
+    file_system_.SetOperationHook({});
+    EXPECT_EQ(Get(*database, "a"), Large());
     EXPECT_EQ(Get(*database, "b"), Large());
     EXPECT_EQ(Get(*database, "d"), Large());
     EXPECT_EQ(Get(*database, "e"), "1");
@@ -801,27 +873,37 @@ TEST_F(DatabaseTest, StopsACompactionWhoseFlushFails) {
         Cycle(*database);
     }
     ASSERT_EQ(executor_.queued(), 1U);
-    // Hold the compaction at its output's open, and fail the next table to open,
-    // which is the flush's.
+    // Hold the compaction at its first table open, and fail the concurrent flush's
+    // table open so the compaction stops via its lock-free stop flag.
     Gate output;
-    output.Close(OpensATable);
     std::atomic<int> opened = 0;
     file_system_.SetOperationHook([&](std::string_view operation) -> Status {
-        static_cast<void>(output(operation));
-        if (OpensATable(operation) && ++opened == 2) {
-            return std::unexpected(Error::Io("injected failure"));
+        if (OpensATable(operation)) {
+            const int which = ++opened;
+            if (which == 1) {
+                return output(operation);
+            }
+            if (which == 2) {
+                return std::unexpected(Error::Io("injected failure"));
+            }
         }
         return {};
     });
-    std::thread runner([&] { executor_.RunOne(); });
+    output.Close([](std::string_view) { return true; });
+
+    std::thread compaction_runner([&] { executor_.RunOne(); });
     output.WaitUntilReached();
+
     Fill(*database, "b");
     ASSERT_TRUE(Put(*database, "c", "1").has_value());
+    // Run the queued concurrent flush on another thread while compaction is paused.
+    ASSERT_TRUE(executor_.RunOne());
+
     output.Open();
-    runner.join();
+    compaction_runner.join();
     file_system_.SetOperationHook({});
 
-    // The failed flush stops the compaction, and neither is applied.
+    // The failed flush sets the sticky error and stops the compaction; neither is applied.
     const Status failed = database->WaitForBackgroundWork();
     ASSERT_FALSE(failed.has_value());
     EXPECT_EQ(failed.error().message(), "injected failure");
@@ -829,6 +911,795 @@ TEST_F(DatabaseTest, StopsACompactionWhoseFlushFails) {
     EXPECT_FALSE(Put(*database, "d", "1").has_value());
     EXPECT_EQ(Get(*database, "b"), Large());
     EXPECT_EQ(Get(*database, "c"), "1");
+}
+
+TEST_F(DatabaseTest, QueuesMultipleImmutablesAndFlushesFifoPreservingRecoveryLogs) {
+    DatabaseEngineOptions options = options_;
+    options.max_write_buffer_number = 4;  // 1 mutable + 3 queued immutables
+
+    auto opened = DatabaseEngine::Open(options, directory_);
+    ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+    auto database = std::move(*opened);
+
+    // Queue 3 immutables without running any flush, overwriting key "shared"
+    // across generations to verify newest-to-oldest read precedence.
+    const std::uint64_t log1 = Numbers(FileType::Log).back();
+    ASSERT_TRUE(Put(*database, "shared", "from-m1").has_value());
+    ASSERT_TRUE(Put(*database, "k1", "v1").has_value());
+    Fill(*database, "pad1");
+    ASSERT_TRUE(Put(*database, "shared", "from-m2").has_value());
+    const std::uint64_t log2 = Numbers(FileType::Log).back();
+    ASSERT_TRUE(Put(*database, "k2", "v2").has_value());
+    Fill(*database, "pad2");
+    ASSERT_TRUE(Put(*database, "shared", "from-m3").has_value());
+    const std::uint64_t log3 = Numbers(FileType::Log).back();
+    ASSERT_TRUE(Put(*database, "k3", "v3").has_value());
+    Fill(*database, "pad3");
+    ASSERT_TRUE(Put(*database, "k4", "v4").has_value());
+    const std::uint64_t log4 = Numbers(FileType::Log).back();
+
+    ASSERT_EQ(Numbers(FileType::Log).size(), 4U);
+    EXPECT_EQ(Get(*database, "shared"), "from-m3");
+    EXPECT_EQ(Get(*database, "k1"), "v1");
+    EXPECT_EQ(Get(*database, "k2"), "v2");
+    EXPECT_EQ(Get(*database, "k3"), "v3");
+    EXPECT_EQ(Get(*database, "k4"), "v4");
+
+    // Flush ONLY the oldest immutable (m1): only log1 may be removed; logs 2, 3, 4
+    // must remain for crash recovery of m2, m3, m4.
+    ASSERT_TRUE(executor_.RunOne());
+    EXPECT_FALSE(Exists(Numbered(log1, ".log")));
+    EXPECT_TRUE(Exists(Numbered(log2, ".log")));
+    EXPECT_TRUE(Exists(Numbered(log3, ".log")));
+    EXPECT_TRUE(Exists(Numbered(log4, ".log")));
+    EXPECT_EQ(Numbers(FileType::Table).size(), 1U);
+
+    // Close with remaining queued tasks skipped, simulating a crash before m2/m3 flush.
+    static_cast<void>(CloseWithQueuedTasks(database));
+    EXPECT_EQ(Numbers(FileType::Table).size(), 1U);
+
+    // Reopen and verify every key across the flushed SSTable + replayed logs 2, 3, 4.
+    opened = DatabaseEngine::Open(options, directory_);
+    ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+    database = std::move(*opened);
+    EXPECT_EQ(Get(*database, "k1"), "v1");
+    EXPECT_EQ(Get(*database, "k2"), "v2");
+    EXPECT_EQ(Get(*database, "k3"), "v3");
+    EXPECT_EQ(Get(*database, "k4"), "v4");
+    EXPECT_EQ(Get(*database, "shared"), "from-m3");
+}
+
+TEST_F(DatabaseTest, ReadsAndWritesProceedDuringObsoleteFileListingAndErrorAbortsSelection) {
+    const auto database = Open();
+    const std::uint64_t old_log = Numbers(FileType::Log).back();
+    Fill(*database, "a");
+    ASSERT_TRUE(Put(*database, "b", "1").has_value());
+
+    Gate list_gate;
+    list_gate.Close([](std::string_view operation) { return operation == "list db"; });
+    std::atomic<bool> fail_next_log_append = false;
+    file_system_.SetOperationHook([&](std::string_view operation) -> Status {
+        if (fail_next_log_append.load(std::memory_order_acquire) &&
+            operation.starts_with("append ") && operation.ends_with(".log")) {
+            return std::unexpected(Error::Io("foreground write failed during list"));
+        }
+        return list_gate(operation);
+    });
+
+    std::thread runner([&] { executor_.RunOne(); });
+    list_gate.WaitUntilReached();
+
+    // Reads, state inspection, and writes proceed without blocking on ListDirectory.
+    EXPECT_EQ(Get(*database, "a"), Large());
+    EXPECT_TRUE(Put(*database, "c", "2").has_value());
+    const auto state = database->GetState();
+    ASSERT_TRUE(state.has_value());
+
+    // A sticky error recorded while listing is unlocked must prevent selecting
+    // and deleting obsolete files once the mutex is reacquired.
+    fail_next_log_append.store(true, std::memory_order_release);
+    const Status failed = Put(*database, "d", "3");
+    ASSERT_FALSE(failed.has_value());
+    EXPECT_EQ(failed.error().message(), "foreground write failed during list");
+
+    list_gate.Open();
+    runner.join();
+    file_system_.SetOperationHook({});
+
+    EXPECT_TRUE(Exists(Numbered(old_log, ".log")));
+}
+
+TEST_F(DatabaseTest, ExplicitCloseSurfacesWalCloseFailure) {
+    const auto database = Open();
+    ASSERT_TRUE(Put(*database, "a", "1").has_value());
+    file_system_.SetOperationHook([](std::string_view operation) -> Status {
+        if (operation.starts_with("close ") && operation.ends_with(".log")) {
+            return std::unexpected(Error::Io("wal close failed"));
+        }
+        return {};
+    });
+
+    const Status closed = database->Close();
+    file_system_.SetOperationHook({});
+    ASSERT_FALSE(closed.has_value());
+    EXPECT_EQ(closed.error().code(), ErrorCode::Io);
+    EXPECT_EQ(closed.error().message(), "wal close failed");
+}
+
+TEST_F(DatabaseTest, CompactRangeHandlesBoundedRangesLevelSixChunkingAndErrors) {
+    {
+        const auto seeded = Open();
+    }
+    // Seed disjoint tables across L1 (for multi-file range chunking) and L6.
+    AddTables({{1, {"a", "b"}}, {1, {"d", "e"}}, {1, {"g", "h"}}, {1, {"j", "k"}},
+               {6, {"d", "g"}}});
+
+    DatabaseEngineOptions options = options_;
+    options.executor = nullptr;
+    auto opened = DatabaseEngine::Open(options, directory_);
+    ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+    auto database = std::move(*opened);
+
+    // Delete a key that currently lives at Level 6, then run a bounded CompactRange
+    // covering [c, i] so tables before "c" and after "i" stay skipped while "d" is
+    // compacted down to Level 6.
+    ASSERT_TRUE(Delete(*database, "d").has_value());
+    ASSERT_TRUE(database->CompactRange(AsBytes("c"), AsBytes("i")).has_value());
+    EXPECT_EQ(Get(*database, "a"), "a");
+    EXPECT_EQ(Get(*database, "d"), "<none>");
+    EXPECT_EQ(Get(*database, "g"), "g");
+    EXPECT_EQ(Get(*database, "j"), "j");
+
+    // PickRangeCompaction rejects level + 1 >= NumLevels and respects target_file_size chunking.
+    const InternalKeyComparator internal_cmp(BytewiseComparator());
+    const auto empty_version = std::make_shared<const Version>();
+    EXPECT_FALSE(PickRangeCompaction(empty_version, internal_cmp, NumLevels - 1, std::nullopt,
+                                     std::nullopt, std::uint64_t{1} << 20U)
+                     .has_value());
+    {
+        VersionEdit edit;
+        ASSERT_TRUE(edit.AddFile(1, FileMetadata{.number = 100,
+                                                 .file_size = 600,
+                                                 .smallest = InternalKey::Create(AsBytes("a"), 1,
+                                                                                 ValueKind::Value)
+                                                                 .value(),
+                                                 .largest = InternalKey::Create(AsBytes("b"), 1,
+                                                                                ValueKind::Value)
+                                                                .value()})
+                        .has_value());
+        ASSERT_TRUE(edit.AddFile(1, FileMetadata{.number = 101,
+                                                 .file_size = 600,
+                                                 .smallest = InternalKey::Create(AsBytes("c"), 1,
+                                                                                 ValueKind::Value)
+                                                                 .value(),
+                                                 .largest = InternalKey::Create(AsBytes("d"), 1,
+                                                                                ValueKind::Value)
+                                                                .value()})
+                        .has_value());
+        VersionBuilder builder(internal_cmp, *empty_version);
+        ASSERT_TRUE(builder.Apply(edit).has_value());
+        auto built = builder.Build();
+        ASSERT_TRUE(built.has_value());
+        const auto chunked_version = std::make_shared<const Version>(std::move(*built));
+        const auto picked = PickRangeCompaction(chunked_version, internal_cmp, 1, std::nullopt,
+                                                std::nullopt, /*target_file_size=*/1000);
+        ASSERT_TRUE(picked.has_value());
+        EXPECT_EQ(picked->inputs[0].size(), 1U);
+    }
+
+    // Half-open ranges, out-of-range skip (before_end == false), and end == last_user break.
+    ASSERT_TRUE(database->CompactRange(AsBytes("a"), std::nullopt).has_value());
+    ASSERT_TRUE(database->CompactRange(std::nullopt, AsBytes("g")).has_value());
+    {
+        auto boundary_dir = directory_ / "range-boundaries";
+        {
+            auto tmp = DatabaseEngine::Open(options_, boundary_dir);
+            ASSERT_TRUE(tmp.has_value());
+        }
+        // Add disjoint L1 files [d, e] and [j, k] plus L2 [a, z] to test both
+        // before_end == false ([a, c] before [d, e]) and last_user == *end ([d, e]).
+        const InternalKeyComparator cmp(BytewiseComparator());
+        auto vs = VersionSet::Recover(file_system_, boundary_dir, cmp);
+        ASSERT_TRUE(vs.has_value());
+        TableCache cache(file_system_, boundary_dir, cmp, TableOptions(), 16);
+        VersionEdit edit;
+        SequenceNumber seq = (*vs)->last_sequence();
+        for (const auto& [lvl, ks] : std::vector<std::pair<std::uint32_t, std::vector<std::string>>>{
+                 {1, {"d", "e"}}, {1, {"j", "k"}}, {2, {"a", "z"}}}) {
+            MemTable mt(BytewiseComparator());
+            for (const auto& k : ks) {
+                mt.Add(++seq, ValueKind::Value, AsBytes(k), AsBytes(k));
+            }
+            auto built = BuildTable(file_system_, boundary_dir, cmp, TableBuilderOptions(), cache,
+                                    mt, (*vs)->NewFileNumber());
+            ASSERT_TRUE(built.has_value() && built->has_value());
+            ASSERT_TRUE(edit.AddFile(lvl, std::move(built).value().value()).has_value());
+        }
+        (*vs)->SetLastSequence(seq);
+        ASSERT_TRUE((*vs)->LogAndApply(std::move(edit)).has_value());
+        vs->reset();
+
+        DatabaseEngineOptions dual = options_;
+        dual.executor = nullptr;
+        auto opened_b = DatabaseEngine::Open(dual, boundary_dir);
+        ASSERT_TRUE(opened_b.has_value());
+        ASSERT_TRUE((*opened_b)->CompactRange(AsBytes("a"), AsBytes("c")).has_value());
+        ASSERT_TRUE((*opened_b)->CompactRange(AsBytes("d"), AsBytes("e")).has_value());
+    }
+
+    // CompactRange returns Aborted after Close().
+    ASSERT_TRUE(database->Close().has_value());
+    const Status after_close = database->CompactRange(std::nullopt, std::nullopt);
+    ASSERT_FALSE(after_close.has_value());
+    EXPECT_EQ(after_close.error().code(), ErrorCode::Aborted);
+}
+
+TEST_F(DatabaseTest, CompactRangeAndBackgroundPathsHandleExceptionsAndStickyErrors) {
+    // 1. Exception during manual CompactRange RewriteCompaction cleans outputs and records sticky error.
+    {
+        DatabaseEngineOptions opts = options_;
+        opts.executor = nullptr;
+        auto opened = DatabaseEngine::Open(opts, directory_ / "manual-ex");
+        ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+        auto database = std::move(*opened);
+        ASSERT_TRUE(Put(*database, "a", "1").has_value());
+        ASSERT_TRUE(Put(*database, "z", "1").has_value());
+        ASSERT_TRUE(database->FlushMemTable().has_value());
+        ASSERT_TRUE(Put(*database, "a", "2").has_value());
+        ASSERT_TRUE(Put(*database, "z", "2").has_value());
+        ASSERT_TRUE(database->FlushMemTable().has_value());
+        ASSERT_TRUE(Put(*database, "a", "3").has_value());
+        std::atomic<int> table_opens = 0;
+        file_system_.SetOperationHook([&](std::string_view operation) -> Status {
+            // 1st table open is CompactRange's initial FlushMemTable(); 2nd is RewriteCompaction.
+            if (OpensATable(operation) && ++table_opens == 2) {
+                throw std::runtime_error("manual compaction boom");
+            }
+            return {};
+        });
+        EXPECT_THROW(static_cast<void>(database->CompactRange(std::nullopt, std::nullopt)),
+                     std::runtime_error);
+        file_system_.SetOperationHook({});
+        const Status after_ex = database->CompactRange(std::nullopt, std::nullopt);
+        ASSERT_FALSE(after_ex.has_value());
+        EXPECT_EQ(after_ex.error().code(), ErrorCode::Aborted);
+    }
+
+    // 2. Exception during shared-executor BackgroundCompaction.
+    {
+        const auto database = Open();
+        WarmUp(*database);
+        for (std::uint32_t i = 0; i < Level0CompactionTrigger; ++i) {
+            Cycle(*database);
+        }
+        ASSERT_EQ(executor_.queued(), 1U);
+        file_system_.SetOperationHook([](std::string_view operation) -> Status {
+            if (OpensATable(operation)) {
+                throw std::runtime_error("bg compaction boom");
+            }
+            return {};
+        });
+        ASSERT_TRUE(executor_.RunOne());
+        file_system_.SetOperationHook({});
+        const Status waited = database->WaitForBackgroundWork();
+        ASSERT_FALSE(waited.has_value());
+        EXPECT_EQ(waited.error().code(), ErrorCode::Aborted);
+    }
+
+    // 3. Exception during dual-lane FlushCall.
+    {
+        DatabaseEngineOptions dual = options_;
+        dual.executor = nullptr;
+        auto opened = DatabaseEngine::Open(dual, directory_ / "dual-ex");
+        ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+        auto database = std::move(*opened);
+        file_system_.SetOperationHook([](std::string_view operation) -> Status {
+            if (OpensATable(operation)) {
+                throw std::runtime_error("dual flush boom");
+            }
+            return {};
+        });
+        ASSERT_TRUE(Put(*database, "x", "1").has_value());
+        const Status flushed = database->FlushMemTable();
+        file_system_.SetOperationHook({});
+        ASSERT_FALSE(flushed.has_value());
+        EXPECT_EQ(flushed.error().code(), ErrorCode::Aborted);
+    }
+
+    // 4. Exception during RemoveObsoleteFiles ListDirectory and RemoveFile.
+    {
+        auto opened = DatabaseEngine::Open(options_, directory_ / "list-ex");
+        ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+        auto database = std::move(*opened);
+        ASSERT_TRUE(Put(*database, "k", "v").has_value());
+        file_system_.SetOperationHook([](std::string_view operation) -> Status {
+            if (operation.starts_with("list ")) {
+                throw std::runtime_error("list boom");
+            }
+            return {};
+        });
+        static_cast<void>(Flush(*database));
+        file_system_.SetOperationHook({});
+        const Status list_failed = database->WaitForBackgroundWork();
+        ASSERT_FALSE(list_failed.has_value());
+        EXPECT_EQ(list_failed.error().code(), ErrorCode::Aborted);
+    }
+    {
+        auto opened = DatabaseEngine::Open(options_, directory_ / "remove-ex");
+        ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+        auto database = std::move(*opened);
+        ASSERT_TRUE(Put(*database, "k", "v").has_value());
+        file_system_.SetOperationHook([](std::string_view operation) -> Status {
+            if (operation.starts_with("remove ") && operation.ends_with(".log")) {
+                throw std::runtime_error("remove boom");
+            }
+            return {};
+        });
+        static_cast<void>(Flush(*database));
+        file_system_.SetOperationHook({});
+        const Status remove_failed = database->WaitForBackgroundWork();
+        ASSERT_FALSE(remove_failed.has_value());
+        EXPECT_EQ(remove_failed.error().code(), ErrorCode::Aborted);
+    }
+
+    // 5. Dual-lane CompactionCall exception, CompactRange I/O error & Close() abort,
+    //    manual_compaction_active_ / manual_compactions_waiting_ overlap, and
+    //    pending_manifest_number_ protection during concurrent RemoveObsoleteFiles.
+    {
+        DatabaseEngineOptions dual = options_;
+        dual.executor = nullptr;
+        auto opened = DatabaseEngine::Open(dual, directory_ / "dual-compact-ex");
+        ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+        auto database = std::move(*opened);
+        for (int i = 0; i < 2; ++i) {
+            ASSERT_TRUE(Put(*database, "z", "1").has_value());
+            Fill(*database, "a");
+            ASSERT_TRUE(database->FlushMemTable().has_value());
+        }
+        std::atomic<int> table_opens = 0;
+        file_system_.SetOperationHook([&](std::string_view operation) -> Status {
+            if (OpensATable(operation) && ++table_opens == 5) {
+                throw std::runtime_error("dual compaction boom");
+            }
+            return {};
+        });
+        for (std::uint32_t i = 0; i < Level0CompactionTrigger; ++i) {
+            ASSERT_TRUE(Put(*database, "z", "1").has_value());
+            Fill(*database, "a");
+            ASSERT_TRUE(database->FlushMemTable().has_value());
+        }
+        const Status waited = database->WaitForBackgroundWork();
+        file_system_.SetOperationHook({});
+        ASSERT_FALSE(waited.has_value());
+        EXPECT_EQ(waited.error().code(), ErrorCode::Aborted);
+    }
+
+    // CompactRange returning StickyError on I/O failure during RewriteCompaction.
+    {
+        DatabaseEngineOptions dual = options_;
+        dual.executor = nullptr;
+        auto opened = DatabaseEngine::Open(dual, directory_ / "manual-io-err");
+        ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+        auto database = std::move(*opened);
+        ASSERT_TRUE(Put(*database, "a", "1").has_value());
+        ASSERT_TRUE(database->FlushMemTable().has_value());
+        ASSERT_TRUE(Put(*database, "a", "2").has_value());
+        ASSERT_TRUE(database->FlushMemTable().has_value());
+        ASSERT_TRUE(Put(*database, "a", "3").has_value());
+        std::atomic<int> table_opens = 0;
+        file_system_.SetOperationHook([&](std::string_view operation) -> Status {
+            if (OpensATable(operation) && ++table_opens == 2) {
+                return std::unexpected(Error::Io("manual compaction io failed"));
+            }
+            return {};
+        });
+        const Status manual_err = database->CompactRange(std::nullopt, std::nullopt);
+        file_system_.SetOperationHook({});
+        ASSERT_FALSE(manual_err.has_value());
+        EXPECT_EQ(manual_err.error().code(), ErrorCode::Io);
+    }
+
+    // CompactRange aborted by Close() + RewriteCompaction non-Aborted I/O error during closing_.
+    {
+        Gate compact_gate;
+        std::atomic<int> table_opens = 0;
+        struct HookReset {
+            MemoryFileSystem& fs;
+            Gate& gate;
+            ~HookReset() {
+                gate.Open();
+                fs.SetOperationHook({});
+            }
+        } reset{file_system_, compact_gate};
+
+        DatabaseEngineOptions dual = options_;
+        dual.executor = nullptr;
+        auto opened = DatabaseEngine::Open(dual, directory_ / "manual-close-io");
+        ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+        auto database = std::move(*opened);
+        ASSERT_TRUE(Put(*database, "a", "1").has_value());
+        ASSERT_TRUE(database->FlushMemTable().has_value());
+        ASSERT_TRUE(Put(*database, "a", "2").has_value());
+        ASSERT_TRUE(database->FlushMemTable().has_value());
+        ASSERT_TRUE(Put(*database, "a", "3").has_value());
+
+        compact_gate.Close([](std::string_view) { return true; });
+        file_system_.SetOperationHook([&](std::string_view operation) -> Status {
+            if (OpensATable(operation) && ++table_opens == 2) {
+                static_cast<void>(compact_gate(operation));
+                return std::unexpected(Error::Io("io error during closing"));
+            }
+            return {};
+        });
+        std::future<Status> manual = std::async(
+            std::launch::async, [&] { return database->CompactRange(std::nullopt, std::nullopt); });
+        compact_gate.WaitUntilReached();
+
+        // While manual_compaction_active_ == true, inspect GetState() and trigger a concurrent flush.
+        const auto mid_state = database->GetState();
+        ASSERT_TRUE(mid_state.has_value());
+        EXPECT_TRUE(mid_state->background_work_scheduled);
+        ASSERT_TRUE(Put(*database, "b", "while-manual").has_value());
+        ASSERT_TRUE(database->FlushMemTable().has_value());
+
+        // Start Close() while manual compaction is paused, then release manual compaction to hit
+        // closing_ + non-Aborted I/O error.
+        Gate close_log;
+        close_log.Close([](std::string_view op) {
+            return op.starts_with("close ") && op.ends_with(".log");
+        });
+        file_system_.SetOperationHook([&](std::string_view op) -> Status { return close_log(op); });
+        std::future<Status> closing =
+            std::async(std::launch::async, [&] { return database->Close(); });
+        close_log.WaitUntilReached();
+        close_log.Open();
+        compact_gate.Open();
+        const Status manual_status = manual.get();
+        const Status close_status = closing.get();
+        EXPECT_FALSE(manual_status.has_value());
+        EXPECT_FALSE(close_status.has_value());
+        EXPECT_EQ(close_status.error().code(), ErrorCode::Io);
+    }
+
+    // CollectObsoleteFiles preserves pending_manifest_number_ while MANIFEST rotation is unlocked,
+    // and CompactRange waits while an active compaction holds the compaction slot.
+    {
+        auto dir = directory_ / "pending-manifest-cleanup";
+        Gate compact_open_gate;
+        Gate list_gate;
+        Gate dbtmp_gate;
+        Gate flush8_open_gate;
+        struct HookReset {
+            MemoryFileSystem& fs;
+            Gate& g1;
+            Gate& g2;
+            Gate& g3;
+            Gate& g4;
+            ~HookReset() {
+                g1.Open();
+                g2.Open();
+                g3.Open();
+                g4.Open();
+                fs.SetOperationHook({});
+            }
+        } reset{file_system_, compact_open_gate, list_gate, dbtmp_gate, flush8_open_gate};
+
+        DatabaseEngineOptions dual = options_;
+        dual.executor = nullptr;
+        dual.max_manifest_file_size = 1;  // Rotate MANIFEST on every edit after the first.
+        auto opened = DatabaseEngine::Open(dual, dir);
+        ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+        auto database = std::move(*opened);
+
+        // Warm up 2 tables (L2, L1) + 3 L0 tables.
+        for (int i = 0; i < 5; ++i) {
+            ASSERT_TRUE(Put(*database, "z", "1").has_value());
+            Fill(*database, "a");
+            ASSERT_TRUE(database->FlushMemTable().has_value());
+        }
+
+        // Next flush (table #1 under hook) triggers L0 compaction (table #2 under hook).
+        // Pause compaction at OpensATable #2 so flush #3 can run and pause at list_gate.
+        std::atomic<int> hooked_table_opens = 0;
+        std::atomic<bool> arm_list = false;
+        std::atomic<bool> arm_dbtmp = false;
+        std::atomic<bool> arm_flush8 = false;
+        compact_open_gate.Close([](std::string_view) { return true; });
+        list_gate.Close([](std::string_view) { return true; });
+        dbtmp_gate.Close([](std::string_view) { return true; });
+        flush8_open_gate.Close([](std::string_view) { return true; });
+        file_system_.SetOperationHook([&](std::string_view op) -> Status {
+            if (OpensATable(op)) {
+                const int n = ++hooked_table_opens;
+                if (n == 2) {
+                    return compact_open_gate(op);
+                }
+                if (arm_flush8.exchange(false, std::memory_order_acq_rel)) {
+                    return flush8_open_gate(op);
+                }
+            }
+            if (op.starts_with("list ") && arm_list.exchange(false, std::memory_order_acq_rel)) {
+                return list_gate(op);
+            }
+            if (op.starts_with("sync ") && op.ends_with(".dbtmp") &&
+                arm_dbtmp.exchange(false, std::memory_order_acq_rel)) {
+                return dbtmp_gate(op);
+            }
+            return {};
+        });
+
+        // Flush #6 (4th L0 table) triggers L0 compaction, which pauses at compact_open_gate.
+        ASSERT_TRUE(Put(*database, "z", "1").has_value());
+        Fill(*database, "a");
+        ASSERT_TRUE(database->FlushMemTable().has_value());
+        compact_open_gate.WaitUntilReached();
+
+        // Start Flush #7 while compaction is paused; Flush #7 pauses inside RemoveObsoleteFiles's ListDirectory.
+        arm_list.store(true, std::memory_order_release);
+        ASSERT_TRUE(Put(*database, "k7", "v7").has_value());
+        std::future<Status> flush7 =
+            std::async(std::launch::async, [&] { return database->FlushMemTable(); });
+        list_gate.WaitUntilReached();
+        ASSERT_TRUE(flush7.get().has_value());
+
+        // Release compaction so it finishes its table and pauses at sync *.dbtmp with pending_manifest_number_ set.
+        arm_dbtmp.store(true, std::memory_order_release);
+        compact_open_gate.Open();
+        dbtmp_gate.WaitUntilReached();
+
+        // Resume Flush #7's RemoveObsoleteFiles while compaction holds pending_manifest_number_!
+        // Start CompactRange (whose Flush #8 starts on flush_executor_ ONLY after Flush #7 finished CollectObsoleteFiles!).
+        arm_flush8.store(true, std::memory_order_release);
+        list_gate.Open();
+        ASSERT_TRUE(Put(*database, "k8", "v8").has_value());
+        std::future<Status> manual = std::async(
+            std::launch::async, [&] { return database->CompactRange(std::nullopt, std::nullopt); });
+        flush8_open_gate.WaitUntilReached();
+
+        // Flush #7 has definitely completed CollectObsoleteFiles while dbtmp_gate was closed.
+        // Release both gates: compaction MUST succeed (proving *.dbtmp was NOT deleted!).
+        flush8_open_gate.Open();
+        dbtmp_gate.Open();
+        ASSERT_TRUE(manual.get().has_value());
+        ASSERT_TRUE(database->WaitForBackgroundWork().has_value());
+        EXPECT_EQ(Get(*database, "k7"), "v7");
+        EXPECT_EQ(Get(*database, "k8"), "v8");
+    }
+
+    // 6. PickCompaction returning nullopt when a flush clears a queued seek compaction,
+    //    shared-executor CompactRange concurrency (manual_compaction_active_,
+    //    manual_compactions_waiting_, flush_running_ == true, compaction_running_ == true),
+    //    CompactRange waking to sticky_error_ after waiting on active compaction, and
+    //    CompactRange waiting on flush_committing_deeper_level_.
+    {
+        auto dir = directory_ / "seek-cleared-by-flush";
+        auto opened = DatabaseEngine::Open(options_, dir);
+        ASSERT_TRUE(opened.has_value());
+        const auto database = std::move(*opened);
+        ASSERT_TRUE(Put(*database, "z", "1").has_value());
+        for (int i = 0; i < 2; ++i) {
+            Fill(*database, "a");
+            ASSERT_TRUE(Put(*database, "z", "2").has_value());
+            ASSERT_TRUE(executor_.RunOne());
+        }
+        for (int i = 0; i < 105; ++i) {
+            ASSERT_EQ(Get(*database, "m"), "<none>");
+        }
+        // Seek compaction queued 1 task. Switching memtable queues a 2nd task; the first
+        // RunOne prioritizes Flush (installing a new Version that clears seek_statistics_),
+        // and the second RunOne enters Compact() where PickCompaction returns nullopt.
+        ASSERT_EQ(executor_.queued(), 1U);
+        Fill(*database, "b");
+        ASSERT_TRUE(Put(*database, "c", "1").has_value());
+        ASSERT_EQ(executor_.queued(), 2U);
+        ASSERT_TRUE(executor_.RunOne());
+        ASSERT_TRUE(executor_.RunOne());
+    }
+
+    // Shared-executor: concurrent Flush + Compaction (hits flush_running_ == true on 2nd worker),
+    // CompactRange waking to sticky_error_ after waiting behind failing compaction, and
+    // SharedBackgroundCall seeing manual_compaction_active_ == true.
+    {
+        auto dir = directory_ / "shared-overlap";
+        auto opened = DatabaseEngine::Open(options_, dir);
+        ASSERT_TRUE(opened.has_value());
+        const auto database = std::move(*opened);
+        // Warm up L2, L1, and 4 L0 tables.
+        for (int i = 0; i < 6; ++i) {
+            ASSERT_TRUE(Put(*database, "z", "1").has_value());
+            Fill(*database, "a");
+            EncodedWriteBatch empty;
+            ASSERT_TRUE(database->Write(empty, false).has_value());
+            ASSERT_TRUE(executor_.RunOne());
+        }
+        // 1 compaction task is queued. Switch memtable -> 2nd task queued.
+        // Hold Flush on OpensATable so worker 2 enters SharedBackgroundCall while flush_running_ == true
+        // and starts Compaction (which then fails with IO while CompactRange waits behind it!).
+        ASSERT_EQ(executor_.queued(), 1U);
+        Fill(*database, "b");
+        ASSERT_TRUE(Put(*database, "c", "1").has_value());
+        ASSERT_EQ(executor_.queued(), 2U);
+
+        Gate flush_gate;
+        Gate compact_gate;
+        struct HookReset {
+            MemoryFileSystem& fs;
+            Gate& g1;
+            Gate& g2;
+            ~HookReset() {
+                g1.Open();
+                g2.Open();
+                fs.SetOperationHook({});
+            }
+        } reset{file_system_, flush_gate, compact_gate};
+        std::atomic<int> opens = 0;
+        flush_gate.Close([](std::string_view) { return true; });
+        compact_gate.Close([](std::string_view) { return true; });
+        file_system_.SetOperationHook([&](std::string_view op) -> Status {
+            if (OpensATable(op)) {
+                const int n = ++opens;
+                if (n == 1) {
+                    return flush_gate(op);
+                }
+                if (n == 2) {
+                    static_cast<void>(compact_gate(op));
+                    return std::unexpected(Error::Io("shared compaction io failed"));
+                }
+            }
+            return {};
+        });
+
+        std::thread flush_worker([&] { ASSERT_TRUE(executor_.RunOne()); });
+        flush_gate.WaitUntilReached();
+        std::thread compact_worker([&] { ASSERT_TRUE(executor_.RunOne()); });
+        compact_gate.WaitUntilReached();
+
+        // Now compaction_running_ == true and flush_running_ == true. Release flush so
+        // CompactRange's FlushMemTable finishes and CompactRange enters wait behind compaction_running_.
+        flush_gate.Open();
+        flush_worker.join();
+        std::future<Status> manual = std::async(
+            std::launch::async, [&] { return database->CompactRange(std::nullopt, std::nullopt); });
+        executor_.WaitForTask();
+        ASSERT_TRUE(executor_.RunOne());  // Completes CompactRange's FlushMemTable.
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        // Release compact_gate -> compaction fails with IO -> CompactRange wakes and returns StickyError.
+        compact_gate.Open();
+        compact_worker.join();
+        const Status manual_status = manual.get();
+        ASSERT_FALSE(manual_status.has_value());
+        EXPECT_EQ(manual_status.error().code(), ErrorCode::Io);
+    }
+
+    // Shared-executor: manual_compactions_waiting_ > 0 prevents re-scheduling background compaction
+    // when an active compaction finishes while CompactRange is waiting for the compaction slot.
+    {
+        auto dir = directory_ / "shared-waiting-manual";
+        auto opened = DatabaseEngine::Open(options_, dir);
+        ASSERT_TRUE(opened.has_value());
+        const auto database = std::move(*opened);
+        for (int i = 0; i < 6; ++i) {
+            ASSERT_TRUE(Put(*database, "z", "1").has_value());
+            Fill(*database, "a");
+            EncodedWriteBatch empty;
+            ASSERT_TRUE(database->Write(empty, false).has_value());
+            ASSERT_TRUE(executor_.RunOne());
+        }
+        ASSERT_EQ(executor_.queued(), 1U);
+
+        Gate compact_gate;
+        struct HookReset {
+            MemoryFileSystem& fs;
+            Gate& g;
+            ~HookReset() {
+                g.Open();
+                fs.SetOperationHook({});
+            }
+        } reset{file_system_, compact_gate};
+        std::atomic<bool> hold_compact = true;
+        compact_gate.Close([](std::string_view) { return true; });
+        file_system_.SetOperationHook([&](std::string_view op) -> Status {
+            if (OpensATable(op) && hold_compact.exchange(false, std::memory_order_acq_rel)) {
+                return compact_gate(op);
+            }
+            return {};
+        });
+
+        std::thread compact_worker([&] { ASSERT_TRUE(executor_.RunOne()); });
+        compact_gate.WaitUntilReached();
+
+        ASSERT_TRUE(Put(*database, "q", "1").has_value());
+        std::future<Status> manual = std::async(
+            std::launch::async, [&] { return database->CompactRange(std::nullopt, std::nullopt); });
+        executor_.WaitForTask();
+        ASSERT_TRUE(executor_.RunOne());  // Completes CompactRange's FlushMemTable.
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        // Now CompactRange is parked in wait with manual_compactions_waiting_ == 1.
+        compact_gate.Open();
+        compact_worker.join();
+        ASSERT_TRUE(manual.get().has_value());
+    }
+
+    // Shared-executor: manual_compaction_active_ == true seen by SharedBackgroundCall &
+    // MaybeScheduleBackgroundWork.
+    {
+        auto dir = directory_ / "shared-manual-active";
+        auto opened = DatabaseEngine::Open(options_, dir);
+        ASSERT_TRUE(opened.has_value());
+        const auto database = std::move(*opened);
+        // Seed L2, L1, and 4 L0 tables so 1 background compaction task is queued.
+        for (int i = 0; i < 6; ++i) {
+            ASSERT_TRUE(Put(*database, "z", "1").has_value());
+            Fill(*database, "a");
+            EncodedWriteBatch empty;
+            ASSERT_TRUE(database->Write(empty, false).has_value());
+            ASSERT_TRUE(executor_.RunOne());
+        }
+        ASSERT_EQ(executor_.queued(), 1U);
+
+        ASSERT_TRUE(Put(*database, "p", "1").has_value());
+        Gate manual_gate;
+        struct HookReset {
+            MemoryFileSystem& fs;
+            Gate& g;
+            ~HookReset() {
+                g.Open();
+                fs.SetOperationHook({});
+            }
+        } reset{file_system_, manual_gate};
+        std::atomic<int> opens = 0;
+        manual_gate.Close([](std::string_view) { return true; });
+        file_system_.SetOperationHook([&](std::string_view op) -> Status {
+            // Open #1 is CompactRange's FlushMemTable(); open #2 is RewriteCompaction.
+            if (OpensATable(op) && ++opens == 2) {
+                return manual_gate(op);
+            }
+            return {};
+        });
+        std::future<Status> manual = std::async(
+            std::launch::async, [&] { return database->CompactRange(std::nullopt, std::nullopt); });
+        while (executor_.queued() < 2U) {
+            std::this_thread::yield();
+        }
+        // Run CompactRange's flush; CompactRange then enters RewriteCompaction and blocks on manual_gate.
+        ASSERT_TRUE(executor_.RunOne());
+        manual_gate.WaitUntilReached();
+
+        // Now manual_compaction_active_ == true and 1 background task is still queued in executor_.
+        // Running it hits !manual_compaction_active_ == false in SharedBackgroundCall, and
+        // MaybeScheduleBackgroundWork sees !manual_compaction_active_ == false.
+        ASSERT_TRUE(executor_.RunOne());
+        manual_gate.Open();
+        ASSERT_TRUE(manual.get().has_value());
+    }
+}
+
+TEST_F(DatabaseTest, QueuesMoreThanFourImmutablesThroughSuperVersionOverflowPath) {
+    DatabaseEngineOptions options = options_;
+    options.max_write_buffer_number = 6;  // 1 mutable + 5 queued immutables (> inline 4)
+    auto opened = DatabaseEngine::Open(options, directory_);
+    ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+    const auto database = std::move(*opened);
+
+    for (int gen = 1; gen <= 5; ++gen) {
+        ASSERT_TRUE(Put(*database, "shared", "gen-" + std::to_string(gen)).has_value());
+        ASSERT_TRUE(Put(*database, "k" + std::to_string(gen), "v" + std::to_string(gen)).has_value());
+        Fill(*database, "pad-" + std::to_string(gen));
+        ASSERT_TRUE(Put(*database, "trigger-" + std::to_string(gen), "1").has_value());
+    }
+
+    // All 5 immutables are queued and served through SuperVersion's overflow vector.
+    EXPECT_EQ(Get(*database, "shared"), "gen-5");
+    for (int gen = 1; gen <= 5; ++gen) {
+        EXPECT_EQ(Get(*database, "k" + std::to_string(gen)), "v" + std::to_string(gen));
+    }
+
+    // Drain all 5 flushes and verify values persist.
+    ASSERT_GE(executor_.RunAll(), 5);
+    EXPECT_EQ(Get(*database, "shared"), "gen-5");
+    for (int gen = 1; gen <= 5; ++gen) {
+        EXPECT_EQ(Get(*database, "k" + std::to_string(gen)), "v" + std::to_string(gen));
+    }
 }
 
 }  // namespace database_test

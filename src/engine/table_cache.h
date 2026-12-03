@@ -30,6 +30,7 @@ struct ReuseShard {
 
     [[nodiscard]] bool enabled(std::size_t capacity) const noexcept;
     void RecordOpen(std::size_t capacity) noexcept;
+    void RecordEvict(std::size_t capacity) noexcept;
     void Invalidate(std::size_t capacity) noexcept;
     // Preparation closes an exhausted gate before any terminal publication.
     // Complete takes an observation returned by Begin for this shard/capacity.

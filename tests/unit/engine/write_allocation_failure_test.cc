@@ -18,6 +18,10 @@
 #include <thread>
 #include <utility>
 
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
+
 #include "base/result_internal.h"
 #include "database_test_support.h"
 #include "engine/database.h"
@@ -41,10 +45,43 @@ void* Allocate(std::size_t size) {
     return pointer;
 }
 
+void* AllocateAligned(std::size_t size, std::size_t alignment) {
+    if (size >= allocation_failure_threshold) {
+        throw std::bad_alloc();
+    }
+#if defined(_WIN32)
+    void* pointer = _aligned_malloc(size == 0 ? alignment : size, alignment);
+    if (pointer == nullptr) {
+#else
+    const std::size_t posix_alignment =
+        alignment < sizeof(void*) ? sizeof(void*) : alignment;
+    void* pointer = nullptr;
+    if (posix_memalign(&pointer, posix_alignment,
+                       size == 0 ? posix_alignment : size) != 0) {
+#endif
+        throw std::bad_alloc();
+    }
+    return pointer;
+}
+
+void FreeAligned(void* pointer) noexcept {
+#if defined(_WIN32)
+    _aligned_free(pointer);
+#else
+    std::free(pointer);
+#endif
+}
+
 }  // namespace
 
 void* operator new(std::size_t size) { return Allocate(size); }
 void* operator new[](std::size_t size) { return Allocate(size); }
+void* operator new(std::size_t size, std::align_val_t alignment) {
+    return AllocateAligned(size, static_cast<std::size_t>(alignment));
+}
+void* operator new[](std::size_t size, std::align_val_t alignment) {
+    return AllocateAligned(size, static_cast<std::size_t>(alignment));
+}
 void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
     try {
         return Allocate(size);
@@ -59,6 +96,20 @@ void* operator new[](std::size_t size, const std::nothrow_t&) noexcept {
         return nullptr;
     }
 }
+void* operator new(std::size_t size, std::align_val_t alignment, const std::nothrow_t&) noexcept {
+    try {
+        return AllocateAligned(size, static_cast<std::size_t>(alignment));
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
+}
+void* operator new[](std::size_t size, std::align_val_t alignment, const std::nothrow_t&) noexcept {
+    try {
+        return AllocateAligned(size, static_cast<std::size_t>(alignment));
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
+}
 void operator delete(void* pointer) noexcept { std::free(pointer); }
 void operator delete[](void* pointer) noexcept { std::free(pointer); }
 void operator delete(void* pointer, std::size_t) noexcept { std::free(pointer); }
@@ -66,6 +117,20 @@ void operator delete[](void* pointer, std::size_t) noexcept { std::free(pointer)
 void operator delete(void* pointer, const std::nothrow_t&) noexcept { ::operator delete(pointer); }
 void operator delete[](void* pointer, const std::nothrow_t&) noexcept {
     ::operator delete[](pointer);
+}
+void operator delete(void* pointer, std::align_val_t) noexcept { FreeAligned(pointer); }
+void operator delete[](void* pointer, std::align_val_t) noexcept { FreeAligned(pointer); }
+void operator delete(void* pointer, std::size_t, std::align_val_t) noexcept {
+    FreeAligned(pointer);
+}
+void operator delete[](void* pointer, std::size_t, std::align_val_t) noexcept {
+    FreeAligned(pointer);
+}
+void operator delete(void* pointer, std::align_val_t, const std::nothrow_t&) noexcept {
+    FreeAligned(pointer);
+}
+void operator delete[](void* pointer, std::align_val_t, const std::nothrow_t&) noexcept {
+    FreeAligned(pointer);
 }
 
 namespace modern_leveldb {
@@ -405,21 +470,17 @@ void RequireTerminal(DatabaseEngine& database, FaultFileSystem& files) {
     allocation_failure_threshold = 0;
     failure.Record(first);
     failure.RecordException("later exception");
-    bool observer_threw = false;
-    try {
-        static_cast<void>(failure.Snapshot());
-    } catch (const std::bad_alloc&) {
-        observer_threw = true;
-    }
+    // Compact immutable Error makes Snapshot unconditionally noexcept and allocation-free.
+    const auto exhausted_snapshot = failure.Snapshot();
     allocation_failure_threshold = NoAllocationFailure;
-    RequireOrExit(observer_threw, "observer allocation failure was not reached");
+    RequireOrExit(exhausted_snapshot.has_value(), "observer under exhaustion lost the failure");
     RequireOrExit(failure.has_value() && &*failure == retained,
-                  "a failed observer or repeated failure changed terminal ownership");
+                  "an observer or repeated failure changed terminal ownership");
     const auto snapshot = failure.Snapshot();
     RequireOrExit(snapshot.has_value(), "a later observer lost the retained failure");
-    RequireOrExit(snapshot->code() == (exhausted || exception ? ErrorCode::Aborted : ErrorCode::Io),
-                  "the first error code changed");
-    if (!exhausted) {
+    const ErrorCode expected_code = exception ? ErrorCode::Aborted : ErrorCode::Io;
+    RequireOrExit(snapshot->code() == expected_code, "the first error code changed");
+    if (!exhausted || !exception) {
         RequireOrExit(snapshot->message() == (exception ? ExceptionContext : first.message()),
                       "the first detailed error was overwritten");
     }
@@ -596,15 +657,16 @@ void RequireTerminal(DatabaseEngine& database, FaultFileSystem& files) {
 }
 
 [[noreturn]] void FallbackConstructionFailure() {
-    bool threw = false;
-    try {
+    // Immortal static fallback requires zero allocations during TerminalError construction.
+    {
         AllocationReset reset;
         allocation_failure_threshold = 0;
         TerminalError failure;
-    } catch (const std::bad_alloc&) {
-        threw = true;
+        RequireOrExit(!failure.has_value(), "fresh terminal error unexpectedly held an error");
+        failure.RecordException("exhausted exception");
+        RequireOrExit(failure.has_value() && (*failure).code() == ErrorCode::Aborted,
+                      "immortal fallback failed to latch under zero-byte exhaustion");
     }
-    RequireOrExit(threw, "owner fallback construction did not report allocation failure");
     std::exit(0);
 }
 

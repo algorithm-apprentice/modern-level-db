@@ -24,6 +24,10 @@ jobs:
         run: python3 tests/tools/ci_changes_test.py
       - name: Check documentation-gate contracts
         run: python3 tests/tools/check_documentation_test.py
+      - name: Check layer-DAG contracts
+        run: python3 tests/tools/check_layer_dag_test.py
+      - name: Validate layer DAG
+        run: python3 tools/check_layer_dag.py
       - name: Check executable learning examples
         run: python3 -m unittest discover -s tests/tools -p '*lesson_test.py'
       - name: Validate documentation

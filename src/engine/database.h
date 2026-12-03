@@ -6,12 +6,19 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <expected>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
+#include <source_location>
+#include <span>
+#include <stop_token>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "base/result_internal.h"
@@ -19,6 +26,7 @@
 #include "engine/dependency.h"
 #include "engine/seek_statistics.h"
 #include "engine/snapshot_registry.h"
+#include "engine/super_version.h"
 #include "engine/table_cache.h"
 #include "engine/write_buffer_state.h"
 #include "engine/write_path.h"
@@ -58,6 +66,8 @@ struct DatabaseEngineOptions {
     std::size_t memtable_size_threshold = std::size_t{4} << 20U;
     // Compaction splits its outputs at this size.
     std::uint64_t max_file_size = std::uint64_t{2} << 20U;
+    // Rotate the MANIFEST once it reaches this size.
+    std::uint64_t max_manifest_file_size = DefaultMaxManifestFileSize;
     // Ten are kept for files other than tables.
     std::size_t max_open_files = 1000;
     bool allow_mmap_reads = true;
@@ -74,10 +84,13 @@ struct DatabaseEngineOptions {
     // Applies only to the owned Windows backend, never to an injected filesystem.
     bool allow_weak_namespace_durability = false;
     bool reuse_table_readers = false;
+    // Maximum number of write buffers (1 mutable + remaining queued immutables).
+    std::size_t max_write_buffer_number = 2;
 
     // Clips resource policy to supported ranges: max_open_files to 74
     // through 50,000, memtable_size_threshold to 64 KiB through 1 GiB, max_file_size to
-    // 1 MiB through 1 GiB, and the block size to 1 KiB through 4 MiB.
+    // 1 MiB through 1 GiB, the block size to 1 KiB through 4 MiB, and
+    // max_write_buffer_number to 2 through 64.
     void Sanitize() noexcept;
 };
 
@@ -121,6 +134,7 @@ class DatabaseEngine final {
     struct EnginePolicy {
         std::size_t memtable_size_threshold;
         std::uint64_t max_file_size;
+        std::uint64_t max_manifest_file_size;
         bool sync_wal_creation;
         TableBuilderOptions table_options;
     };
@@ -152,6 +166,13 @@ public:
     [[nodiscard]] Result<bool> Get(const ByteView& key, std::vector<std::byte>& value,
                                    const DatabaseEngineReadOptions& options = {});
 
+    // Reads a batch of keys at one pinned SuperVersion snapshot in sorted user-key
+    // order, using the caller plus bounded reusable read workers when
+    // max_concurrency > 1. Results match the caller's input order.
+    [[nodiscard]] std::vector<Result<std::optional<std::vector<std::byte>>>> MultiGet(
+        std::span<const ByteView> keys, const DatabaseEngineReadOptions& options = {},
+        std::size_t max_concurrency = 1);
+
     // Returns an iterator that must be destroyed before the database, since its
     // samples of what it reads charge the database's seek budgets.
     [[nodiscard]] std::unique_ptr<DbIterator> NewIterator(
@@ -169,46 +190,69 @@ public:
     // is flushed. Returns the sticky error if there is one.
     [[nodiscard]] Status FlushMemTable();
 
+    // Compacts files overlapping [begin, end] (unbounded when absent) across
+    // levels, flushing the current memtable first.
+    [[nodiscard]] Status CompactRange(std::optional<ByteView> begin, std::optional<ByteView> end);
+
+    // Explicitly closes the active WAL and waits for background work, returning
+    // any sticky error or WAL close error. Safe to call before destruction.
+    [[nodiscard]] Status Close();
+
     // Waits until no background task is scheduled, and returns the sticky error
     // if there is one.
     [[nodiscard]] Status WaitForBackgroundWork();
 
 private:
-    // Pins captured mutable/immutable memtables and a Version across unlocked reads.
-    // Construction and destruction require the caller to hold the engine's mutex_.
-    class ReadSources final {
+    // RAII lease over a thread-local cached SuperVersion for lock-free point reads.
+    class SuperVersionGuard final {
     public:
-        explicit ReadSources(DatabaseEngine& engine) noexcept;
-        ReadSources(const ReadSources&) = delete;
-        ReadSources& operator=(const ReadSources&) = delete;
-        ~ReadSources();
+        explicit SuperVersionGuard(DatabaseEngine& engine);
+        SuperVersionGuard(const SuperVersionGuard&) = delete;
+        SuperVersionGuard& operator=(const SuperVersionGuard&) = delete;
+        ~SuperVersionGuard();
 
-        [[nodiscard]] const MemTable& mutable_memtable() const noexcept;
-        [[nodiscard]] const MemTable* immutable_memtable() const noexcept;
-        [[nodiscard]] const Version& version() const noexcept;
+        void Refresh();
+        [[nodiscard]] const SuperVersion* operator->() const noexcept { return lease_.sv; }
+        [[nodiscard]] const SuperVersion& operator*() const noexcept { return *lease_.sv; }
 
     private:
+        [[nodiscard]] SuperVersionCache::Lease AcquireLease();
+
         DatabaseEngine* engine_;
-        std::optional<MemTable::ReadPin> mutable_memtable_;
-        std::optional<MemTable::ReadPin> immutable_memtable_;
-        std::optional<VersionSet::ReadPin> version_;
+        SuperVersionCache::Lease lease_;
     };
+
+    [[nodiscard]] std::unique_ptr<SuperVersion> AllocateSuperVersion() const;
+    void InstallSuperVersion(std::unique_ptr<SuperVersion> storage) noexcept;
+    void RecordDepletedSeek(const Version& version, const SeekCharge& seek);
+    void ChargeSeekLockFree(const Version& version, const SeekCharge& seek);
 
     [[nodiscard]] Status Recover(const DatabaseEngineOptions& options);
     [[nodiscard]] Status MakeRoomForWrite(std::unique_lock<std::mutex>& lock, bool force);
-    [[nodiscard]] Status SwitchMemTable();
+    [[nodiscard]] Status SwitchMemTable(std::unique_lock<std::mutex>& lock);
     struct PreparedRotation {
         std::unique_ptr<WalWriter> log;
         std::shared_ptr<MemTable> memtable;
+        std::unique_ptr<SuperVersion> super_version;
         std::uint64_t log_number;
     };
-    [[nodiscard]] Result<PreparedRotation> PrepareRotation();
-    void CloseOldLogForRotation();
+    [[nodiscard]] Result<PreparedRotation> PrepareRotation(std::uint64_t number,
+                                                           const std::filesystem::path& path);
+    void CloseOldLogForRotation(std::unique_lock<std::mutex>& lock);
     [[nodiscard]] Status CommitWrite(std::unique_lock<std::mutex>& lock, EncodedWriteBatch& group,
                                      bool sync);
+    [[nodiscard]] Status CheckManualCompactionState() const;
     [[nodiscard]] bool NeedsCompaction() const;
+    [[nodiscard]] bool CanScheduleCompaction() const;
+    [[nodiscard]] bool CanRunBackgroundWork() const noexcept;
+    [[nodiscard]] bool HasScheduledBackgroundWork() const noexcept;
+    [[nodiscard]] bool HasActiveCompaction() const noexcept;
+    void WaitForDeeperLevelFlush(std::unique_lock<std::mutex>& lock);
     void MaybeScheduleBackgroundWork();
-    void BackgroundCall();
+    void RunDualLaneTask(bool& scheduled,
+                         void (DatabaseEngine::*work)(std::unique_lock<std::mutex>&),
+                         const char* exception_message);
+    void SharedBackgroundCall();
     void FlushImmutable(std::unique_lock<std::mutex>& lock);
     void BackgroundCompaction(std::unique_lock<std::mutex>& lock);
     // Runs the compaction that the current version needs, recording each output
@@ -219,18 +263,14 @@ private:
     [[nodiscard]] CompactionHooks MakeCompactionHooks(std::vector<std::uint64_t>& outputs);
     void RewriteCompaction(const Compaction& compaction, std::unique_lock<std::mutex>& lock,
                            std::vector<std::uint64_t>& outputs);
-    [[nodiscard]] Status ApplyBackgroundEdit(Result<VersionEdit> edit,
-                                             std::unique_lock<std::mutex>& lock,
-                                             std::string_view closing_error);
-    // Records the error of applying a compaction's edit, or forgets the seek
-    // budgets that the new version no longer needs.
-    void FinishCompaction(const Status& applied);
-    // A compaction's check before each entry, which takes the mutex itself.
-    [[nodiscard]] Status BeforeCompactionEntry();
+    // Records the error of applying a compaction's edit, or installs the new
+    // SuperVersion and forgets the seek budgets the new version no longer needs.
+    void FinishCompaction(const Status& applied, std::unique_ptr<SuperVersion> next_sv) noexcept;
     void RecordReadSample(ByteView internal_key);
     void RemoveObsoleteFiles(std::unique_lock<std::mutex>& lock);
-    // Collects and evicts obsolete tables with mutex_ held; does not delete files.
-    [[nodiscard]] Result<std::vector<std::filesystem::path>> CollectObsoleteFiles();
+    // Selects and evicts obsolete tables from a directory listing with mutex_ held.
+    [[nodiscard]] std::vector<std::filesystem::path> CollectObsoleteFiles(
+        std::span<const std::filesystem::path> children);
     void RecordStickyError(const Error& error) noexcept;
     void RecordException(std::string_view context,
                          std::source_location location = std::source_location::current()) noexcept;
@@ -243,6 +283,7 @@ private:
     std::unique_ptr<FileLock> lock_;
 
     const EnginePolicy policy_;
+    const bool shared_executor_;
     std::filesystem::path directory_;
     InternalKeyComparator comparator_;
     TableCache table_cache_;
@@ -251,6 +292,7 @@ private:
     std::condition_variable background_finished_;
     std::unique_ptr<VersionSet> versions_;
     WriteBufferState write_buffers_;
+    SuperVersionCache super_versions_;
     WriteQueue write_queue_;
     SnapshotRegistry snapshots_;
     std::set<std::uint64_t> pending_outputs_;
@@ -258,12 +300,46 @@ private:
     // The last seed of an iterator's read sampling.
     std::uint32_t seed_ = 0;
     TerminalError sticky_error_;
-    bool background_scheduled_ = false;
+    bool flush_scheduled_ = false;
+    bool compaction_scheduled_ = false;
+    bool flush_running_ = false;
+    bool compaction_running_ = false;
+    std::size_t shared_pending_tasks_ = 0;
+    std::size_t manual_compactions_waiting_ = 0;
+    bool manual_compaction_active_ = false;
+    bool flush_committing_deeper_level_ = false;
+    bool log_closed_ = false;
     // Mirror state that a compaction checks without the mutex.
     std::atomic<bool> closing_ = false;
+    std::atomic<bool> stop_compaction_ = false;
 
-    // Destroyed first, so that it stops before anything that its tasks use.
-    Dependency<BackgroundExecutor> executor_;
+    // Lazy, bounded DB-wide worker pool shared across concurrent MultiGet calls.
+    class ReadWorkerPool final {
+    public:
+        static constexpr std::size_t MaxWorkers = 15;
+
+        ReadWorkerPool() = default;
+        ReadWorkerPool(const ReadWorkerPool&) = delete;
+        ReadWorkerPool& operator=(const ReadWorkerPool&) = delete;
+        ~ReadWorkerPool();
+
+        void EnsureWorkers(std::size_t desired);
+        void Submit(std::function<void()> task);
+
+    private:
+        void Run(std::stop_token stop_token);
+
+        std::mutex mutex_;
+        std::condition_variable_any available_;
+        std::deque<std::function<void()>> queue_;
+        std::vector<std::jthread> workers_;
+        bool stopping_ = false;
+    };
+
+    // Destroyed first, so that workers stop before anything that their tasks use.
+    ReadWorkerPool read_pool_;
+    Dependency<BackgroundExecutor> flush_executor_;
+    Dependency<BackgroundExecutor> compaction_executor_;
 };
 
 }  // namespace modern_leveldb

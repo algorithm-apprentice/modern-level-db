@@ -74,6 +74,9 @@ struct Options {
     // Bounded weak point-read hints never permanently pin table files. False
     // keeps ordinary table-cache lookup/release maintenance on every point read.
     bool reuse_table_readers = false;
+    // Maximum number of write buffers (1 active mutable + remaining queued
+    // immutables awaiting flush). Values outside [2, 64] are clamped during Open.
+    std::size_t max_write_buffer_number = 2;
 };
 
 struct ReadOptions {

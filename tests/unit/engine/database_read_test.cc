@@ -500,5 +500,224 @@ TEST_F(DatabaseTest, KeepsWhatLiveSnapshotsReadThroughCompactions) {
     EXPECT_EQ(Seek(*database, "k"), "3");
 }
 
+TEST_F(DatabaseTest, SuperVersionReadsRemainLinearizableUnderConcurrentWritesFlushesAndThreadExit) {
+    DatabaseEngineOptions options = options_;
+    options.executor = nullptr;  // Real concurrent flush + compaction threads.
+    options.max_write_buffer_number = 4;
+    auto opened = DatabaseEngine::Open(options, directory_);
+    ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+    auto database = std::move(*opened);
+
+    constexpr int KeyCount = 16;
+    for (int k = 0; k < KeyCount; ++k) {
+        ASSERT_TRUE(Put(*database, "k" + std::to_string(k), "0").has_value());
+    }
+
+    std::atomic<bool> stop = false;
+    std::atomic<int> monotonic_violations = 0;
+
+    // 4 long-lived concurrent readers checking monotonicity across rotations,
+    // flushes, and compactions.
+    std::vector<std::thread> readers;
+    for (int r = 0; r < 4; ++r) {
+        readers.emplace_back([&, r] {
+            std::array<int, KeyCount> last_seen{};
+            int iter = 0;
+            while (!stop.load(std::memory_order_acquire)) {
+                const int k = (r + iter++) % KeyCount;
+                const std::string val = Get(*database, "k" + std::to_string(k));
+                if (val == "<none>" || val == "<error>") {
+                    monotonic_violations.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                const int version = std::stoi(val);
+                if (version < last_seen[static_cast<std::size_t>(k)]) {
+                    monotonic_violations.fetch_add(1, std::memory_order_relaxed);
+                }
+                last_seen[static_cast<std::size_t>(k)] = version;
+                std::this_thread::yield();
+            }
+        });
+    }
+
+    // Writer updates keys monotonically while forcing memtable rotations & flushes.
+    for (int round = 1; round <= 16; ++round) {
+        for (int k = 0; k < KeyCount; ++k) {
+            ASSERT_TRUE(Put(*database, "k" + std::to_string(k), std::to_string(round)).has_value());
+        }
+        if (round % 4 == 0) {
+            Fill(*database, "pad-" + std::to_string(round));
+        }
+        // Spawn and join a short-lived reader thread to exercise TLS slot exit cleanup.
+        std::thread ephemeral([&] {
+            const std::string val = Get(*database, "k0");
+            EXPECT_NE(val, "<none>");
+            EXPECT_NE(val, "<error>");
+        });
+        ephemeral.join();
+    }
+
+    stop.store(true, std::memory_order_release);
+    for (auto& reader : readers) {
+        reader.join();
+    }
+    EXPECT_EQ(monotonic_violations.load(), 0);
+    ASSERT_TRUE(database->WaitForBackgroundWork().has_value());
+    for (int k = 0; k < KeyCount; ++k) {
+        EXPECT_EQ(Get(*database, "k" + std::to_string(k)), "16");
+    }
+}
+
+TEST_F(DatabaseTest, ReentrantGetOnSameThreadDoesNotCorruptTlsSuperVersion) {
+    class ReentrantComparator final : public Comparator {
+    public:
+        std::string_view Name() const noexcept override { return "leveldb.BytewiseComparator"; }
+        int Compare(const ByteView& left, const ByteView& right) const noexcept override {
+            if (target_db != nullptr && !in_nested &&
+                Text(left) == "trigger" && Text(right) == "trigger") {
+                in_nested = true;
+                std::vector<std::byte> nested_value;
+                const auto found = target_db->Get(AsBytes("inner"), nested_value);
+                if (found.has_value() && *found) {
+                    nested_observed = Text(nested_value);
+                }
+                in_nested = false;
+            }
+            return BytewiseComparator().Compare(left, right);
+        }
+        void FindShortestSeparator(std::vector<std::byte>& start,
+                                   ByteView limit) const override {
+            BytewiseComparator().FindShortestSeparator(start, limit);
+        }
+        void FindShortSuccessor(std::vector<std::byte>& key) const override {
+            BytewiseComparator().FindShortSuccessor(key);
+        }
+
+        mutable DatabaseEngine* target_db = nullptr;
+        mutable bool in_nested = false;
+        mutable std::string nested_observed;
+    };
+
+    ReentrantComparator comparator;
+    options_.comparator = &comparator;
+    const auto database = Open();
+    ASSERT_TRUE(Put(*database, "inner", "nested-ok").has_value());
+    ASSERT_TRUE(Put(*database, "trigger", "outer-ok").has_value());
+    comparator.target_db = database.get();
+
+    EXPECT_EQ(Get(*database, "trigger"), "outer-ok");
+    EXPECT_EQ(comparator.nested_observed, "nested-ok");
+    // Subsequent reads on the same thread keep working cleanly.
+    comparator.target_db = nullptr;
+    EXPECT_EQ(Get(*database, "trigger"), "outer-ok");
+    EXPECT_EQ(Get(*database, "inner"), "nested-ok");
+}
+
+TEST_F(DatabaseSeekTest, ConcurrentReadersDepleteSeekBudgetAtomicallyAndScheduleOnce) {
+    const auto database = Open();
+    FillLevels1And2(*database);
+
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back([&] { ReadPastTheLevel1Table(*database, 50); });
+    }
+    for (auto& reader : readers) {
+        reader.join();
+    }
+    ASSERT_EQ(executor_.queued(), 1U);
+    ASSERT_TRUE(executor_.RunOne());
+    EXPECT_EQ(Levels(), "0 0 1 0 0 0 0");
+}
+
+TEST_F(DatabaseSeekTest, EngineMultiGetHandlesEmptyImplicitSnapshotSeekChargingAndExceptions) {
+    const auto database = Open();
+    FillLevels1And2(*database);
+
+    // Empty batch returns immediately without error.
+    EXPECT_TRUE(database->MultiGet({}, {}, 4).empty());
+
+    // Batch without explicit snapshot reads at implicit last_sequence and charges seeks per key.
+    std::vector<ByteView> missing_keys(120, AsBytes("m"));
+    const auto single_charged = database->MultiGet(missing_keys, {}, 1);
+    ASSERT_EQ(single_charged.size(), missing_keys.size());
+    for (const auto& entry : single_charged) {
+        ASSERT_TRUE(entry.has_value());
+        EXPECT_FALSE(entry->has_value());
+    }
+    // Second MultiGet while seek compaction is already recorded observes HasRecordedHint() == true.
+    EXPECT_EQ(database->MultiGet(missing_keys, {}, 1).size(), missing_keys.size());
+    ASSERT_EQ(executor_.queued(), 1U);
+    ASSERT_TRUE(executor_.RunOne());
+    EXPECT_EQ(Levels(), "0 0 1 0 0 0 0");
+
+    // Stale-version reader finishing after compaction returns RecordDepleted() == false.
+    {
+        auto stale_opened = DatabaseEngine::Open(options_, directory_ / "stale-seek");
+        ASSERT_TRUE(stale_opened.has_value()) << stale_opened.error().ToString();
+        const auto stale_db = std::move(*stale_opened);
+        ASSERT_TRUE(Put(*stale_db, "z", "1").has_value());
+        for (int i = 0; i < 2; ++i) {
+            Fill(*stale_db, "a");
+            ASSERT_TRUE(Put(*stale_db, "z", "2").has_value());
+            ASSERT_TRUE(executor_.RunOne());
+        }
+        Gate first_read;
+        std::atomic<bool> gate_armed = true;
+        file_system_.SetOperationHook([&](std::string_view operation) -> Status {
+            if (operation.starts_with("read ") && operation.ends_with(".ldb") &&
+                gate_armed.exchange(false, std::memory_order_acq_rel)) {
+                return first_read(operation);
+            }
+            return {};
+        });
+        first_read.Close([](std::string_view) { return true; });
+        std::future<std::string> stale_reader =
+            std::async(std::launch::async, [&] { return Get(*stale_db, "m"); });
+        first_read.WaitUntilReached();
+        // Deplete seek budget and run compaction to advance current Version while reader holds old V1.
+        ReadPastTheLevel1Table(*stale_db, 105);
+        ASSERT_EQ(executor_.queued(), 1U);
+        ASSERT_TRUE(executor_.RunOne());
+        first_read.Open();
+        EXPECT_EQ(stale_reader.get(), "<none>");
+        file_system_.SetOperationHook({});
+    }
+
+    // Repeat with concurrent workers over a fresh database with L1+L2 tables.
+    // Give each of the 4 workers >100 seeks so multiple slices observe budget depletion
+    // and exercise the post-join HasRecordedHint() short-circuit deterministically.
+    auto second_opened = DatabaseEngine::Open(options_, directory_ / "concurrent-seek");
+    ASSERT_TRUE(second_opened.has_value()) << second_opened.error().ToString();
+    const auto second = std::move(*second_opened);
+    ASSERT_TRUE(Put(*second, "z", "1").has_value());
+    for (int i = 0; i < 2; ++i) {
+        Fill(*second, "a");
+        ASSERT_TRUE(Put(*second, "z", "2").has_value());
+        ASSERT_TRUE(executor_.RunOne());
+    }
+    std::vector<ByteView> concurrent_missing_keys(500, AsBytes("m"));
+    const auto charged = second->MultiGet(concurrent_missing_keys, {}, 4);
+    ASSERT_EQ(charged.size(), concurrent_missing_keys.size());
+    for (const auto& entry : charged) {
+        ASSERT_TRUE(entry.has_value());
+        EXPECT_FALSE(entry->has_value());
+    }
+    ASSERT_EQ(executor_.queued(), 1U);
+    ASSERT_TRUE(executor_.RunOne());
+
+    // Worker exception during concurrent MultiGet stops sibling slices cleanly and rethrows.
+    std::atomic<int> table_reads = 0;
+    file_system_.SetOperationHook([&](std::string_view operation) -> Status {
+        if (operation.starts_with("read ") && operation.ends_with(".ldb") &&
+            ++table_reads == 1) {
+            throw std::runtime_error("multiget worker boom");
+        }
+        return {};
+    });
+    std::vector<ByteView> probe_keys(32, AsBytes("m"));
+    EXPECT_THROW(static_cast<void>(second->MultiGet(probe_keys, {}, 4)), std::runtime_error);
+    file_system_.SetOperationHook({});
+}
+
 }  // namespace database_test
 }  // namespace modern_leveldb

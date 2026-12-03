@@ -1864,5 +1864,116 @@ TEST_F(VersionSetTest, MatchesAnOrderedModel) {
     }
 }
 
+TEST_F(VersionSetTest, RotatesManifestOnceItReachesTheConfiguredSizeLimit) {
+    auto set = Create();
+    ASSERT_NE(set, nullptr);
+    ASSERT_EQ(set->manifest_file_number(), 1U);
+    EXPECT_GT(set->manifest_file_size(), 0U);
+
+    // Force rotation on the next edit after adding a live file and compact pointer.
+    const std::uint64_t first_table = set->NewFileNumber();
+    VersionEdit first;
+    ASSERT_TRUE(first.AddFile(1, File(first_table, "a", "c")).has_value());
+    ASSERT_TRUE(first.AddCompactPointer(1, Key("c", 10)).has_value());
+    ASSERT_TRUE(set->LogAndApply(first).has_value());
+    EXPECT_EQ(set->manifest_file_number(), 1U);
+
+    set->SetMaxManifestFileSize(set->manifest_file_size());
+    const std::uint64_t second_table = set->NewFileNumber();
+    VersionEdit second;
+    ASSERT_TRUE(second.AddFile(1, File(second_table, "d", "f")).has_value());
+    ASSERT_TRUE(set->LogAndApply(second).has_value());
+
+    const std::uint64_t rotated_manifest = set->manifest_file_number();
+    EXPECT_GT(rotated_manifest, 1U);
+    EXPECT_EQ(Text(file_system_.Contents(CurrentFileName(directory_))),
+              CurrentFileContents(rotated_manifest));
+    const State expected = StateOf(*set);
+
+    // Recovery from the rotated MANIFEST reconstructs the complete topology.
+    set.reset();
+    const auto reopened = Recover();
+    ASSERT_NE(reopened, nullptr);
+    EXPECT_EQ(StateOf(*reopened), expected);
+    ASSERT_EQ(reopened->current()->files(1).size(), 2U);
+}
+
+TEST_F(VersionSetTest, SerializesConcurrentLockAwareLogAndApplyWithoutLosingEdits) {
+    auto set = Create();
+    ASSERT_NE(set, nullptr);
+    const std::uint64_t first_number = set->NewFileNumber();
+    const std::uint64_t second_number = set->NewFileNumber();
+
+    OperationGate sync_gate("sync MANIFEST-000001");
+    file_system_.SetOperationHook(std::ref(sync_gate));
+
+    std::mutex mutex;
+    Status first_status;
+    Status second_status;
+    std::thread first_writer([&] {
+        VersionEdit edit;
+        ASSERT_TRUE(edit.AddFile(0, File(first_number, "a", "b")).has_value());
+        std::unique_lock lock(mutex);
+        first_status = set->LogAndApply(std::move(edit), lock);
+    });
+    sync_gate.WaitUntilReached();
+
+    // Launch a second concurrent LogAndApply while the first is in unlocked MANIFEST Sync.
+    std::atomic<bool> second_started = false;
+    std::thread second_writer([&] {
+        VersionEdit edit;
+        ASSERT_TRUE(edit.AddFile(1, File(second_number, "c", "d")).has_value());
+        std::unique_lock lock(mutex);
+        second_started.store(true, std::memory_order_release);
+        second_status = set->LogAndApply(std::move(edit), lock);
+    });
+    while (!second_started.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    // Re-acquiring mutex succeeds only after second_writer entered manifest_written_.wait(lock).
+    {
+        const std::lock_guard<std::mutex> waited(mutex);
+    }
+
+    sync_gate.Open();
+    first_writer.join();
+    second_writer.join();
+    file_system_.SetOperationHook({});
+
+    ASSERT_TRUE(first_status.has_value());
+    ASSERT_TRUE(second_status.has_value());
+    ASSERT_EQ(set->current()->files(0).size(), 1U);
+    EXPECT_EQ(set->current()->files(0).front()->number, first_number);
+    ASSERT_EQ(set->current()->files(1).size(), 1U);
+    EXPECT_EQ(set->current()->files(1).front()->number, second_number);
+
+    // Zero size limit disables MANIFEST rotation even after further edits.
+    set->SetMaxManifestFileSize(0);
+    const std::uint64_t manifest_before = set->manifest_file_number();
+    {
+        VersionEdit edit;
+        ASSERT_TRUE(edit.AddFile(2, File(set->NewFileNumber(), "e", "f")).has_value());
+        ASSERT_TRUE(set->LogAndApply(std::move(edit)).has_value());
+    }
+    EXPECT_EQ(set->manifest_file_number(), manifest_before);
+
+    // Both edits survive recovery.
+    const State expected = StateOf(*set);
+    set.reset();
+    const auto reopened = Recover();
+    ASSERT_NE(reopened, nullptr);
+    EXPECT_EQ(StateOf(*reopened), expected);
+
+    // Rotation is also suppressed when next_file_number_ has reached FileNumberLimit.
+    auto at_limit = Create();
+    ASSERT_NE(at_limit, nullptr);
+    at_limit->SetMaxManifestFileSize(1);
+    ASSERT_TRUE(at_limit->MarkFileNumberUsed(FileNumberLimit - 1).has_value());
+    const std::uint64_t limit_manifest = at_limit->manifest_file_number();
+    VersionEdit empty_edit;
+    ASSERT_TRUE(at_limit->LogAndApply(std::move(empty_edit)).has_value());
+    EXPECT_EQ(at_limit->manifest_file_number(), limit_manifest);
+}
+
 }  // namespace
 }  // namespace modern_leveldb

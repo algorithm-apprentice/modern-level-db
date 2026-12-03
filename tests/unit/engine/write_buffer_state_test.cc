@@ -30,7 +30,8 @@ TEST(WriteBufferStateTest, InstallsAndPublishesTheActiveGeneration) {
     EXPECT_TRUE(state.has_log());
     EXPECT_EQ(state.log_number(), 1U);
     EXPECT_FALSE(state.has_immutable());
-    EXPECT_FALSE(state.HasImmutableForCompaction());
+    EXPECT_FALSE(state.is_immutable_queue_full());
+    EXPECT_EQ(state.max_immutables(), 1U);
 
     const std::size_t before = state.published_mutable_bytes();
     const std::vector<std::byte> value(66000);
@@ -58,13 +59,14 @@ TEST(WriteBufferStateTest, RotatesAndRetainsAReadPinnedImmutableTable) {
 
         EXPECT_EQ(state.log_number(), 2U);
         EXPECT_TRUE(state.has_immutable());
-        EXPECT_TRUE(state.HasImmutableForCompaction());
-        ASSERT_NE(state.immutable_owner(), nullptr);
-        EXPECT_EQ(&pin.value(), state.immutable_owner().get());
+        EXPECT_TRUE(state.is_immutable_queue_full());
+        ASSERT_NE(state.oldest_immutable_owner(), nullptr);
+        EXPECT_EQ(&pin.value(), state.oldest_immutable_owner().get());
+        EXPECT_EQ(state.oldest_immutable().next_log_number, 2U);
 
-        state.ClearImmutable();
+        state.PopOldestImmutable();
         EXPECT_FALSE(state.has_immutable());
-        EXPECT_FALSE(state.HasImmutableForCompaction());
+        EXPECT_FALSE(state.is_immutable_queue_full());
         EXPECT_FALSE(retained.expired());
     }
 
@@ -83,7 +85,7 @@ TEST(WriteBufferStateTest, ReleasesOnlyUnpinnedRetiredGenerations) {
     EXPECT_TRUE(state.log().Close().has_value());
     state.InstallRotation(NewLog(file_system, "2.log"), 2,
                           std::make_shared<MemTable>(BytewiseComparator()));
-    state.ClearImmutable();
+    state.PopOldestImmutable();
     EXPECT_TRUE(first_probe.expired());
 
     std::optional<MemTable::ReadPin> second_pin(state.mutable_table().PinRead());
@@ -91,7 +93,7 @@ TEST(WriteBufferStateTest, ReleasesOnlyUnpinnedRetiredGenerations) {
     EXPECT_TRUE(state.log().Close().has_value());
     state.InstallRotation(NewLog(file_system, "3.log"), 3,
                           std::make_shared<MemTable>(BytewiseComparator()));
-    state.ClearImmutable();
+    state.PopOldestImmutable();
     EXPECT_FALSE(second_probe.expired());
 
     std::optional<MemTable::ReadPin> third_pin(state.mutable_table().PinRead());
@@ -99,13 +101,12 @@ TEST(WriteBufferStateTest, ReleasesOnlyUnpinnedRetiredGenerations) {
     EXPECT_TRUE(state.log().Close().has_value());
     state.InstallRotation(NewLog(file_system, "4.log"), 4,
                           std::make_shared<MemTable>(BytewiseComparator()));
-    state.ClearImmutable();
+    state.PopOldestImmutable();
     const std::weak_ptr<const MemTable> current_probe = state.mutable_owner();
     const MemTable* const current = state.mutable_owner().get();
     EXPECT_FALSE(third_probe.expired());
     EXPECT_FALSE(current_probe.expired());
     EXPECT_FALSE(state.has_immutable());
-    EXPECT_FALSE(state.HasImmutableForCompaction());
 
     state.ReleaseReadPinnedMemtables();
     EXPECT_FALSE(second_probe.expired());
@@ -126,6 +127,71 @@ TEST(WriteBufferStateTest, ReleasesOnlyUnpinnedRetiredGenerations) {
     EXPECT_FALSE(current_probe.expired());
     EXPECT_EQ(&state.mutable_table(), current);
     EXPECT_EQ(state.log_number(), 4U);
+    EXPECT_TRUE(state.log().Close().has_value());
+}
+
+TEST(WriteBufferStateTest, QueuesMultipleImmutablesInFifoOrderWithNextLogNumbers) {
+    MemoryFileSystem file_system;
+    WriteBufferState minimum_clamped(/*max_write_buffer_number=*/1);
+    EXPECT_EQ(minimum_clamped.max_immutables(), 1U);
+
+    WriteBufferState state(/*max_write_buffer_number=*/4);
+    EXPECT_EQ(state.max_immutables(), 3U);
+
+    auto m1 = std::make_shared<MemTable>(BytewiseComparator());
+    auto m2 = std::make_shared<MemTable>(BytewiseComparator());
+    auto m3 = std::make_shared<MemTable>(BytewiseComparator());
+    auto m4 = std::make_shared<MemTable>(BytewiseComparator());
+    const MemTable* const p1 = m1.get();
+    const MemTable* const p2 = m2.get();
+    const MemTable* const p3 = m3.get();
+
+    state.InstallRecovered(NewLog(file_system, "10.log"), 10, std::move(m1));
+    EXPECT_EQ(state.oldest_immutable_owner(), nullptr);
+    EXPECT_EQ(state.newest_immutable_owner(), nullptr);
+    EXPECT_TRUE(state.log().Close().has_value());
+    state.InstallRotation(NewLog(file_system, "11.log"), 11, std::move(m2));
+    EXPECT_EQ(state.immutable_count(), 1U);
+    EXPECT_FALSE(state.is_immutable_queue_full());
+    EXPECT_FALSE(state.ContainsImmutable(std::make_shared<MemTable>(BytewiseComparator())));
+
+    EXPECT_TRUE(state.log().Close().has_value());
+    state.InstallRotation(NewLog(file_system, "12.log"), 12, std::move(m3));
+    EXPECT_EQ(state.immutable_count(), 2U);
+    EXPECT_FALSE(state.is_immutable_queue_full());
+
+    EXPECT_TRUE(state.log().Close().has_value());
+    state.InstallRotation(NewLog(file_system, "13.log"), 13, std::move(m4));
+    EXPECT_EQ(state.immutable_count(), 3U);
+    EXPECT_TRUE(state.is_immutable_queue_full());
+
+    EXPECT_EQ(state.immutable_at(0).memtable.get(), p1);
+    EXPECT_EQ(state.immutable_at(0).next_log_number, 11U);
+    EXPECT_EQ(state.immutable_at(1).memtable.get(), p2);
+    EXPECT_EQ(state.immutable_at(1).next_log_number, 12U);
+    EXPECT_EQ(state.immutable_at(2).memtable.get(), p3);
+    EXPECT_EQ(state.immutable_at(2).next_log_number, 13U);
+
+    state.PopOldestImmutable();
+    EXPECT_EQ(state.immutable_count(), 2U);
+    EXPECT_FALSE(state.is_immutable_queue_full());
+    EXPECT_EQ(state.oldest_immutable().memtable.get(), p2);
+    EXPECT_EQ(state.oldest_immutable().next_log_number, 12U);
+
+    // Rotate again to exercise ring-buffer wrap-around.
+    EXPECT_TRUE(state.log().Close().has_value());
+    state.InstallRotation(NewLog(file_system, "14.log"), 14,
+                          std::make_shared<MemTable>(BytewiseComparator()));
+    EXPECT_EQ(state.immutable_count(), 3U);
+    EXPECT_TRUE(state.is_immutable_queue_full());
+    EXPECT_EQ(state.oldest_immutable().memtable.get(), p2);
+    EXPECT_EQ(state.newest_immutable_owner().get(), state.immutable_at(2).memtable.get());
+    EXPECT_EQ(state.immutable_at(2).next_log_number, 14U);
+
+    state.PopOldestImmutable();
+    state.PopOldestImmutable();
+    state.PopOldestImmutable();
+    EXPECT_FALSE(state.has_immutable());
     EXPECT_TRUE(state.log().Close().has_value());
 }
 

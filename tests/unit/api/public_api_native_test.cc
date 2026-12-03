@@ -907,5 +907,68 @@ TEST(PublicDatabaseTest, WritesAndReopensEveryCompressionMode) {
     }
 }
 
+TEST(PublicDatabaseTest, SupportsExplicitFlushCompactRangeAndClose) {
+    TemporaryDatabaseDirectory directory;
+    Result<Database> opened = Database::Open(CreatingOptions(), directory.path());
+    ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+    Database database = std::move(*opened);
+
+    // Invalid inverted range is rejected cleanly.
+    const Status invalid = database.CompactRange(AsBytes("z"), AsBytes("a"));
+    ASSERT_FALSE(invalid.has_value());
+    EXPECT_EQ(invalid.error().code(), ErrorCode::InvalidArgument);
+
+    ASSERT_TRUE(database.Put(AsBytes("a"), AsBytes("1")).has_value());
+    ASSERT_TRUE(database.Put(AsBytes("b"), AsBytes("2")).has_value());
+    ASSERT_TRUE(database.Flush().has_value());
+    ASSERT_TRUE(database.Delete(AsBytes("a")).has_value());
+    ASSERT_TRUE(database.Put(AsBytes("c"), AsBytes("3")).has_value());
+    ASSERT_TRUE(database.CompactRange().has_value());
+
+    const auto state = database.GetState();
+    ASSERT_TRUE(state.has_value());
+    EXPECT_EQ(state->levels[0].file_count, 0U);
+
+    const auto deleted = database.Get(AsBytes("a"));
+    ASSERT_TRUE(deleted.has_value());
+    EXPECT_FALSE(deleted->has_value());
+    const auto b = database.Get(AsBytes("b"));
+    ASSERT_TRUE(b.has_value() && b->has_value());
+    EXPECT_EQ(Text(**b), "2");
+    const auto c = database.Get(AsBytes("c"));
+    ASSERT_TRUE(c.has_value() && c->has_value());
+    EXPECT_EQ(Text(**c), "3");
+
+    ASSERT_TRUE(database.Close().has_value());
+    // Post-close operations cleanly return InvalidArgument and lock is released.
+    const Status after_close = database.Put(AsBytes("d"), AsBytes("4"));
+    ASSERT_FALSE(after_close.has_value());
+    EXPECT_EQ(after_close.error().code(), ErrorCode::InvalidArgument);
+    const Status flush_after_close = database.Flush();
+    ASSERT_FALSE(flush_after_close.has_value());
+    EXPECT_EQ(flush_after_close.error().code(), ErrorCode::InvalidArgument);
+    const Status compact_after_close = database.CompactRange();
+    ASSERT_FALSE(compact_after_close.has_value());
+    EXPECT_EQ(compact_after_close.error().code(), ErrorCode::InvalidArgument);
+    EXPECT_FALSE(database.Close().has_value());
+
+    Result<Database> reopened = Database::Open(OpeningOptions(), directory.path());
+    ASSERT_TRUE(reopened.has_value()) << reopened.error().ToString();
+    const auto reopened_b = reopened->Get(AsBytes("b"));
+    ASSERT_TRUE(reopened_b.has_value() && reopened_b->has_value());
+    EXPECT_EQ(Text(**reopened_b), "2");
+
+    // Live Snapshot retains the lock across Database::Close() until released.
+    Result<Snapshot> snap = reopened->GetSnapshot();
+    ASSERT_TRUE(snap.has_value()) << snap.error().ToString();
+    std::optional<Snapshot> retained(std::move(*snap));
+    ASSERT_TRUE(reopened->Close().has_value());
+    const Result<Database> locked = Database::Open(OpeningOptions(), directory.path());
+    ASSERT_FALSE(locked.has_value());
+    EXPECT_EQ(locked.error().code(), ErrorCode::Busy);
+    retained.reset();
+    EXPECT_TRUE(Database::Open(OpeningOptions(), directory.path()).has_value());
+}
+
 }  // namespace
 }  // namespace modern_leveldb

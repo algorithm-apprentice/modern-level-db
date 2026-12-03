@@ -316,50 +316,62 @@ partitioned by the consumer flow being followed:
 
 | Source | Coordination responsibility |
 |---|---|
-| `engine/database.cc` | options, owned resources, open/close, and recovery installation |
-| `engine/database_read.cc` | pinned point reads, iterators, snapshots, read sampling, and state inspection |
-| `engine/database_write.cc` | writer entry, backpressure, WAL/MemTable rotation, commit, and forced flush entry |
-| `engine/database_background.cc` | task scheduling, flush/compaction installation, reclamation, shutdown, and sticky failure |
+| `engine/database.cc` | options, owned resources, open/close, SuperVersion publication, and recovery installation |
+| `engine/database_read.cc` | lock-free SuperVersion point reads, engine MultiGet worker pool, iterators, snapshots, read sampling, and state inspection |
+| `engine/database_write.cc` | writer entry, backpressure, unlocked WAL rotation, commit, and forced flush entry |
+| `engine/database_background.cc` | dual Flush/Compaction scheduling, manual range compaction, reclamation, shutdown, and sticky failure |
+| `engine/super_version.cc` | per-thread cached SuperVersion slots and deterministic idle-slot reclamation |
 
 Within those flows, obsolete-file reclamation separates retention (`KeepFile`),
-locked collection/cache eviction (`CollectObsoleteFiles`), and unlocked deletion
-(`RemoveObsoleteFiles`). Recovery separates fresh-WAL acquisition and its optional
-durability barriers (`CreateRecoveryLog`) from replay and MANIFEST publication
-(`RecoverDatabase`). These are responsibility boundaries, not new owners or
-generic orchestration layers; see
-[ADR-0077](adr/0077-bounded-orchestration-composition.md).
+unlocked directory listing (`ListDirectory`), locked collection/cache eviction
+(`CollectObsoleteFiles`), and unlocked deletion (`RemoveObsoleteFiles`).
+Recovery separates fresh-WAL acquisition and its optional durability barriers
+(`CreateRecoveryLog`) from replay and MANIFEST publication (`RecoverDatabase`).
+These are responsibility boundaries, not new owners or generic orchestration
+layers; see [ADR-0077](adr/0077-bounded-orchestration-composition.md).
 
-Two internal state owners make cross-field invariants explicit:
+Three internal state owners make cross-field invariants explicit:
 
 - `SnapshotRegistry` privately owns an intrusive registration list. Public
   snapshot handles retain an opaque node identity; registration, release, and
   oldest lookup are constant time under the database mutex.
-- `WriteBufferState` owns the active WAL/mutable MemTable generation, immutable
-  generation, published memory accounting, read-pin retention, and the atomic
-  immutable-presence mirror. File creation, WAL close policy, scheduling, and
-  VersionEdit installation remain DatabaseEngine responsibilities.
+- `WriteBufferState` owns the active WAL/mutable MemTable generation, a bounded
+  FIFO ring of immutable generations awaiting flush (`max_write_buffer_number`,
+  default 2), per-generation successor WAL numbers, published memory accounting,
+  and read-pin retention. File creation, WAL close policy, scheduling, and
+  `VersionEdit` installation remain `DatabaseEngine` responsibilities.
+- `SuperVersionCache` publishes immutable `{mutable, immutables, version}`
+  snapshots to per-thread cache-line-aligned TLS slots so steady-state `Get` and
+  `MultiGet` execute with zero global mutex acquisitions, while `FileMetadata`
+  tracks `allowed_seeks` atomically and acquires `mutex_` only on budget
+  depletion. Publishing a new `SuperVersion`, closing, or destroying the engine
+  sweeps idle TLS slots deterministically so retired memtables and SSTables are
+  reclaimed promptly.
 
-TableCache selects its typed backend once: ordinary unique Table ownership by
-default, shared immutable Table ownership when point-read reuse is enabled.
-The default production point path obtains its original typed pin and calls
-Table Get directly. Optional reuse holds only a temporary strong reader owner
-obtained from a fixed per-thread weak hint. Complete ownership-token, file and
-generation tags reject stale or foreign hints; successful-open pressure
-permanently restores ordinary lookup/release maintenance, not Unique ownership.
-Find, iterator and maintenance callers still retain actual mapping pins. See
-[ADR-0087](adr/0087-bounded-table-reader-reuse.md) for the deliberately different
-pressure-handoff history and terminal-generation protocol.
+Default background maintenance uses two dedicated `SerialExecutor` lanes—one for
+FIFO immutable flushes and one for compactions—so flushes complete and unblock
+writers while a compaction is active (placing concurrent flush outputs in Level
+0 and serializing MANIFEST publication inside `VersionSet::LogAndApply`, which
+also rotates MANIFEST files at 64 MiB). When a caller injects a single
+`BackgroundExecutor`, a shared dispatcher runs both work classes with flush
+priority.
 
-The opaque decoded-block cache owns one in-place typed backend: the existing
-generic LRU or a block-only CLOCK cache. Its move-only lease carries the
-selected backend's pin without a lookup allocation. Automatic stays LRU.
-CLOCK uses stable canonical positions, retained immutable-mask index roots
-and an atomic state/visited/pin word; pin acquisition precedes complete-key
-and value access. Admission/erase/reclamation use a shard mutex, and rare
-last-Erased releases can take it too. Bounded contention/refresh misses use
-the checked SST path. Published metadata accounting includes the complete
-facade, even inactive variant storage, rather than claiming payload charge
-is total memory. See [ADR-0088](adr/0088-read-efficient-clock-block-cache.md).
+`TableCache` selects its typed backend once: ordinary unique `Table` ownership by
+default, shared immutable `Table` ownership when point-read reuse is enabled.
+`Lookup` routes uniformly through `TableCache::Get`; explicit `TableCache::Evict`
+decrements live shard open counts when an entry is erased so long-lived table
+turnover does not permanently trip the reuse gate under normal capacity.
+`Find`, iterator, and maintenance callers still retain actual mapping pins. See
+[ADR-0087](adr/0087-bounded-table-reader-reuse.md).
+
+The opaque decoded-block cache selects either a heap-owned `ShardedLruCache` or
+an in-place `ClockBlockCache` inside a compact variant (`sizeof(BlockCache) <= 32`)
+so CLOCK caches do not embed inactive 16-shard LRU storage. Both cache backends
+share `src/cache/sharding.h` hashing/sharding helpers and align shards to 64-byte
+cache lines. See [ADR-0088](adr/0088-read-efficient-clock-block-cache.md).
+
+The 8-layer include and upward-`friend` DAG above is enforced automatically in CI
+by `tools/check_layer_dag.py`.
 
 `DatabaseEngineOptions::Sanitize()` clips numeric resource settings in place.
 `EnginePolicy` then retains the memtable size threshold, target-file size,

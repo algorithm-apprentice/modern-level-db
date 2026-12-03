@@ -58,9 +58,20 @@ std::unique_ptr<InternalIterator> NewMergingIterator(
     const InternalKeyComparator&& comparator,
     std::vector<std::unique_ptr<InternalIterator>> children) = delete;
 
-// Merges the memtable, the immutable memtable if there is one, each level-0
-// file of the version, and each deeper level with files. Creating it performs
-// no I/O. The table cache and the comparator must outlive it.
+// Merges the memtable, any queued immutable memtables, each level-0 file of the
+// version, and each deeper level with files. Creating it performs no I/O. The
+// table cache and the comparator must outlive it.
+[[nodiscard]] std::unique_ptr<InternalIterator> NewInternalIterator(
+    std::shared_ptr<const MemTable> memtable,
+    std::span<const std::shared_ptr<const MemTable>> immutables,
+    std::shared_ptr<const Version> version, TableCache& table_cache,
+    const InternalKeyComparator& comparator, const TableReadOptions& options);
+std::unique_ptr<InternalIterator> NewInternalIterator(
+    std::shared_ptr<const MemTable> memtable,
+    std::span<const std::shared_ptr<const MemTable>> immutables,
+    std::shared_ptr<const Version> version, TableCache& table_cache,
+    const InternalKeyComparator&& comparator, const TableReadOptions& options) = delete;
+
 [[nodiscard]] std::unique_ptr<InternalIterator> NewInternalIterator(
     std::shared_ptr<const MemTable> memtable, std::shared_ptr<const MemTable> immutable,
     std::shared_ptr<const Version> version, TableCache& table_cache,

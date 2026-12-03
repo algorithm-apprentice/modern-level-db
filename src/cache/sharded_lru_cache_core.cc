@@ -208,15 +208,17 @@ ShardedLruCacheCore::Entry* ShardedLruCacheCore::LookupAndRef(const ByteView& ke
     return LookupAndRef(shard, key, hash);
 }
 
-void ShardedLruCacheCore::Erase(const ByteView& key) {
+bool ShardedLruCacheCore::Erase(const ByteView& key) {
     const std::uint32_t hash = HashKey(key);
     Shard& shard = shards_[ShardIndex(hash)];
     Entry* retired = nullptr;
+    bool erased = false;
     {
         std::lock_guard lock(shard.mutex);
-        EraseMapping(shard, key, hash, retired);
+        erased = EraseMapping(shard, key, hash, retired);
     }
     DeleteRetired(retired);
+    return erased;
 }
 
 std::size_t ShardedLruCacheCore::total_charge() const {
@@ -311,9 +313,11 @@ ShardedLruCacheCore::Entry* ShardedLruCacheCore::LookupAndRef(Shard& shard, cons
     return entry;
 }
 
-void ShardedLruCacheCore::EraseMapping(Shard& shard, const ByteView& key, std::uint32_t hash,
+bool ShardedLruCacheCore::EraseMapping(Shard& shard, const ByteView& key, std::uint32_t hash,
                                        Entry*& retired) noexcept {
-    FinishErase(shard, shard.table.Remove(key, hash), retired);
+    Entry* const removed = shard.table.Remove(key, hash);
+    FinishErase(shard, removed, retired);
+    return removed != nullptr;
 }
 
 void ShardedLruCacheCore::FinishErase(Shard& shard, Entry* entry, Entry*& retired) noexcept {

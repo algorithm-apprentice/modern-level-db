@@ -6,7 +6,9 @@
 #include <cstddef>
 #include <initializer_list>
 #include <limits>
+#include <optional>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "table/compression.h"
@@ -29,8 +31,14 @@ struct CodecResults {
     int snappy_decode_calls = 0;
     int zstd_bound_calls = 0;
     int zstd_compression_calls = 0;
+    int zstd_cctx_create_calls = 0;
+    int zstd_cctx_free_calls = 0;
     int zstd_length_calls = 0;
     int zstd_decode_calls = 0;
+    int zstd_dctx_create_calls = 0;
+    int zstd_dctx_free_calls = 0;
+    bool fail_cctx_create = false;
+    bool fail_dctx_create = false;
 };
 
 CodecResults results;
@@ -70,11 +78,34 @@ bool RawUncompress(const char*, std::size_t, char* output) {
 
 extern "C" {
 
+static int DummyCCtx = 0;
+static int DummyDCtx = 0;
+
+ZSTD_CCtx* ZSTD_createCCtx() {
+    ++results.zstd_cctx_create_calls;
+    return results.fail_cctx_create ? nullptr : reinterpret_cast<ZSTD_CCtx*>(&DummyCCtx);
+}
+std::size_t ZSTD_freeCCtx(ZSTD_CCtx*) {
+    ++results.zstd_cctx_free_calls;
+    return 0;
+}
+ZSTD_DCtx* ZSTD_createDCtx() {
+    ++results.zstd_dctx_create_calls;
+    return results.fail_dctx_create ? nullptr : reinterpret_cast<ZSTD_DCtx*>(&DummyDCtx);
+}
+std::size_t ZSTD_freeDCtx(ZSTD_DCtx*) {
+    ++results.zstd_dctx_free_calls;
+    return 0;
+}
 std::size_t ZSTD_compressBound(std::size_t) {
     ++results.zstd_bound_calls;
     return results.bound;
 }
 std::size_t ZSTD_compress(void*, std::size_t, const void*, std::size_t, int) {
+    ++results.zstd_compression_calls;
+    return results.compressed;
+}
+std::size_t ZSTD_compressCCtx(ZSTD_CCtx*, void*, std::size_t, const void*, std::size_t, int) {
     ++results.zstd_compression_calls;
     return results.compressed;
 }
@@ -84,6 +115,15 @@ unsigned long long ZSTD_getFrameContentSize(const void*, std::size_t) {
     return results.declared;
 }
 std::size_t ZSTD_decompress(void* output, std::size_t capacity, const void*, std::size_t) {
+    ++results.zstd_decode_calls;
+    results.decoded_output = output;
+    if (results.decoded != CodecError) {
+        std::fill_n(static_cast<char*>(output), std::min(capacity, results.decoded), 'd');
+    }
+    return results.decoded;
+}
+std::size_t ZSTD_decompressDCtx(ZSTD_DCtx*, void* output, std::size_t capacity, const void*,
+                                std::size_t) {
     ++results.zstd_decode_calls;
     results.decoded_output = output;
     if (results.decoded != CodecError) {
@@ -239,6 +279,28 @@ TEST_F(CompressionFailureTest, RejectsInvalidZstdSizesBeforeDecoding) {
         EXPECT_EQ(results.snappy_length_calls, 0);
         EXPECT_EQ(results.snappy_decode_calls, 0);
     }
+}
+
+TEST_F(CompressionFailureTest, HandlesZstdContextCreationFailureCleanly) {
+    // Failed CCtx allocation falls back to one-shot ZSTD_compress cleanly.
+    results.fail_cctx_create = true;
+    ZstdCompressionContext context;
+    scratch_.assign(10, std::byte{0xff});
+    EXPECT_TRUE(TryCompressBlock(raw_, BlockCompression::Zstd, 1, scratch_, &context));
+    EXPECT_EQ(results.zstd_compression_calls, 1);
+
+    // Failed thread-local DCtx allocation on a fresh thread falls back to one-shot ZSTD_decompress.
+    results = {};
+    results.fail_dctx_create = true;
+    results.declared = 16;
+    results.decoded = 16;
+    std::optional<Result<DecodedBlockBytes>> decoded;
+    std::thread worker([&] { decoded.emplace(DecompressBlock(raw_, BlockCompression::Zstd)); });
+    worker.join();
+    ASSERT_TRUE(decoded.has_value());
+    ASSERT_TRUE(decoded->has_value()) << decoded->error().ToString();
+    EXPECT_EQ((*decoded)->size, 16U);
+    EXPECT_EQ(results.zstd_decode_calls, 1);
 }
 
 }  // namespace

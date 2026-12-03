@@ -1,6 +1,7 @@
 #include "engine/lookup.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -38,12 +39,13 @@ Decision SearchMemTable(const MemTable& source, const LookupKey& key,
 }
 
 std::optional<bool> SearchMemory(const MemTable& mutable_memtable,
-                                 const MemTable* immutable_memtable, const LookupKey& key,
-                                 std::vector<std::byte>& value) {
-    for (const MemTable* source : {&mutable_memtable, immutable_memtable}) {
-        if (source == nullptr) {
-            continue;
-        }
+                                 std::span<const MemTable* const> immutable_memtables,
+                                 const LookupKey& key, std::vector<std::byte>& value) {
+    const Decision mutable_decision = SearchMemTable(mutable_memtable, key, value);
+    if (mutable_decision != Decision::Missing) {
+        return mutable_decision == Decision::Value;
+    }
+    for (const MemTable* source : immutable_memtables) {
         const Decision decision = SearchMemTable(*source, key, value);
         if (decision != Decision::Missing) {
             return decision == Decision::Value;
@@ -54,14 +56,7 @@ std::optional<bool> SearchMemory(const MemTable& mutable_memtable,
 
 Result<Decision> SearchFile(TableCache& table_cache, const FileMetadata& file, const LookupKey& key,
                             std::vector<std::byte>& value, const TableReadOptions& options) {
-    if (table_cache.uses_shared_readers()) {
-        return table_cache.Get(file.number, file.file_size, key, value, options);
-    }
-    auto table = table_cache.FindUniqueForPoint(file.number, file.file_size);
-    if (!table.has_value()) {
-        return std::unexpected(std::move(table).error());
-    }
-    return (*table)->Get(key, value, options);
+    return table_cache.Get(file.number, file.file_size, key, value, options);
 }
 
 // A file of the version that a point read searches, at its level.
@@ -147,19 +142,51 @@ bool UserKeyInFileRange(const FileMetadata& file, const Comparator& comparator, 
            comparator.Compare(user_key, file.largest.user_key()) <= 0;
 }
 
-std::vector<const Version::File*> LevelZeroCandidates(std::span<const Version::File> files,
-                                                      const Comparator& comparator,
-                                                      ByteView user_key) {
-    std::vector<const Version::File*> level0;
-    level0.reserve(files.size());
+// Stack-buffered L0 candidates avoid heap allocation for normal L0 depths.
+struct LevelZeroList {
+    static constexpr std::size_t InlineCapacity = 16;
+
+    std::array<const Version::File*, InlineCapacity> inline_files{};
+    std::vector<const Version::File*> overflow;
+    std::size_t inline_count = 0;
+
+    void Push(const Version::File* file) {
+        if (overflow.empty()) {
+            if (inline_count < InlineCapacity) {
+                inline_files[inline_count++] = file;
+                return;
+            }
+            overflow.reserve(InlineCapacity * 2);
+            overflow.assign(inline_files.begin(), inline_files.end());
+        }
+        overflow.push_back(file);
+    }
+
+    [[nodiscard]] std::span<const Version::File*> span() noexcept {
+        return overflow.empty() ? std::span<const Version::File*>(inline_files.data(), inline_count)
+                                : std::span<const Version::File*>(overflow);
+    }
+
+    [[nodiscard]] std::size_t size() const noexcept {
+        return overflow.empty() ? inline_count : overflow.size();
+    }
+
+    [[nodiscard]] const Version::File* operator[](std::size_t index) const noexcept {
+        return overflow.empty() ? inline_files[index] : overflow[index];
+    }
+};
+
+LevelZeroList LevelZeroCandidates(std::span<const Version::File> files,
+                                  const Comparator& comparator, ByteView user_key) {
+    LevelZeroList level0;
     for (const Version::File& file : files) {
         if (UserKeyInFileRange(*file, comparator, user_key)) {
-            level0.push_back(&file);
+            level0.Push(&file);
         }
     }
     // Overlapping level-0 files must be searched newest first: an older value
     // must not win over a later overwrite or deletion.
-    std::ranges::sort(level0, std::ranges::greater{},
+    std::ranges::sort(level0.span(), std::ranges::greater{},
                       [](const Version::File* file) { return (**file).number; });
     return level0;
 }
@@ -170,7 +197,7 @@ struct CandidateCursor {
     const InternalKeyComparator& comparator;
     ByteView user_key;
     ByteView internal_key;
-    std::vector<const Version::File*> level0;
+    LevelZeroList level0;
     std::size_t level0_position = 0;
     std::uint32_t next_level = 1;
 
@@ -233,7 +260,8 @@ Status ForEachOverlapping(const Version& version, const InternalKeyComparator& c
 
 }  // namespace
 
-Result<bool> LookupValue(const MemTable& mutable_memtable, const MemTable* immutable_memtable,
+Result<bool> LookupValue(const MemTable& mutable_memtable,
+                         std::span<const MemTable* const> immutable_memtables,
                          const Version& version, TableCache& table_cache,
                          const InternalKeyComparator& comparator, const LookupKey& key,
                          std::vector<std::byte>& value, std::optional<SeekCharge>& seek,
@@ -241,7 +269,7 @@ Result<bool> LookupValue(const MemTable& mutable_memtable, const MemTable* immut
     seek.reset();
     // Newest source with a visible entry decides. A tombstone decides absence,
     // unlike Missing, which permits searching older sources.
-    if (const auto decision = SearchMemory(mutable_memtable, immutable_memtable, key, value);
+    if (const auto decision = SearchMemory(mutable_memtable, immutable_memtables, key, value);
         decision.has_value()) {
         return *decision;
     }
@@ -263,6 +291,20 @@ Result<bool> LookupValue(const MemTable& mutable_memtable, const MemTable* immut
         return std::unexpected(visited.error());
     }
     return lookup.result();
+}
+
+Result<bool> LookupValue(const MemTable& mutable_memtable, const MemTable* immutable_memtable,
+                         const Version& version, TableCache& table_cache,
+                         const InternalKeyComparator& comparator, const LookupKey& key,
+                         std::vector<std::byte>& value, std::optional<SeekCharge>& seek,
+                         const TableReadOptions& options) {
+    if (immutable_memtable != nullptr) {
+        const MemTable* const one[1] = {immutable_memtable};
+        return LookupValue(mutable_memtable, one, version, table_cache, comparator, key, value,
+                           seek, options);
+    }
+    return LookupValue(mutable_memtable, std::span<const MemTable* const>{}, version, table_cache,
+                       comparator, key, value, seek, options);
 }
 
 std::optional<SeekCharge> SampleCharge(const Version& version,

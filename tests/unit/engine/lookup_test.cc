@@ -117,7 +117,7 @@ public:
         return std::move(built).value().value();
     }
 
-    Version MakeVersion(std::initializer_list<std::pair<std::uint32_t, FileMetadata>> files) {
+    Version MakeVersion(std::span<const std::pair<std::uint32_t, FileMetadata>> files) {
         VersionEdit edit;
         for (const auto& [level, file] : files) {
             EXPECT_TRUE(edit.AddFile(level, file).has_value());
@@ -127,6 +127,10 @@ public:
         auto version = builder.Build();
         EXPECT_TRUE(version.has_value());
         return version.has_value() ? std::move(*version) : Version();
+    }
+
+    Version MakeVersion(std::initializer_list<std::pair<std::uint32_t, FileMetadata>> files) {
+        return MakeVersion(std::span<const std::pair<std::uint32_t, FileMetadata>>(files));
     }
 
     Result<bool> Read(std::string_view user_key, SequenceNumber sequence, const Version& version,
@@ -704,6 +708,34 @@ TEST(SampleChargeTest, ComparesInternalKeysAtALevelsFileBoundary) {
     EXPECT_EQ(sampled(7), "20@1");
     EXPECT_EQ(sampled(5), "20@1");
     EXPECT_EQ(sampled(4), "21@1");
+}
+
+TEST(LookupTest, SearchesMoreThanSixteenOverlappingLevelZeroFilesNewestFirst) {
+    DatabaseEngine database(BytewiseComparator());
+    std::vector<std::pair<std::uint32_t, FileMetadata>> entries;
+    // Build 20 overlapping L0 files so the inline 16-file stack buffer overflows.
+    for (std::uint64_t number = 10; number < 30; ++number) {
+        const std::string tag = "v" + std::to_string(number);
+        if (number == 25) {
+            entries.emplace_back(
+                0, database.WriteTable(number, {{"a", number, "a"}, {"k", number, tag},
+                                                {"z", number, "z"}}));
+        } else {
+            entries.emplace_back(0, database.WriteTable(number, {{"a", number, "a"},
+                                                                 {"z", number, "z"}}));
+        }
+    }
+    const Version version = database.MakeVersion(entries);
+    std::vector<std::byte> value;
+    std::optional<SeekCharge> seek;
+    const auto read = database.Read("k", 100, version, value, nullptr, nullptr, {}, &seek);
+    ASSERT_TRUE(read.has_value());
+    EXPECT_TRUE(*read);
+    EXPECT_EQ(AsStringView(value), "v25");
+    EXPECT_EQ(database.SearchedTableOrder(), (std::vector<std::uint64_t>{29, 28, 27, 26, 25}));
+    ASSERT_TRUE(seek.has_value());
+    EXPECT_EQ(seek->level, 0U);
+    EXPECT_EQ((**seek->file).number, 29U);
 }
 
 }  // namespace

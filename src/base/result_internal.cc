@@ -2,7 +2,10 @@
 
 #include <expected>
 #include <new>
+#include <optional>
+#include <source_location>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace modern_leveldb {
@@ -16,38 +19,21 @@ void CaptureFirstFailure(std::optional<Error>& first_error, Status& status) {
 
 }  // namespace
 
-TerminalError::TerminalError()
-    : fallback_(std::make_shared<const Error>(Error::Aborted(
-          "operation aborted; detailed error unavailable during allocation failure"))) {}
-
-std::optional<Error> TerminalError::Snapshot() const {
-    if (!has_value()) {
-        return std::nullopt;
-    }
-    return *error_;
-}
-
 void TerminalError::Record(const Error& error) noexcept {
-    if (has_value()) {
+    if (error_.has_value()) {
         return;
     }
-    error_ = fallback_;
-    try {
-        error_ = std::make_shared<const Error>(error);
-    } catch (const std::bad_alloc&) {  // GCOVR_EXCL_BR_WITHOUT_HIT: 1/2 std-only error copy
-        // The preallocated terminal diagnostic is already installed.
-    }
+    error_.emplace(error);
 }
 
 void TerminalError::RecordException(std::string_view context,
                                     std::source_location location) noexcept {
-    if (has_value()) {
+    if (error_.has_value()) {
         return;
     }
-    error_ = fallback_;
+    error_.emplace(detail::MakeTerminalFallbackError());
     try {
-        const Error error = Error::Aborted(std::string(context), location);
-        error_ = std::make_shared<const Error>(error);
+        error_.emplace(Error::Aborted(std::string(context), location));
     } catch (const std::bad_alloc&) {  // GCOVR_EXCL_BR_WITHOUT_HIT: 1/2 bounded std context
         // Keep the terminal state even when constructing its context fails.
     }

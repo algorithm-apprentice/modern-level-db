@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-#include "cache/sharded_lru_cache_core.h"
+#include "cache/sharding.h"
 #include "table/block.h"
 #include "table/clock_block_cache_protocol.h"
 
@@ -32,7 +32,7 @@ namespace {
 constexpr std::size_t SegmentSlots = 8;
 constexpr std::size_t InitialBuckets = 8;
 constexpr std::size_t MinimumMetadataAllowance = 64 * 1024;
-constexpr std::size_t Shards = ShardedLruCacheCore::ShardCount;
+constexpr std::size_t Shards = CacheShardCount;
 using Key = ClockBlockCache::Key;
 
 void RecordPeak(std::atomic<std::size_t>& peak, std::size_t value) noexcept {
@@ -135,7 +135,11 @@ struct Growth {
     std::vector<std::unique_ptr<Slot[]>> segment_owners = std::vector<std::unique_ptr<Slot[]>>(0);
 };
 
-struct Shard {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)  // Intentional cache-line padding to prevent false sharing.
+#endif
+struct alignas(64) Shard {
     mutable std::mutex mutex;
     std::size_t capacity = 0;
     std::size_t allowance = 0;
@@ -173,7 +177,11 @@ struct Shard {
     [[nodiscard]] Slot* ReserveVictim(Retired& retired, std::size_t& scan_budget) noexcept;
     void RetireWriting(Slot& slot, Retired& retired) noexcept;
 };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
+static_assert(alignof(Shard) >= 64);
 static_assert(sizeof(std::atomic<Slot*>) >= 2);
 static_assert(sizeof(Entry) + sizeof(Block) >= 2 * sizeof(std::atomic<Slot*>));
 static_assert(sizeof(Index) + InitialBuckets * sizeof(std::atomic<Slot*>) <=
@@ -456,7 +464,7 @@ struct State {
             Shards;
         for (std::size_t position = 0; position < Shards; ++position) {
             auto& shard = shards[position];
-            shard.capacity = ShardedLruCacheCore::ShardCapacity(capacity);
+            shard.capacity = CacheShardCapacity(capacity);
             shard.allowance = allowance / Shards + (position < allowance % Shards ? 1U : 0U);
             shard.fixed_bytes = sizeof(Shard) + fixed;
             shard.diagnostics = diagnostics;
@@ -531,8 +539,8 @@ Result<ClockBlockCache::Handle> ClockBlockCache::Insert(Key key, std::unique_ptr
     }
     auto entry = std::make_unique<clock_detail::Entry>(std::move(value));
     clock_detail::Retired retired(*state_->diagnostics);
-    const auto hash = ShardedLruCacheCore::HashKey(key);
-    auto& shard = state_->shards[ShardedLruCacheCore::ShardIndex(hash)];
+    const auto hash = HashCacheKey(key);
+    auto& shard = state_->shards[CacheShardIndex(hash)];
     clock_detail::Slot* retained = nullptr;
     std::optional<Handle> lease;
     {
@@ -603,8 +611,8 @@ Result<ClockBlockCache::Handle> ClockBlockCache::Insert(Key key, std::unique_ptr
 }
 
 clock_detail::LookupRoot ClockBlockCache::AcquireLookupRoot(Key key) const {
-    const auto hash = ShardedLruCacheCore::HashKey(key);
-    auto& shard = state_->shards[ShardedLruCacheCore::ShardIndex(hash)];
+    const auto hash = HashCacheKey(key);
+    auto& shard = state_->shards[CacheShardIndex(hash)];
     return {shard.index.load(std::memory_order_acquire), &shard.tombstone, hash};
 }
 
@@ -642,8 +650,8 @@ std::optional<ClockBlockCache::Handle> ClockBlockCache::Lookup(Key key) {
 }
 
 void ClockBlockCache::Erase(Key key) {
-    const auto hash = ShardedLruCacheCore::HashKey(key);
-    auto& shard = state_->shards[ShardedLruCacheCore::ShardIndex(hash)];
+    const auto hash = HashCacheKey(key);
+    auto& shard = state_->shards[CacheShardIndex(hash)];
     clock_detail::Retired retired(*state_->diagnostics);
     {
         const std::lock_guard lock(shard.mutex);

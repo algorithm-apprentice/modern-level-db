@@ -29,6 +29,14 @@ void ReuseShard::RecordOpen(std::size_t capacity) noexcept {
     }
 }
 
+void ReuseShard::RecordEvict(std::size_t capacity) noexcept {
+    auto count = opens.load(std::memory_order_relaxed);
+    while (count > 0 && count <= capacity &&
+           !opens.compare_exchange_weak(count, count - 1, std::memory_order_release,
+                                        std::memory_order_relaxed)) {
+    }
+}
+
 void ReuseShard::Invalidate(std::size_t capacity) noexcept {
     CompleteInvalidation(BeginInvalidation(capacity), capacity);
 }
@@ -187,9 +195,13 @@ Result<std::unique_ptr<Table>> TableCache::OpenTable(std::uint64_t file_number,
 void TableCache::Evict(std::uint64_t file_number) {
     const auto key = CacheKey(file_number);
     if (auto* shared = std::get_if<SharedTables>(&tables_)) {
-        shared->tables.Erase(key);
+        const bool erased = shared->tables.Erase(key);
         const auto hash = ShardedLruCacheCore::HashKey(key);
-        shared->reuse[ShardedLruCacheCore::ShardIndex(hash)].Invalidate(shared->shard_capacity);
+        auto& shard = shared->reuse[ShardedLruCacheCore::ShardIndex(hash)];
+        if (erased) {
+            shard.RecordEvict(shared->shard_capacity);
+        }
+        shard.Invalidate(shared->shard_capacity);
     } else {
         std::get<UniqueTables>(tables_).Erase(key);
     }

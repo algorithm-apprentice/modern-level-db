@@ -104,6 +104,7 @@ private:
     std::optional<FullFilterBuilder> full_filter_;
     // The metaindex key of the filter block.
     std::string filter_key_;
+    ZstdCompressionContext zstd_context_;
     std::vector<std::byte> compressed_output_;
     std::vector<std::byte> last_key_;
     // The last written data block, whose index entry waits for the next key.

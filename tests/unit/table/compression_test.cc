@@ -150,5 +150,42 @@ TEST(BlockCompressionTest, ReusesScratchAndRejectsUnknownRequests) {
     EXPECT_TRUE(scratch.empty());
 }
 
+TEST(BlockCompressionTest, ReusesZstdContextsAcrossValidAndCorruptBlocks) {
+    ZstdCompressionContext context;
+    const std::vector<std::byte> first(8 * 1024, std::byte{'a'});
+    const std::vector<std::byte> second(8 * 1024, std::byte{'b'});
+    std::vector<std::byte> scratch;
+
+    ASSERT_TRUE(TryCompressBlock(first, BlockCompression::Zstd, 1, scratch, &context));
+    const std::vector<std::byte> first_compressed = scratch;
+    ASSERT_TRUE(TryCompressBlock(second, BlockCompression::Zstd, 3, scratch, &context));
+    const std::vector<std::byte> second_compressed = scratch;
+
+    // A corrupt frame on the same thread must not poison the thread-local DCtx.
+    ExpectCorruption(DecompressBlock(Bytes({0x28, 0xb5, 0x2f, 0xfd, 0x24, 0x05, 0x29, 0x00, 0x00,
+                                            'h'}),
+                                     BlockCompression::Zstd));
+
+    const Result<DecodedBlockBytes> decoded_first =
+        DecompressBlock(first_compressed, BlockCompression::Zstd);
+    ASSERT_TRUE(decoded_first.has_value());
+    EXPECT_TRUE(std::ranges::equal(DecodedView(*decoded_first), first));
+
+    const Result<DecodedBlockBytes> decoded_second =
+        DecompressBlock(second_compressed, BlockCompression::Zstd);
+    ASSERT_TRUE(decoded_second.has_value());
+    EXPECT_TRUE(std::ranges::equal(DecodedView(*decoded_second), second));
+
+    // Verify move construction, move assignment, and self-move of ZstdCompressionContext.
+    ZstdCompressionContext moved(std::move(context));
+    ASSERT_TRUE(TryCompressBlock(first, BlockCompression::Zstd, 1, scratch, &moved));
+    ZstdCompressionContext assigned;
+    ASSERT_TRUE(TryCompressBlock(second, BlockCompression::Zstd, 1, scratch, &assigned));
+    assigned = std::move(moved);
+    ZstdCompressionContext* self = &assigned;
+    assigned = std::move(*self);
+    ASSERT_TRUE(TryCompressBlock(first, BlockCompression::Zstd, 1, scratch, &assigned));
+}
+
 }  // namespace
 }  // namespace modern_leveldb

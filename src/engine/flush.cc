@@ -78,13 +78,35 @@ std::uint32_t PickLevelForMemTableOutput(const Version& version, const Comparato
     return level;
 }
 
+Result<std::optional<FileMetadata>> BuildFlushedTable(
+    FileSystem& file_system, const std::filesystem::path& directory,
+    const InternalKeyComparator& comparator, const FlushOptions& options, TableCache& table_cache,
+    const MemTable& memtable, std::uint64_t number) {
+    Result<std::optional<FileMetadata>> table = BuildTable(
+        file_system, directory, comparator, options.table_options, table_cache, memtable, number);
+    if (!table.has_value()) {
+        return std::unexpected(std::move(table).error());
+    }
+    if (!table->has_value()) {
+        return std::optional<FileMetadata>{};
+    }
+    // The file is complete; protect its name before a durable metadata edit may
+    // reference it, subject to the backend's admitted namespace guarantee.
+    const Status synced = file_system.SyncDirectory(directory);
+    if (!synced.has_value()) {
+        return std::unexpected(synced.error());
+    }
+    return table;
+}
+
 Result<VersionEdit> FlushMemTable(FileSystem& file_system, const std::filesystem::path& directory,
                                   const InternalKeyComparator& comparator,
                                   const FlushOptions& options, TableCache& table_cache,
                                   const MemTable& memtable, std::uint64_t number,
                                   const Version& base, std::uint64_t log_number) {
-    Result<std::optional<FileMetadata>> table = BuildTable(
-        file_system, directory, comparator, options.table_options, table_cache, memtable, number);
+    Result<std::optional<FileMetadata>> table =
+        BuildFlushedTable(file_system, directory, comparator, options, table_cache, memtable,
+                          number);
     if (!table.has_value()) {
         return std::unexpected(std::move(table).error());
     }
@@ -93,12 +115,6 @@ Result<VersionEdit> FlushMemTable(FileSystem& file_system, const std::filesystem
     edit.SetPrevLogNumber(0);
     if (!table->has_value()) {
         return edit;
-    }
-    // The file is complete; protect its name before a durable metadata edit may
-    // reference it, subject to the backend's admitted namespace guarantee.
-    const Status synced = file_system.SyncDirectory(directory);
-    if (!synced.has_value()) {
-        return std::unexpected(synced.error());
     }
     FileMetadata file = std::move(*table).value();
     const std::uint32_t level =

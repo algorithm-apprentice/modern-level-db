@@ -78,7 +78,7 @@ public:
     }
     // GCOVR_EXCL_STOP
 
-    void Erase(const ByteView& key) { core_.Erase(key); }
+    bool Erase(const ByteView& key) { return core_.Erase(key); }
 
     [[nodiscard]] std::size_t total_charge() const { return core_.total_charge(); }
 

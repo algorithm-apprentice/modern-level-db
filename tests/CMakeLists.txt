@@ -260,6 +260,7 @@ gtest_discover_tests(
 add_executable(
   modern_leveldb_compression_failure_tests
   unit/table/compression_failure_test.cc
+  "${PROJECT_SOURCE_DIR}/src/base/error.cc"
   "${PROJECT_SOURCE_DIR}/src/table/compression.cc"
 )
 target_compile_features(modern_leveldb_compression_failure_tests PRIVATE cxx_std_23)

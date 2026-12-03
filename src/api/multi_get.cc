@@ -99,11 +99,21 @@ std::vector<OwningReadResult> ReadBatch(std::shared_ptr<DatabaseState> state,
         snapshot = std::make_shared<SnapshotRegistration>(state);
     }
     options.snapshot = snapshot->sequence();
+    if (!runtime.read && !runtime.start) {
+        return state->engine().MultiGet(keys, options, max_concurrency);
+    }
+    MultiGetRuntime effective_runtime = runtime;
+    if (!effective_runtime.read) {
+        effective_runtime.read = &ReadBatchKey;
+    }
+    if (!effective_runtime.start) {
+        effective_runtime.start = &StartBatchWorker;
+    }
     std::vector<OwningReadResult> results(keys.size());
     const auto concurrency = std::min(keys.size(), max_concurrency);
     if (concurrency == 1) {
         for (std::size_t index = 0; index < keys.size(); ++index) {
-            results[index] = runtime.read(state->engine(), keys[index], options);
+            results[index] = effective_runtime.read(state->engine(), keys[index], options);
         }
         return results;
     }
@@ -112,13 +122,13 @@ std::vector<OwningReadResult> ReadBatch(std::shared_ptr<DatabaseState> state,
     std::atomic<bool> stopped = false;
     std::vector<std::jthread> workers(0);
     workers.reserve(concurrency - 1);
-    BatchWork work{state->engine(), keys,       options, runtime,
+    BatchWork work{state->engine(), keys,       options, effective_runtime,
                    results,         exceptions, stopped, concurrency};
     JoinBatch join(workers, stopped);
     std::exception_ptr startup;
     try {
         for (std::size_t worker = 1; worker < concurrency; ++worker) {
-            auto created = runtime.start([&, worker] { work.Run(worker); });
+            auto created = effective_runtime.start([&, worker] { work.Run(worker); });
             if (!created.joinable()) {
                 throw std::logic_error("MultiGet worker factory returned a nonjoinable worker");
             }

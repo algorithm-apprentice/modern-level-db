@@ -117,6 +117,7 @@ DatabaseEngineOptions EngineOptions(const Options& options, BlockCompression com
     engine.max_open_files = options.max_open_files;
     engine.allow_mmap_reads = options.allow_mmap_reads;
     engine.reuse_table_readers = options.reuse_table_readers;
+    engine.max_write_buffer_number = options.max_write_buffer_number;
     engine.file_system = options.file_system.get();
     engine.block_cache = options.block_cache.get();
     engine.clock = options.clock.get();
@@ -301,6 +302,30 @@ Result<DatabaseStateSnapshot> Database::GetState() {
     }
     return state->engine().GetState().transform(
         [](DatabaseEngineState captured) { return PublicState(std::move(captured)); });
+}
+
+Status Database::Flush() {
+    detail::DatabaseState* const state = state_.get();
+    if (state == nullptr) {
+        return std::unexpected(MovedFromDatabase("Flush"));
+    }
+    return state->engine().FlushMemTable();
+}
+
+Status Database::CompactRange(std::optional<ByteView> begin, std::optional<ByteView> end) {
+    detail::DatabaseState* const state = state_.get();
+    if (state == nullptr) {
+        return std::unexpected(MovedFromDatabase("CompactRange"));
+    }
+    return state->engine().CompactRange(begin, end);
+}
+
+Status Database::Close() {
+    const std::shared_ptr<detail::DatabaseState> state = std::move(state_);
+    if (state == nullptr) {
+        return std::unexpected(MovedFromDatabase("Close"));
+    }
+    return state->engine().Close();
 }
 
 }  // namespace modern_leveldb

@@ -65,6 +65,13 @@ struct Compaction {
     std::span<const std::optional<InternalKey>, NumLevels> compact_pointers,
     const std::optional<SeekCompaction>& seek_compaction, std::uint64_t target_file_size);
 
+// Picks a manual range compaction at `level` overlapping [begin, end] (or
+// (begin, end] when begin_exclusive is true), or nullopt if no file overlaps.
+[[nodiscard]] std::optional<Compaction> PickRangeCompaction(
+    std::shared_ptr<const Version> version, const InternalKeyComparator& comparator,
+    std::uint32_t level, std::optional<ByteView> begin, std::optional<ByteView> end,
+    std::uint64_t target_file_size, bool begin_exclusive = false);
+
 // Returns whether the compaction's one input can move to the next level
 // unchanged: nothing in the next level overlaps it, and its grandparents total
 // at most ten times the target file size.

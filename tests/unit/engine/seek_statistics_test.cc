@@ -103,6 +103,11 @@ protected:
 };
 
 TEST_F(SeekStatisticsTest, RecordsAFileOnceItsBudgetRunsOut) {
+    SeekBudget lhs(5);
+    const SeekBudget rhs(11);
+    lhs = rhs;
+    EXPECT_EQ(lhs.Load(), 11);
+
     // A file of 150 times 16 KiB allows 150 seeks.
     const auto version = Make({{1, File(10, "a", "b", 150 * 16384)}});
     const SeekCharge charge = ChargeOf(version, 1, 0);

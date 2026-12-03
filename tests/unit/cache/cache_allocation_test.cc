@@ -102,8 +102,11 @@ void* AllocateAligned(std::size_t bytes, std::size_t alignment) {
     void* memory = _aligned_malloc(bytes == 0 ? alignment : bytes, alignment);
     if (memory == nullptr) {
 #else
+    const std::size_t posix_alignment =
+        alignment < sizeof(void*) ? sizeof(void*) : alignment;
     void* memory = nullptr;
-    if (posix_memalign(&memory, alignment, bytes == 0 ? alignment : bytes) != 0) {
+    if (posix_memalign(&memory, posix_alignment,
+                       bytes == 0 ? posix_alignment : bytes) != 0) {
 #endif
         throw std::bad_alloc();
     }
@@ -237,16 +240,28 @@ void operator delete[](void* memory, std::size_t) noexcept {
 }
 void operator delete(void* memory, const std::nothrow_t&) noexcept { std::free(memory); }
 void operator delete[](void* memory, const std::nothrow_t&) noexcept { std::free(memory); }
-void operator delete(void* memory, std::align_val_t) noexcept { FreeAligned(memory); }
-void operator delete[](void* memory, std::align_val_t) noexcept { FreeAligned(memory); }
-void operator delete(void* memory, std::size_t, std::align_val_t) noexcept { FreeAligned(memory); }
+void operator delete(void* memory, std::align_val_t) noexcept {
+    RecordTrackedDelete(memory);
+    FreeAligned(memory);
+}
+void operator delete[](void* memory, std::align_val_t) noexcept {
+    RecordTrackedDelete(memory);
+    FreeAligned(memory);
+}
+void operator delete(void* memory, std::size_t, std::align_val_t) noexcept {
+    RecordTrackedDelete(memory);
+    FreeAligned(memory);
+}
 void operator delete[](void* memory, std::size_t, std::align_val_t) noexcept {
+    RecordTrackedDelete(memory);
     FreeAligned(memory);
 }
 void operator delete(void* memory, std::align_val_t, const std::nothrow_t&) noexcept {
+    RecordTrackedDelete(memory);
     FreeAligned(memory);
 }
 void operator delete[](void* memory, std::align_val_t, const std::nothrow_t&) noexcept {
+    RecordTrackedDelete(memory);
     FreeAligned(memory);
 }
 

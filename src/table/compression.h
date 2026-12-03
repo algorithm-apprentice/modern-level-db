@@ -40,10 +40,29 @@ struct DecodedBlockBytes final {
     return compressed_size < raw_size - raw_size / 8U;
 }
 
+// Lazily owns a reusable Zstd compression context for one serialized writer.
+class ZstdCompressionContext final {
+public:
+    ZstdCompressionContext() noexcept = default;
+    ZstdCompressionContext(const ZstdCompressionContext&) = delete;
+    ZstdCompressionContext& operator=(const ZstdCompressionContext&) = delete;
+    ZstdCompressionContext(ZstdCompressionContext&& other) noexcept;
+    ZstdCompressionContext& operator=(ZstdCompressionContext&& other) noexcept;
+    ~ZstdCompressionContext();
+
+    [[nodiscard]] void* Acquire() noexcept;
+
+private:
+    void Reset() noexcept;
+
+    void* context_ = nullptr;
+};
+
 // Reuses scratch and returns whether it contains the representation to store.
 // False means the caller stores raw with type None.
 [[nodiscard]] bool TryCompressBlock(ByteView raw, BlockCompression requested, int zstd_level,
-                                    std::vector<std::byte>& scratch);
+                                    std::vector<std::byte>& scratch,
+                                    ZstdCompressionContext* zstd_context = nullptr);
 
 // Decompresses into final, address-stable owned storage. Partial output is
 // discarded on failure.

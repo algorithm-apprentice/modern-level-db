@@ -272,6 +272,48 @@ std::optional<Compaction> PickCompaction(
                        target_file_size);
 }
 
+std::optional<Compaction> PickRangeCompaction(std::shared_ptr<const Version> version,
+                                              const InternalKeyComparator& comparator,
+                                              std::uint32_t level, std::optional<ByteView> begin,
+                                              std::optional<ByteView> end,
+                                              std::uint64_t target_file_size,
+                                              bool begin_exclusive) {
+    if (level + 1 >= NumLevels) {
+        return std::nullopt;
+    }
+    const Comparator& user_comparator = comparator.user_comparator();
+    Files inputs;
+    for (const Version::File& file : version->files(level)) {
+        if (begin.has_value()) {
+            if (begin_exclusive) {
+                if (user_comparator.Compare(file->largest.user_key(), *begin) <= 0) {
+                    continue;
+                }
+            } else if (user_comparator.Compare(file->largest.user_key(), *begin) < 0) {
+                continue;
+            }
+        }
+        if (end.has_value() && user_comparator.Compare(file->smallest.user_key(), *end) > 0) {
+            continue;
+        }
+        inputs.push_back(file);
+    }
+    if (inputs.empty()) {
+        return std::nullopt;
+    }
+    if (level > 0) {
+        std::uint64_t total = inputs.front()->file_size;
+        std::size_t keep = 1;
+        while (keep < inputs.size() && total + inputs[keep]->file_size <= target_file_size) {
+            total += inputs[keep]->file_size;
+            ++keep;
+        }
+        inputs.resize(keep);
+    }
+    CloseLevelZeroInputs(*version, comparator, level, inputs);
+    return SetupInputs(std::move(version), comparator, level, std::move(inputs), target_file_size);
+}
+
 bool IsTrivialMove(const Compaction& compaction, std::uint64_t target_file_size) {
     return compaction.inputs[0].size() == 1 && compaction.inputs[1].empty() &&
            TotalFileSize(compaction.grandparents) <= GrandparentOverlapFactor * target_file_size;

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include "engine/table_cache.h"
@@ -36,6 +37,20 @@ struct SeekCharge {
 //
 // Every source and the table cache must use the comparator. The caller captures
 // the memtables and the version together and keeps them alive during the call.
+[[nodiscard]] Result<bool> LookupValue(const MemTable& mutable_memtable,
+                                       std::span<const MemTable* const> immutable_memtables,
+                                       const Version& version, TableCache& table_cache,
+                                       const InternalKeyComparator& comparator,
+                                       const LookupKey& key, std::vector<std::byte>& value,
+                                       std::optional<SeekCharge>& seek,
+                                       const TableReadOptions& options = {});
+Result<bool> LookupValue(const MemTable& mutable_memtable,
+                         std::span<const MemTable* const> immutable_memtables,
+                         const Version& version, TableCache& table_cache,
+                         const InternalKeyComparator&& comparator, const LookupKey& key,
+                         std::vector<std::byte>& value, std::optional<SeekCharge>& seek,
+                         const TableReadOptions& options = {}) = delete;
+
 [[nodiscard]] Result<bool> LookupValue(const MemTable& mutable_memtable,
                                        const MemTable* immutable_memtable, const Version& version,
                                        TableCache& table_cache,

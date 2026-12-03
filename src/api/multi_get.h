@@ -1,6 +1,7 @@
 #ifndef MODERN_LEVELDB_API_MULTI_GET_H_
 #define MODERN_LEVELDB_API_MULTI_GET_H_
 
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <span>
@@ -20,12 +21,13 @@ class SnapshotRegistration;
 [[nodiscard]] std::jthread StartBatchWorker(std::function<void()> task);
 
 // Concrete batch dependencies, separate from the serial maintenance executor.
-// Start returns a joinable exactly-once worker or throws without retaining work.
-// Read supports concurrent calls and returns owning per-key results.
+// Leaving both callbacks empty uses DatabaseEngine::MultiGet (single pinned
+// ReadSources, sorted-key locality, and bounded reusable read worker pool).
+// Tests may inject custom read/start hooks to exercise deterministic interleavings.
 struct MultiGetRuntime {
     std::function<OwningReadResult(DatabaseEngine&, ByteView, const DatabaseEngineReadOptions&)>
-        read = &ReadBatchKey;
-    std::function<std::jthread(std::function<void()>)> start = &StartBatchWorker;
+        read{};
+    std::function<std::jthread(std::function<void()>)> start{};
 };
 
 // The facade validates state, concurrency and snapshot identity before entry.

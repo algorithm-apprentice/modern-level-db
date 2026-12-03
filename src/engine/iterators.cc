@@ -1,6 +1,7 @@
 #include "engine/iterators.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -494,22 +495,37 @@ std::unique_ptr<InternalIterator> NewMergingIterator(
     return std::make_unique<MergingIterator>(comparator, std::move(children));
 }
 
-std::unique_ptr<InternalIterator> NewInternalIterator(std::shared_ptr<const MemTable> memtable,
-                                                      std::shared_ptr<const MemTable> immutable,
-                                                      std::shared_ptr<const Version> version,
-                                                      TableCache& table_cache,
-                                                      const InternalKeyComparator& comparator,
-                                                      const TableReadOptions& options) {
+std::unique_ptr<InternalIterator> NewInternalIterator(
+    std::shared_ptr<const MemTable> memtable,
+    std::span<const std::shared_ptr<const MemTable>> immutables,
+    std::shared_ptr<const Version> version, TableCache& table_cache,
+    const InternalKeyComparator& comparator, const TableReadOptions& options) {
     std::vector<std::unique_ptr<InternalIterator>> children;
     children.push_back(NewMemTableIterator(std::move(memtable)));
-    if (immutable != nullptr) {
-        children.push_back(NewMemTableIterator(std::move(immutable)));
+    for (const std::shared_ptr<const MemTable>& immutable : immutables) {
+        children.push_back(NewMemTableIterator(immutable));
     }
     for (std::uint32_t level = 0; level < NumLevels; ++level) {
         AppendLevelIterators(version, level, version->files(level), table_cache, comparator,
                              options, children);
     }
     return NewMergingIterator(comparator, std::move(children));
+}
+
+std::unique_ptr<InternalIterator> NewInternalIterator(std::shared_ptr<const MemTable> memtable,
+                                                      std::shared_ptr<const MemTable> immutable,
+                                                      std::shared_ptr<const Version> version,
+                                                      TableCache& table_cache,
+                                                      const InternalKeyComparator& comparator,
+                                                      const TableReadOptions& options) {
+    if (immutable != nullptr) {
+        const std::array<std::shared_ptr<const MemTable>, 1> one{std::move(immutable)};
+        return NewInternalIterator(std::move(memtable), one, std::move(version), table_cache,
+                                   comparator, options);
+    }
+    return NewInternalIterator(std::move(memtable),
+                               std::span<const std::shared_ptr<const MemTable>>{},
+                               std::move(version), table_cache, comparator, options);
 }
 
 }  // namespace modern_leveldb
