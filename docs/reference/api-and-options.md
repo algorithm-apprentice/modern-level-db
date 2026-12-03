@@ -15,9 +15,13 @@ exceptions.
 | `Write` | Copies and atomically applies a `WriteBatch` |
 | `WriteExclusive` | Exclusively borrows a batch during the call; no concurrent access to that batch |
 | `Get` | Returns presence plus reusable or owning value output |
+| `MultiGet` | Evaluates a batch of keys at one consistent sequence using sorted SST locality and a bounded read worker pool |
 | `NewIterator` | Creates an initially invalid bidirectional iterator |
 | `GetSnapshot` | Returns an RAII visibility pin |
 | `GetState` | Returns an owning, no-I/O snapshot of LSM and maintenance state |
+| `Flush` | Forces the active memtable to flush to an immutable SSTable |
+| `CompactRange` | Runs bounded manual compaction across overlapping levels for `[begin, end]` |
+| `Close` | Explicitly closes the WAL, drains background maintenance, and surfaces any close or latched sticky error; the directory lock is released once all live child handles are destroyed |
 
 `GetState()` returns a `DatabaseStateSnapshot`, an independent point-in-time
 value that remains valid after later database activity or destruction.
@@ -48,11 +52,24 @@ safe completion obligations. A failed write can appear in full after recovery;
 failure is not a promise that no bytes reached storage.
 
 Allocation and user-callback exceptions retain the ordinary throwing model.
-The terminal state itself does not require a new allocation: if retaining the
-detailed error fails, an already-owned `Aborted` diagnostic remains latched.
-Copying an error into a returned value or `GetState()` can still throw without
-clearing that state. Close and reopen through normal recovery rather than
-continuing writes on an uncertain owner.
+`Error` uses an 8-byte intrusive reference-counted immutable payload
+(`sizeof(Status) == 16`), so copying an error into a returned value or
+`GetState()` is unconditionally `noexcept` and allocation-free. The terminal
+state itself does not require a new allocation: if constructing a detailed
+error fails under allocation exhaustion, an immortal static `Aborted` fallback
+diagnostic remains latched. Close and reopen through normal recovery rather
+than continuing writes on an uncertain owner.
+
+Calling `Database::Close()` explicitly stops new writes, closes the active WAL,
+waits for scheduled background work to finish, and surfaces any WAL close
+failure or previously latched sticky error; the directory lock is released once
+all live `Snapshot` and `Iterator` handles retaining the database state are
+destroyed. Subsequent operations on an explicitly closed handle return an error;
+`~Database()` still performs best-effort cleanup if `Close()` was not called. `Database::Flush()` forces a
+memtable rotation and waits until that immutable memtable is durably installed.
+`Database::CompactRange(begin, end)` flushes first, rejects `begin > end` with
+`InvalidArgument`, and compacts overlapping ranges level by level without
+starving behind background compaction.
 
 The protocol deliberately assumes that the 56-bit sequence space is not
 exhausted in practical operation, matching pinned LevelDB. Exhaustion is not
@@ -80,13 +97,15 @@ does not relax checked batch framing or replay sequence ordering.
 | `file_system` | null | Retain and use a supplied filesystem instead of creating a native backend |
 | `block_cache` | null | Retain a supplied decoded-block cache instead of creating an 8 MiB cache |
 | `clock` | null | Retain a supplied monotonic clock instead of using the system clock |
-| `executor` | null | Retain a supplied executor instead of creating a serial worker |
+| `executor` | null | Retain a supplied executor instead of creating separate Flush and Compaction serial workers |
 | `bloom_filter_layout` | Automatic | Full-table filtering for the known bytewise comparator; explicit BlockBased or FullTable selects the writer layout |
 | `reuse_table_readers` | `false` | Bounded weak point-read hints; false preserves ordinary table-cache maintenance |
+| `max_write_buffer_number` | `2` | Total write-buffer count (1 active mutable memtable plus queued immutables flushed FIFO); clipped to 2 through 64 |
 
 The engine clips `max_open_files` to 74 through 50,000,
 `write_buffer_size` to 64 KiB through 1 GiB, `max_file_size` to 1 MiB through
-1 GiB, and `block_size` to 1 KiB through 4 MiB. Unsupported compression
+1 GiB, `block_size` to 1 KiB through 4 MiB, and `max_write_buffer_number` to 2
+through 64. Unsupported compression
 values, invalid Zstd levels, and invalid table/filter settings return explicit
 errors. See [`options.h`](../../include/modern_leveldb/options.h) for public
 types and defaults.
@@ -97,8 +116,10 @@ cap; one write group can exceed the threshold.
 
 Reader reuse uses one fixed 64-slot weak hint array per thread across cache
 instances, not permanent file pins. Each fallback retains the ordinary table
-cache pin through the read. A shard permanently disables hints after its
-successful-open-event ceiling; explicit eviction invalidates its hints.
+cache pin through the read. Explicit evictions return shard capacity through
+`ReuseShard::RecordEvict` while invalidating stale hints, so long-running
+resident workloads across normal flushes and compactions do not permanently
+close the hint gate; only genuine over-capacity open pressure disables hints.
 Skipping promotions can change the initial pressure-handoff victim, so this
 is not exact LRU-history preservation. Iterator and maintenance pins retain
 their existing mapping/lifetime contracts. Ownership is selected once: disabling
@@ -198,33 +219,32 @@ Preparation errors such as a moved database, invalid concurrency or a
 foreign/moved snapshot use the outer Result.
 
 `MultiGetOptions` contains `read_options` and `max_concurrency`, default four,
-accepted from one through sixteen. One executes on the caller without read
-workers; the caller counts toward the reader bound, so four uses three created
-threads plus the caller. A valid empty batch creates no worker or implicit
+accepted from one through sixteen. Every nonempty batch pins one `SuperVersion`
+for the whole call and, when `keys.size() > 8`, sorts probe indices by the user
+comparator for SSTable and block locality before scattering results back into
+caller order. One executes inline on the caller without touching the read worker
+pool; higher values dispatch helper slices onto a lazily started, database-owned
+bounded read worker pool (capped at 15 helper workers database-wide, so at most
+16 concurrent readers including the caller, preventing unbounded thread creation
+across concurrent callers). A valid empty batch creates no worker or implicit
 registration, but configuration and a supplied snapshot are still validated.
 
-Every key uses one retained registered sequence. With no supplied Snapshot the
-batch creates one temporary registration; explicit batches retain their
-supplied registration. State inspection includes this implicit pin while it
-is active. Compaction preserves its history even between keys after individual
-read-source pins have gone.
+Every key uses one retained registered sequence and one `SuperVersion` lease
+for the batch. With no supplied Snapshot the batch creates one temporary
+registration; explicit batches retain their supplied registration. State
+inspection includes this implicit pin while it is active. Compaction preserves
+its history even between keys.
 
 The call is synchronous: inputs stay alive and unchanged until return, all
-started workers are joined before publishing results or propagating an
-exception, and no read is submitted to the serial maintenance executor.
-Allocation/user callback exceptions retain the existing throwing model.
-Worker exceptions are rethrown after joining; failed startup takes precedence
-over a simultaneous worker exception.
+submitted helper slices complete before publishing results or propagating an
+exception, and no read is submitted to the background maintenance executors.
+Allocation/user callback exceptions retain the existing throwing model. Worker
+exceptions stop sibling slices and are rethrown after helper completion.
 
-Concurrency is a per-call bound, not a database-wide budget, cancellation
-deadline, result-byte limit or retained-history limit. Concurrent batches
-multiply their costs. Worker startup and owning-output allocation are part
-of the call, so a warm one-key batch is not promised to beat ordinary Get.
-The admitted large-batch measurements beat serial Get, but not persistent
-application-managed concurrent readers; the single-key control is slower.
-Keep ordinary Get for that use rather than wrapping every key in a batch.
-See [ADR-0089](../adr/0089-bounded-snapshot-consistent-multiget.md) for the full
-positive and adverse measurements.
+`max_concurrency` bounds parallelism per call within the database-owned worker
+pool; it is not a cancellation deadline, result-byte limit, or retained-history
+limit. See [ADR-0089](../adr/0089-bounded-snapshot-consistent-multiget.md) and
+[ADR-0095](../adr/0095-multi-core-read-and-background-scalability.md).
 
 ## Comparator and Bloom requirements
 

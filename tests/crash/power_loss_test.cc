@@ -27,13 +27,17 @@ public:
     explicit CrashDatabase(const CrashImage& image = {}) : file_system(image) {}
     ~CrashDatabase() { Close(); }
 
-    Status Open(bool create, BlockCompression compression = BlockCompression::None) {
+    Status Open(bool create, BlockCompression compression = BlockCompression::None,
+                std::uint64_t max_manifest_file_size = DefaultMaxManifestFileSize,
+                std::size_t max_write_buffer_number = 2) {
         DatabaseEngineOptions options;
         options.file_system = &file_system;
         options.executor = &executor;
         options.clock = &clock;
         options.create_if_missing = create;
         options.memtable_size_threshold = 64 * 1024;
+        options.max_manifest_file_size = max_manifest_file_size;
+        options.max_write_buffer_number = max_write_buffer_number;
         options.table_options.compression = compression;
         auto opened = DatabaseEngine::Open(options, "db");
         if (!opened.has_value()) {
@@ -263,6 +267,111 @@ TEST(PowerLossTest, RecoversEveryPrefixOfAnUnsyncedFinalWalBatchAtomically) {
             expected["b"] = "pending";
         }
         EXPECT_EQ(recovered.ReadAll(), expected);
+    }
+}
+
+Outcome RunRotatedMultiBufferCrashTrace(const CrashImage& base, std::optional<std::size_t> cut) {
+    CrashDatabase run(base);
+    run.file_system.CrashAt(cut);
+    Outcome outcome;
+    // Rotate MANIFEST on every edit after the first and allow 3 queued immutables
+    // before draining them FIFO so power-loss cuts test both MANIFEST CURRENT swaps
+    // and multi-WAL log_number advancement.
+    const Status opened = run.Open(false, BlockCompression::None, 1, 4);
+    if (opened.has_value()) {
+        for (unsigned batch_index = 0; batch_index < 6; ++batch_index) {
+            const std::string value(40 * 1024, static_cast<char>('m' + batch_index));
+            EncodedWriteBatch batch;
+            batch.Put(AsBytes("a"), AsBytes(value));
+            batch.Put(AsBytes("b"), AsBytes(value));
+            const std::string marker = "rot/" + std::to_string(batch_index);
+            batch.Put(AsBytes(marker), AsBytes("committed"));
+            Model next = outcome.possible.back();
+            next["a"] = value;
+            next["b"] = value;
+            next[marker] = "committed";
+            outcome.possible.push_back(std::move(next));
+            const Status written = run.database->Write(batch, true);
+            if (!written.has_value()) {
+                if (!run.file_system.crashed()) {
+                    Check(written);
+                }
+                break;
+            }
+            outcome.acknowledged = outcome.possible.size() - 1;
+            // Let immutables accumulate across batches 0..2, then drain FIFO on 3..5.
+            if (batch_index >= 3) {
+                run.executor.RunAll();
+                if (run.file_system.crashed()) {
+                    break;
+                }
+                Check(run.database->WaitForBackgroundWork());
+            }
+        }
+        if (!run.file_system.crashed()) {
+            run.executor.RunAll();
+            if (!run.file_system.crashed()) {
+                Check(run.database->WaitForBackgroundWork());
+            }
+        }
+    } else if (!run.file_system.crashed()) {
+        Check(opened);
+    }
+    run.Close();
+    outcome.image = run.file_system.DurableImage();
+    outcome.mutations = run.file_system.mutation_count();
+    outcome.crashed = run.file_system.crashed();
+    return outcome;
+}
+
+std::optional<std::uint64_t> LatestManifestNumber(const CrashImage& image) {
+    std::optional<std::uint64_t> latest;
+    for (const auto& [path, bytes] : image.files) {
+        static_cast<void>(bytes);
+        const std::string name = path.filename().string();
+        if (name.starts_with("MANIFEST-")) {
+            const std::uint64_t number = std::stoull(name.substr(9));
+            if (!latest.has_value() || number > *latest) {
+                latest = number;
+            }
+        }
+    }
+    return latest;
+}
+
+TEST(PowerLossTest, ManifestRotationAndQueuedImmutablesPreserveAcknowledgedBatchesAtEveryCut) {
+    const CrashImage base = Baseline();
+    CrashDatabase post_open_check(base);
+    Check(post_open_check.Open(false, BlockCompression::None, 1, 4));
+    const auto post_open_manifest = LatestManifestNumber(post_open_check.file_system.DurableImage());
+    ASSERT_TRUE(post_open_manifest.has_value());
+    post_open_check.Close();
+
+    const Outcome complete = RunRotatedMultiBufferCrashTrace(base, std::nullopt);
+    ASSERT_FALSE(complete.crashed);
+    ASSERT_EQ(complete.possible.size(), 7U);
+    ASSERT_EQ(complete.acknowledged, 6U);
+    ASSERT_GT(complete.mutations, 50U);
+
+    // Verify runtime size-triggered MANIFEST rotation advanced strictly past the
+    // manifest installed by Open()/recovery.
+    const auto final_manifest = LatestManifestNumber(complete.image);
+    ASSERT_TRUE(final_manifest.has_value());
+    EXPECT_GT(*final_manifest, *post_open_manifest);
+
+    for (std::size_t cut = 0; cut <= complete.mutations; ++cut) {
+        SCOPED_TRACE(testing::Message() << "mutation=" << cut);
+        const Outcome stopped = RunRotatedMultiBufferCrashTrace(base, cut);
+        EXPECT_EQ(stopped.crashed, cut < complete.mutations);
+        CrashDatabase recovered(stopped.image);
+        Check(recovered.Open(false));
+        const Model actual = recovered.ReadAll();
+        bool matched = false;
+        for (std::size_t state = stopped.acknowledged; state < stopped.possible.size(); ++state) {
+            matched = matched || actual == stopped.possible[state];
+        }
+        EXPECT_TRUE(matched)
+            << "recovery across MANIFEST rotation / FIFO immutable flush lost an acknowledged batch";
     }
 }
 

@@ -131,6 +131,8 @@ set(
     ${MODERN_LEVELDB_AVX2_SOURCE}
 )
 
+include(GNUInstallDirs)
+
 function(modern_leveldb_add_library target)
   add_library("${target}" STATIC ${MODERN_LEVELDB_LIBRARY_SOURCES})
   if(MODERN_LEVELDB_AVX2_SOURCE)
@@ -155,7 +157,7 @@ function(modern_leveldb_add_library target)
     "${target}"
     PUBLIC
       "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
-      "$<INSTALL_INTERFACE:include>"
+      "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
     PRIVATE
       "${PROJECT_SOURCE_DIR}/src"
   )
@@ -174,14 +176,102 @@ modern_leveldb_add_library(modern_leveldb)
 add_library(modern_leveldb::modern_leveldb ALIAS modern_leveldb)
 
 if(MODERN_LEVELDB_INSTALL)
-  include(GNUInstallDirs)
+  include(CMakePackageConfigHelpers)
+
+  set(_modern_leveldb_private_fetched_targets)
+  set(MODERN_LEVELDB_CONFIG_FIND_DEPENDENCIES "")
+  set(_modern_leveldb_dep_specs
+    "SNAPPY|${MODERN_LEVELDB_SNAPPY_TARGET}|${MODERN_LEVELDB_SNAPPY_SOURCE_DIR}|Snappy"
+    "ZSTD|${MODERN_LEVELDB_ZSTD_TARGET}|${MODERN_LEVELDB_ZSTD_SOURCE_DIR}|zstd"
+    "CRC32C|${MODERN_LEVELDB_CRC32C_TARGET}|${MODERN_LEVELDB_CRC32C_SOURCE_DIR}|Crc32c"
+  )
+  foreach(_modern_leveldb_spec IN LISTS _modern_leveldb_dep_specs)
+    string(REPLACE "|" ";" _modern_leveldb_parts "${_modern_leveldb_spec}")
+    list(GET _modern_leveldb_parts 1 _modern_leveldb_dep)
+    list(GET _modern_leveldb_parts 2 _modern_leveldb_dep_src)
+    list(GET _modern_leveldb_parts 3 _modern_leveldb_pkg)
+    if(_modern_leveldb_dep_src)
+      # Private fetched static dependencies are linked only for archive symbols,
+      # not for public headers; keep raw build-tree include paths build-only and
+      # install into a private subdirectory to avoid colliding with system libraries.
+      get_target_property(
+        _modern_leveldb_dep_includes "${_modern_leveldb_dep}" INTERFACE_INCLUDE_DIRECTORIES
+      )
+      if(_modern_leveldb_dep_includes)
+        set(_modern_leveldb_wrapped_includes)
+        foreach(_modern_leveldb_inc IN LISTS _modern_leveldb_dep_includes)
+          if(_modern_leveldb_inc MATCHES "^\\$<")
+            list(APPEND _modern_leveldb_wrapped_includes "${_modern_leveldb_inc}")
+          else()
+            list(
+              APPEND _modern_leveldb_wrapped_includes "$<BUILD_INTERFACE:${_modern_leveldb_inc}>"
+            )
+          endif()
+        endforeach()
+        set_target_properties(
+          "${_modern_leveldb_dep}"
+          PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "${_modern_leveldb_wrapped_includes}"
+        )
+      endif()
+      list(APPEND _modern_leveldb_private_fetched_targets "${_modern_leveldb_dep}")
+    else()
+      get_target_property(_modern_leveldb_dep_imported "${_modern_leveldb_dep}" IMPORTED)
+      if(_modern_leveldb_dep_imported)
+        string(
+          APPEND MODERN_LEVELDB_CONFIG_FIND_DEPENDENCIES
+          "find_dependency(${_modern_leveldb_pkg})\n"
+        )
+      else()
+        message(
+          FATAL_ERROR
+          "MODERN_LEVELDB_INSTALL=ON requires fetched or IMPORTED ${_modern_leveldb_pkg} targets; "
+          "cannot export parent-defined target '${_modern_leveldb_dep}'"
+        )
+      endif()
+    endif()
+  endforeach()
+
   install(
     TARGETS modern_leveldb
+    EXPORT modern_leveldbTargets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
   )
+  if(_modern_leveldb_private_fetched_targets)
+    install(
+      TARGETS ${_modern_leveldb_private_fetched_targets}
+      EXPORT modern_leveldbTargets
+      ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}/modern_leveldb"
+      LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}/modern_leveldb"
+      RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+    )
+  endif()
   install(DIRECTORY "${PROJECT_SOURCE_DIR}/include/" DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+  install(
+    EXPORT modern_leveldbTargets
+    FILE modern_leveldbTargets.cmake
+    NAMESPACE modern_leveldb::
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/modern_leveldb"
+  )
+  configure_package_config_file(
+    "${PROJECT_SOURCE_DIR}/cmake/modern_leveldbConfig.cmake.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/modern_leveldbConfig.cmake"
+    INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/modern_leveldb"
+  )
+  write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/modern_leveldbConfigVersion.cmake"
+    VERSION "${PROJECT_VERSION}"
+    COMPATIBILITY SameMajorVersion
+  )
+  install(
+    FILES
+      "${CMAKE_CURRENT_BINARY_DIR}/modern_leveldbConfig.cmake"
+      "${CMAKE_CURRENT_BINARY_DIR}/modern_leveldbConfigVersion.cmake"
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/modern_leveldb"
+  )
+  unset(_modern_leveldb_private_fetched_targets)
+  unset(_modern_leveldb_dep_specs)
 endif()
 
 if(MODERN_LEVELDB_BUILD_TESTS)

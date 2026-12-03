@@ -72,7 +72,12 @@ public:
         }
         return ClockBlockCache::Handle(slot);
     }
-    static Slot* Position(const ClockBlockCache::Handle& handle) { return handle.slot_; }
+    static Slot* Position(const ClockBlockCache::Handle& handle) {
+        if (handle.lease_ == nullptr || handle.lease_->shard == nullptr) {
+            return nullptr;
+        }
+        return static_cast<Slot*>(handle.lease_);
+    }
     static std::optional<ClockBlockCache::Handle> PinObserved(Slot& slot, std::uint64_t& observed) {
         if ((observed & clock_cache_detail::StateMask) != clock_cache_detail::Live ||
             !clock_cache_detail::PinOnce(slot, observed)) {
@@ -81,12 +86,12 @@ public:
         return ClockBlockCache::Handle(slot);
     }
     static std::optional<PendingRelease> ReleaseToPending(ClockBlockCache::Handle& handle) {
-        auto* slot = std::exchange(handle.slot_, nullptr);
-        auto* shard = clock_cache_detail::DropPin(*slot);
+        auto* lease = std::exchange(handle.lease_, nullptr);
+        auto* shard = clock_cache_detail::DropPin(*lease);
         if (shard == nullptr) {
             return std::nullopt;
         }
-        return PendingRelease(*slot, *shard);
+        return PendingRelease(*static_cast<Slot*>(lease), *shard);
     }
 };
 
@@ -281,7 +286,7 @@ TEST(ClockBlockCacheTest, ErasedPinsExhaustPoolStorageWithoutRetainingIndexedOwn
         const auto key = CollidingKey(index);
         auto inserted = cache.Insert(key, ValueOf(std::to_string(index)), 1);
         ASSERT_TRUE(inserted.has_value());
-        const bool pooled = ClockBlockCacheTestPeer::Position(*inserted)->shard != nullptr;
+        const bool pooled = ClockBlockCacheTestPeer::Position(*inserted) != nullptr;
         cache.Erase(key);
         retained.push_back(std::move(*inserted));
         ASSERT_EQ(cache.GetStats().indexed_entries, 0U);

@@ -68,13 +68,16 @@ struct Entry {
 
     std::unique_ptr<const Block> block;
     Entry* next_retired = nullptr;
-    // Co-allocation prepares the uncached lease before any mapping invalidation.
+    // Co-allocation prepares the compact uncached lease before any mapping invalidation.
     // Its complete storage is counted for every indexed owner too.
-    Slot standalone;
+    LeaseBase standalone;
     Diagnostics* accounting = nullptr;
     std::size_t external_bytes = 0;
     bool counted_standalone = false;
 };
+
+static_assert(sizeof(LeaseBase) <= 24);
+static_assert(sizeof(Entry) <= 64);
 
 std::size_t OwnerBytes(const Entry& entry) noexcept {
     return sizeof(Entry) + sizeof(Block) + entry.block->size();
@@ -423,11 +426,12 @@ bool TryPin(Slot& slot) noexcept {
     return PinFromObservation(slot, {slot.metadata.load(std::memory_order_acquire), PinAttempts});
 }
 
-Shard* DropPin(Slot& slot) noexcept {
-    if (slot.shard == nullptr) {
-        DeleteEntry(slot.owner);
+Shard* DropPin(LeaseBase& lease) noexcept {
+    if (lease.shard == nullptr) {
+        DeleteEntry(lease.owner);
         return nullptr;
     }
+    auto& slot = static_cast<Slot&>(lease);
     auto* shard = slot.shard;
     const auto previous = slot.metadata.fetch_sub(OnePin, std::memory_order_release);
     if ((previous & StateMask) != Erased || previous / OnePin != 1) {
@@ -448,9 +452,9 @@ void FinishRelease(Slot& slot, Shard& shard) noexcept {
     }
 }
 
-void Release(Slot& slot) noexcept {
-    if (auto* shard = DropPin(slot)) {
-        FinishRelease(slot, *shard);
+void Release(LeaseBase& lease) noexcept {
+    if (auto* shard = DropPin(lease)) {
+        FinishRelease(static_cast<Slot&>(lease), *shard);
     }
 }
 
@@ -495,15 +499,15 @@ struct State {
 namespace modern_leveldb {
 namespace clock_detail = clock_cache_detail;
 
-ClockBlockCache::Handle::Handle(clock_detail::Slot& slot) noexcept : slot_(&slot) {}
+ClockBlockCache::Handle::Handle(clock_detail::LeaseBase& lease) noexcept : lease_(&lease) {}
 
 ClockBlockCache::Handle::Handle(Handle&& source) noexcept
-    : slot_(std::exchange(source.slot_, nullptr)) {}
+    : lease_(std::exchange(source.lease_, nullptr)) {}
 
 ClockBlockCache::Handle& ClockBlockCache::Handle::operator=(Handle&& source) noexcept {
     if (this != &source) {
         Reset();
-        slot_ = std::exchange(source.slot_, nullptr);
+        lease_ = std::exchange(source.lease_, nullptr);
     }
     return *this;
 }
@@ -511,12 +515,12 @@ ClockBlockCache::Handle& ClockBlockCache::Handle::operator=(Handle&& source) noe
 ClockBlockCache::Handle::~Handle() { Reset(); }
 
 void ClockBlockCache::Handle::Reset() noexcept {
-    if (auto* slot = std::exchange(slot_, nullptr)) {
-        clock_detail::Release(*slot);
+    if (auto* lease = std::exchange(lease_, nullptr)) {
+        clock_detail::Release(*lease);
     }
 }
 
-const Block& ClockBlockCache::Handle::value() const noexcept { return *slot_->value; }
+const Block& ClockBlockCache::Handle::value() const noexcept { return *lease_->value; }
 
 ClockBlockCache::ClockBlockCache(std::size_t capacity)
     : ClockBlockCache(capacity, sizeof(ClockBlockCache)) {}
@@ -599,10 +603,7 @@ Result<ClockBlockCache::Handle> ClockBlockCache::Insert(Key key, std::unique_ptr
         } else {
             ++shard.rejected;
             clock_detail::Externalize(*entry, *state_->diagnostics, true);
-            retained = &entry->standalone;
-            retained->metadata.store(clock_detail::Erased | clock_detail::OnePin,
-                                     std::memory_order_relaxed);
-            lease.emplace(Handle(*retained));
+            lease.emplace(Handle(entry->standalone));
             static_cast<void>(entry.release());
         }
     }

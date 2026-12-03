@@ -14,6 +14,7 @@ namespace modern_leveldb {
 class Block;
 
 namespace clock_cache_detail {
+struct LeaseBase;
 struct Slot;
 struct State;
 struct LookupRoot;
@@ -64,10 +65,10 @@ public:
     private:
         friend class ClockBlockCache;
         friend class ClockBlockCacheTestPeer;
-        explicit Handle(clock_cache_detail::Slot& slot) noexcept;
+        explicit Handle(clock_cache_detail::LeaseBase& lease) noexcept;
         void Reset() noexcept;
 
-        clock_cache_detail::Slot* slot_ = nullptr;
+        clock_cache_detail::LeaseBase* lease_ = nullptr;
     };
 
     explicit ClockBlockCache(std::size_t capacity);

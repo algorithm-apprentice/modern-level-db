@@ -95,6 +95,15 @@ while TableBuilder appends internal entries. Hash the complete user key;
 include tombstones and every internal version. Duplicate user keys may set
 the same bits and must never be dropped based on sequence visibility.
 
+*2026-12-03 clarification:* Because `TableBuilder` receives internal keys in
+sorted user-key order and Bloom filters already require byte-identical user-key
+equality, `TableBuilder` skips redundant `FullFilterBuilder::AddKey` calls for
+adjacent byte-identical `user_key`s across multiple MVCC versions or tombstones
+while still hashing every distinct user key (including standalone tombstones)
+at least once. `FullFilterBuilder` itself remains pure and hashes every key
+passed to it directly. See
+[ADR-0094](0094-architecture-remediation-representation-durability-and-packaging.md).
+
 Collecting eight bytes per input key avoids keeping all key strings. It also
 allows sizing the final region array once, rather than rebuilding it as data
 blocks flush. Enforce representable output size before accepting another key.

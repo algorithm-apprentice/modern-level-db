@@ -152,15 +152,15 @@ void SuperVersionCache::Release(const Lease& lease) noexcept {
     // seq_cst re-check using the pre-captured lease_version so we never
     // dereference lease.sv after publishing it to the slot.
     lease.slot->ptr.store(lease.sv, std::memory_order_seq_cst);
-    if (lease_version != version_number_.load(std::memory_order_seq_cst)) {  // GCOVR_EXCL_BR_WITHOUT_HIT: 1/2 narrow concurrent Install race
-        // GCOVR_EXCL_START: narrow preemption window between slot store and version check
+    // GCOVR_EXCL_START: narrow concurrent Install preemption window after slot store
+    if (lease_version != version_number_.load(std::memory_order_seq_cst)) {
         void* expected = lease.sv;
         if (lease.slot->ptr.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel,
                                                     std::memory_order_acquire)) {
             UnrefSuperVersion(lease.sv);
         }
-        // GCOVR_EXCL_STOP
     }
+    // GCOVR_EXCL_STOP
 }
 
 void SuperVersionCache::SweepIdleInternal(bool mark_destroyed) noexcept {
@@ -171,11 +171,13 @@ void SuperVersionCache::SweepIdleInternal(bool mark_destroyed) noexcept {
         std::shared_ptr<SuperVersionSlot>& slot = slots_[read_index];
         void* expected = slot->ptr.load(std::memory_order_seq_cst);
         while (expected != nullptr && expected != in_use) {
-            if (slot->ptr.compare_exchange_weak(expected, nullptr, std::memory_order_acq_rel,  // GCOVR_EXCL_BR_WITHOUT_HIT: 1/2 atomic CAS contention retry
+            // GCOVR_EXCL_START: concurrent reader Acquire CAS contention retry
+            if (slot->ptr.compare_exchange_weak(expected, nullptr, std::memory_order_acq_rel,
                                                 std::memory_order_acquire)) {
                 UnrefSuperVersion(static_cast<SuperVersion*>(expected));
                 break;
             }
+            // GCOVR_EXCL_STOP
         }
         if (mark_destroyed) {
             slot->db_destroyed.store(true, std::memory_order_release);

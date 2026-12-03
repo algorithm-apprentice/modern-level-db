@@ -85,21 +85,26 @@ void DatabaseEngine::ChargeSeekLockFree(const Version& version, const SeekCharge
     RecordDepletedSeek(version, seek);
 }
 
+SequenceNumber DatabaseEngine::CaptureReadSequence(
+    SuperVersionGuard& sources, const DatabaseEngineReadOptions& options) {
+    if (options.snapshot.has_value()) {
+        return *options.snapshot;
+    }
+    // GCOVR_EXCL_START: narrow concurrent SuperVersion publish race between Acquire and last_sequence
+    while (true) {
+        const SequenceNumber sequence = versions_->last_sequence();
+        if (sources->version_number == super_versions_.current_version_number()) {
+            return sequence;
+        }
+        sources.Refresh();
+    }
+    // GCOVR_EXCL_STOP
+}
+
 Result<bool> DatabaseEngine::Get(const ByteView& key, std::vector<std::byte>& value,
                                  const DatabaseEngineReadOptions& options) {
     SuperVersionGuard sources(*this);
-    SequenceNumber sequence = 0;
-    if (options.snapshot.has_value()) {
-        sequence = *options.snapshot;
-    } else {
-        while (true) {
-            sequence = versions_->last_sequence();
-            if (sources->version_number == super_versions_.current_version_number()) {  // GCOVR_EXCL_BR_WITHOUT_HIT: 1/2 narrow concurrent SuperVersion publish race
-                break;
-            }
-            sources.Refresh();  // GCOVR_EXCL_LINE: narrow concurrent SuperVersion publish race
-        }
-    }
+    const SequenceNumber sequence = CaptureReadSequence(sources, options);
     std::optional<SeekCharge> seek;
     const LookupKey lookup_key = LookupKey::CreateTrusted(key, sequence);
     Result<bool> read =
@@ -193,18 +198,7 @@ std::vector<Result<std::optional<std::vector<std::byte>>>> DatabaseEngine::Multi
     const std::size_t concurrency = std::min(keys.size(), std::max<std::size_t>(1, max_concurrency));
 
     SuperVersionGuard sources(*this);
-    SequenceNumber sequence = 0;
-    if (options.snapshot.has_value()) {
-        sequence = *options.snapshot;
-    } else {
-        while (true) {
-            sequence = versions_->last_sequence();
-            if (sources->version_number == super_versions_.current_version_number()) {  // GCOVR_EXCL_BR_WITHOUT_HIT: 1/2 narrow concurrent SuperVersion publish race
-                break;
-            }
-            sources.Refresh();  // GCOVR_EXCL_LINE: narrow concurrent SuperVersion publish race
-        }
-    }
+    const SequenceNumber sequence = CaptureReadSequence(sources, options);
 
     const MemTable& mutable_memtable = *sources->mutable_memtable;
     const std::span<const MemTable* const> immutable_memtables = sources->immutable_ptrs();

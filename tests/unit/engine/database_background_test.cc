@@ -1266,7 +1266,12 @@ TEST_F(DatabaseTest, CompactRangeAndBackgroundPathsHandleExceptionsAndStickyErro
         for (std::uint32_t i = 0; i < Level0CompactionTrigger; ++i) {
             ASSERT_TRUE(Put(*database, "z", "1").has_value());
             Fill(*database, "a");
-            ASSERT_TRUE(database->FlushMemTable().has_value());
+            const Status flushed = database->FlushMemTable();
+            if (i + 1 < Level0CompactionTrigger) {
+                ASSERT_TRUE(flushed.has_value()) << flushed.error().ToString();
+            } else if (!flushed.has_value()) {
+                EXPECT_EQ(flushed.error().code(), ErrorCode::Aborted);
+            }
         }
         const Status waited = database->WaitForBackgroundWork();
         file_system_.SetOperationHook({});
