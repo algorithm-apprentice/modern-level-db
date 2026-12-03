@@ -644,9 +644,44 @@ TEST_F(DatabaseSeekTest, EngineMultiGetHandlesEmptyImplicitSnapshotSeekChargingA
         ASSERT_TRUE(entry.has_value());
         EXPECT_FALSE(entry->has_value());
     }
+    // Second MultiGet while seek compaction is already recorded observes HasRecordedHint() == true.
+    EXPECT_EQ(database->MultiGet(missing_keys, {}, 1).size(), missing_keys.size());
     ASSERT_EQ(executor_.queued(), 1U);
     ASSERT_TRUE(executor_.RunOne());
     EXPECT_EQ(Levels(), "0 0 1 0 0 0 0");
+
+    // Stale-version reader finishing after compaction returns RecordDepleted() == false.
+    {
+        auto stale_opened = DatabaseEngine::Open(options_, directory_ / "stale-seek");
+        ASSERT_TRUE(stale_opened.has_value()) << stale_opened.error().ToString();
+        const auto stale_db = std::move(*stale_opened);
+        ASSERT_TRUE(Put(*stale_db, "z", "1").has_value());
+        for (int i = 0; i < 2; ++i) {
+            Fill(*stale_db, "a");
+            ASSERT_TRUE(Put(*stale_db, "z", "2").has_value());
+            ASSERT_TRUE(executor_.RunOne());
+        }
+        Gate first_read;
+        std::atomic<bool> gate_armed = true;
+        file_system_.SetOperationHook([&](std::string_view operation) -> Status {
+            if (operation.starts_with("read ") && operation.ends_with(".ldb") &&
+                gate_armed.exchange(false, std::memory_order_acq_rel)) {
+                return first_read(operation);
+            }
+            return {};
+        });
+        first_read.Close([](std::string_view) { return true; });
+        std::future<std::string> stale_reader =
+            std::async(std::launch::async, [&] { return Get(*stale_db, "m"); });
+        first_read.WaitUntilReached();
+        // Deplete seek budget and run compaction to advance current Version while reader holds old V1.
+        ReadPastTheLevel1Table(*stale_db, 105);
+        ASSERT_EQ(executor_.queued(), 1U);
+        ASSERT_TRUE(executor_.RunOne());
+        first_read.Open();
+        EXPECT_EQ(stale_reader.get(), "<none>");
+        file_system_.SetOperationHook({});
+    }
 
     // Repeat with concurrent workers over a fresh database with L1+L2 tables.
     auto second_opened = DatabaseEngine::Open(options_, directory_ / "concurrent-seek");

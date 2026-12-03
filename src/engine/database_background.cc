@@ -57,6 +57,16 @@ Status DatabaseEngine::WaitForBackgroundWork() {
     return {};
 }
 
+Status DatabaseEngine::CheckManualCompactionState() const {
+    if (closing_) {
+        return std::unexpected(Error::Aborted("the database is closing"));
+    }
+    if (sticky_error_.has_value()) {
+        return StickyError();
+    }
+    return {};
+}
+
 Status DatabaseEngine::CompactRange(std::optional<ByteView> begin, std::optional<ByteView> end) {
     if (begin.has_value() && end.has_value() &&
         comparator_.user_comparator().Compare(*begin, *end) > 0) {
@@ -70,12 +80,6 @@ Status DatabaseEngine::CompactRange(std::optional<ByteView> begin, std::optional
     std::uint32_t max_level_with_files = 1;
     {
         std::unique_lock lock(mutex_);
-        if (closing_) {
-            return std::unexpected(Error::Aborted("the database is closing"));
-        }
-        if (sticky_error_.has_value()) {
-            return StickyError();
-        }
         const Version& current = *versions_->current_raw();
         for (std::uint32_t level = 1; level < NumLevels; ++level) {
             for (const Version::File& file : current.files(level)) {
@@ -113,16 +117,11 @@ Status DatabaseEngine::CompactRange(std::optional<ByteView> begin, std::optional
             ++manual_compactions_waiting_;
             ManualWaitGuard wait_guard{manual_compactions_waiting_};
             background_finished_.wait(lock, [this] {
-                return !compaction_scheduled_ && !compaction_running_ &&
-                       !manual_compaction_active_ &&
-                       (!flush_committing_deeper_level_ || closing_ || sticky_error_.has_value());
+                return !HasActiveCompaction() && !flush_committing_deeper_level_;
             });
             wait_guard.Release();
-            if (closing_) {
-                return std::unexpected(Error::Aborted("the database is closing"));
-            }
-            if (sticky_error_.has_value()) {
-                return StickyError();
+            if (const Status state = CheckManualCompactionState(); !state.has_value()) {
+                return state;
             }
             const std::shared_ptr<const Version> current = versions_->current();
             const std::optional<Compaction> compaction =
@@ -144,9 +143,6 @@ Status DatabaseEngine::CompactRange(std::optional<ByteView> begin, std::optional
                     compacted = true;
                 }
             } catch (...) {
-                if (!lock.owns_lock()) {
-                    lock.lock();
-                }
                 for (const std::uint64_t number : outputs) {
                     pending_outputs_.erase(number);
                 }
@@ -164,11 +160,8 @@ Status DatabaseEngine::CompactRange(std::optional<ByteView> begin, std::optional
             manual_compaction_active_ = false;
             MaybeScheduleBackgroundWork();
             background_finished_.notify_all();
-            if (closing_) {
-                return std::unexpected(Error::Aborted("the database is closing"));
-            }
-            if (sticky_error_.has_value()) {
-                return StickyError();
+            if (const Status state = CheckManualCompactionState(); !state.has_value()) {
+                return state;
             }
             // Level 0 inputs close transitively over the full range in one step.
             if (level == 0) {
@@ -276,13 +269,10 @@ void DatabaseEngine::MaybeScheduleBackgroundWork() {
 
 void DatabaseEngine::FlushCall() {
     std::unique_lock lock(mutex_);
-    if (!closing_ && !sticky_error_.has_value() && write_buffers_.has_immutable()) {
+    if (!closing_ && !sticky_error_.has_value()) {
         try {
             FlushImmutable(lock);
         } catch (...) {
-            if (!lock.owns_lock()) {
-                lock.lock();
-            }
             RecordException("background flush stopped with an exception");
         }
     }
@@ -293,14 +283,10 @@ void DatabaseEngine::FlushCall() {
 
 void DatabaseEngine::CompactionCall() {
     std::unique_lock lock(mutex_);
-    if (!closing_ && !sticky_error_.has_value() && !manual_compaction_active_ &&
-        NeedsCompaction()) {
+    if (!closing_ && !sticky_error_.has_value() && !manual_compaction_active_) {
         try {
             BackgroundCompaction(lock);
         } catch (...) {
-            if (!lock.owns_lock()) {
-                lock.lock();
-            }
             RecordException("background compaction stopped with an exception");
         }
     }
@@ -318,20 +304,14 @@ void DatabaseEngine::SharedBackgroundCall() {
             try {
                 FlushImmutable(lock);
             } catch (...) {
-                if (!lock.owns_lock()) {
-                    lock.lock();
-                }
                 RecordException("background flush stopped with an exception");
             }
             flush_running_ = false;
-        } else if (!compaction_running_ && !manual_compaction_active_ && NeedsCompaction()) {
+        } else if (!compaction_running_ && !manual_compaction_active_) {
             compaction_running_ = true;
             try {
                 BackgroundCompaction(lock);
             } catch (...) {
-                if (!lock.owns_lock()) {
-                    lock.lock();
-                }
                 RecordException("background compaction stopped with an exception");
             }
             compaction_running_ = false;
@@ -354,8 +334,14 @@ void DatabaseEngine::FlushImmutable(std::unique_lock<std::mutex>& lock) {
     FlushOptions options;
     options.table_options = policy_.table_options;
     options.target_file_size = policy_.max_file_size;
-    Result<std::optional<FileMetadata>> built = BuildFlushedTable(
-        *file_system_.get(), directory_, comparator_, options, table_cache_, *immutable, number);
+    Result<std::optional<FileMetadata>> built;
+    try {
+        built = BuildFlushedTable(*file_system_.get(), directory_, comparator_, options, table_cache_,
+                                  *immutable, number);
+    } catch (...) {
+        lock.lock();
+        throw;
+    }
     lock.lock();
     if (!built.has_value()) {
         // Recorded first, so that no cleanup removes a table that an edit may
@@ -435,9 +421,6 @@ void DatabaseEngine::BackgroundCompaction(std::unique_lock<std::mutex>& lock) {
     try {
         compacted = Compact(lock, outputs);
     } catch (...) {
-        if (!lock.owns_lock()) {
-            lock.lock();
-        }
         for (const std::uint64_t number : outputs) {
             pending_outputs_.erase(number);
         }
@@ -453,12 +436,7 @@ void DatabaseEngine::BackgroundCompaction(std::unique_lock<std::mutex>& lock) {
 
 bool DatabaseEngine::Compact(std::unique_lock<std::mutex>& lock,
                              std::vector<std::uint64_t>& outputs) {
-    background_finished_.wait(lock, [this] {
-        return !flush_committing_deeper_level_ || closing_ || sticky_error_.has_value();
-    });
-    if (closing_ || sticky_error_.has_value()) {
-        return false;
-    }
+    background_finished_.wait(lock, [this] { return !flush_committing_deeper_level_; });
     const std::shared_ptr<const Version> current = versions_->current();
     const std::optional<Compaction> compaction =
         PickCompaction(current, comparator_, versions_->compact_pointers(),
@@ -498,9 +476,14 @@ void DatabaseEngine::RewriteCompaction(const Compaction& compaction,
     options.target_file_size = policy_.max_file_size;
     CompactionHooks hooks = MakeCompactionHooks(outputs);
     lock.unlock();
-    Result<VersionEdit> edit =
-        RunCompaction(*file_system_.get(), directory_, comparator_, options, table_cache_,
-                      compaction, *input, smallest_snapshot, hooks);
+    Result<VersionEdit> edit;
+    try {
+        edit = RunCompaction(*file_system_.get(), directory_, comparator_, options, table_cache_,
+                             compaction, *input, smallest_snapshot, hooks);
+    } catch (...) {
+        lock.lock();
+        throw;
+    }
     lock.lock();
     if (closing_) {
         if (!edit.has_value() && edit.error().code() != ErrorCode::Aborted) {

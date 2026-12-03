@@ -107,6 +107,7 @@ DatabaseEngine::DatabaseEngine(PrivateTag, const DatabaseEngineOptions& options,
       clock_(PrepareClock(options)),
       policy_{.memtable_size_threshold = options.memtable_size_threshold,
               .max_file_size = options.max_file_size,
+              .max_manifest_file_size = options.max_manifest_file_size,
               .sync_wal_creation = options.sync_wal_creation,
               .table_options = options.table_options},  // GCOVR_EXCL_LINE: GCC constructor clone
       shared_executor_(options.executor != nullptr),
@@ -196,6 +197,7 @@ Status DatabaseEngine::Recover(const DatabaseEngineOptions& options) {
     std::unique_lock lock(mutex_);
     lock_ = std::move(recovered->lock);
     versions_ = std::move(recovered->versions);
+    versions_->SetMaxManifestFileSize(policy_.max_manifest_file_size);
     write_buffers_.InstallRecovered(std::move(recovered->log), recovered->log_number,
                                     std::make_shared<MemTable>(comparator_.user_comparator()));
     InstallSuperVersion(AllocateSuperVersion());

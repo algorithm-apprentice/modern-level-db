@@ -182,7 +182,7 @@ Status DatabaseEngine::FlushMemTable() {
     if (sticky_error_.has_value()) {
         return StickyError();
     }
-    if (closing_ && write_buffers_.ContainsImmutable(flushing)) {
+    if (write_buffers_.ContainsImmutable(flushing)) {
         return std::unexpected(Error::Aborted("the database is closing"));
     }
     return {};

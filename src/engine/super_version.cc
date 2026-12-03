@@ -79,6 +79,12 @@ ThreadSlotRegistry& CurrentThreadSlots() {
 
 }  // namespace
 
+void UnrefSuperVersion(SuperVersion* sv) noexcept {
+    if (sv != nullptr && sv->Unref()) {
+        delete sv;  // GCOVR_EXCL_BR_WITHOUT_HIT: 1/2 nonnull delete receiver
+    }
+}
+
 // GCOVR_EXCL_START: GCC emits duplicate constructor/destructor ABI clones
 SuperVersionCache::SuperVersionCache()
     : db_id_(g_next_super_version_db_id.fetch_add(1, std::memory_order_relaxed)) {}
@@ -107,6 +113,32 @@ void SuperVersionCache::Shutdown() noexcept {
 SuperVersion* SuperVersionCache::AcquireCurrentLocked() noexcept {
     current_->Ref();
     return current_;
+}
+
+SuperVersionCache::Lease SuperVersionCache::Acquire(std::mutex& engine_mutex) {
+    auto acquire_current = [&] {
+        const std::lock_guard lock(engine_mutex);
+        return AcquireCurrentLocked();
+    };
+    SuperVersionSlot* const slot = GetOrRegisterThreadSlot();
+    if (slot == nullptr) {  // GCOVR_EXCL_BR_WITHOUT_HIT: 1/2 OOM TLS fallback
+        return Lease{.sv = acquire_current(), .slot = nullptr, .from_tls = false};  // GCOVR_EXCL_LINE: OOM TLS fallback
+    }
+    void* const in_use = SuperVersionInUseSentinel();
+    void* const prev = slot->ptr.exchange(in_use, std::memory_order_acq_rel);
+    if (prev == in_use) {
+        // Re-entrant read on the same thread; leave slot untouched on release.
+        return Lease{.sv = acquire_current(), .slot = nullptr, .from_tls = false};
+    }
+    if (prev != nullptr) {
+        auto* const cached = static_cast<SuperVersion*>(prev);
+        if (cached->version_number == version_number_.load(std::memory_order_acquire)) {
+            return Lease{.sv = cached, .slot = slot, .from_tls = true};
+        }
+        UnrefSuperVersion(cached);
+    }
+    SuperVersion* const fresh = acquire_current();
+    return Lease{.sv = fresh, .slot = slot, .from_tls = true};
 }
 
 void SuperVersionCache::Release(const Lease& lease) noexcept {

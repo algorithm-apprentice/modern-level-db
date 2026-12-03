@@ -66,6 +66,8 @@ struct DatabaseEngineOptions {
     std::size_t memtable_size_threshold = std::size_t{4} << 20U;
     // Compaction splits its outputs at this size.
     std::uint64_t max_file_size = std::uint64_t{2} << 20U;
+    // Rotate the MANIFEST once it reaches this size.
+    std::uint64_t max_manifest_file_size = DefaultMaxManifestFileSize;
     // Ten are kept for files other than tables.
     std::size_t max_open_files = 1000;
     bool allow_mmap_reads = true;
@@ -132,6 +134,7 @@ class DatabaseEngine final {
     struct EnginePolicy {
         std::size_t memtable_size_threshold;
         std::uint64_t max_file_size;
+        std::uint64_t max_manifest_file_size;
         bool sync_wal_creation;
         TableBuilderOptions table_options;
     };
@@ -221,6 +224,7 @@ private:
 
     [[nodiscard]] std::unique_ptr<SuperVersion> AllocateSuperVersion() const;
     void InstallSuperVersion(std::unique_ptr<SuperVersion> storage) noexcept;
+    void RecordDepletedSeek(const Version& version, const SeekCharge& seek);
     void ChargeSeekLockFree(const Version& version, const SeekCharge& seek);
 
     [[nodiscard]] Status Recover(const DatabaseEngineOptions& options);
@@ -237,6 +241,7 @@ private:
     void CloseOldLogForRotation(std::unique_lock<std::mutex>& lock);
     [[nodiscard]] Status CommitWrite(std::unique_lock<std::mutex>& lock, EncodedWriteBatch& group,
                                      bool sync);
+    [[nodiscard]] Status CheckManualCompactionState() const;
     [[nodiscard]] bool NeedsCompaction() const;
     [[nodiscard]] bool HasScheduledBackgroundWork() const noexcept;
     [[nodiscard]] bool HasActiveCompaction() const noexcept;

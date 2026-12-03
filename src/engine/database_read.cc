@@ -57,10 +57,7 @@ DatabaseEngine::SuperVersionGuard::~SuperVersionGuard() {
 // GCOVR_EXCL_STOP
 
 SuperVersionCache::Lease DatabaseEngine::SuperVersionGuard::AcquireLease() {
-    return engine_->super_versions_.Acquire([this] {
-        const std::lock_guard lock(engine_->mutex_);
-        return engine_->super_versions_.AcquireCurrentLocked();
-    });
+    return engine_->super_versions_.Acquire(engine_->mutex_);
 }
 
 // GCOVR_EXCL_START: narrow concurrent publish race between Acquire and last_sequence
@@ -71,6 +68,13 @@ void DatabaseEngine::SuperVersionGuard::Refresh() {
 }
 // GCOVR_EXCL_STOP
 
+void DatabaseEngine::RecordDepletedSeek(const Version& version, const SeekCharge& seek) {
+    const std::lock_guard lock(mutex_);
+    if (seek_statistics_.RecordDepleted(version, *versions_->current_raw(), seek)) {
+        MaybeScheduleBackgroundWork();
+    }
+}
+
 void DatabaseEngine::ChargeSeekLockFree(const Version& version, const SeekCharge& seek) {
     if ((**seek.file).allowed_seeks.Decrement() > 0) {
         return;
@@ -78,10 +82,7 @@ void DatabaseEngine::ChargeSeekLockFree(const Version& version, const SeekCharge
     if (seek_statistics_.HasRecordedHint()) {
         return;
     }
-    const std::lock_guard lock(mutex_);
-    if (seek_statistics_.RecordDepleted(version, *versions_->current_raw(), seek)) {
-        MaybeScheduleBackgroundWork();
-    }
+    RecordDepletedSeek(version, seek);
 }
 
 Result<bool> DatabaseEngine::Get(const ByteView& key, std::vector<std::byte>& value,
@@ -318,10 +319,7 @@ std::vector<Result<std::optional<std::vector<std::byte>>>> DatabaseEngine::Multi
 
     for (const auto& seek : worker_seeks) {
         if (seek.has_value() && !seek_statistics_.HasRecordedHint()) {
-            const std::lock_guard lock(mutex_);
-            if (seek_statistics_.RecordDepleted(version, *versions_->current_raw(), *seek)) {
-                MaybeScheduleBackgroundWork();
-            }
+            RecordDepletedSeek(version, *seek);
         }
     }
     for (const auto& exception : worker_exceptions) {

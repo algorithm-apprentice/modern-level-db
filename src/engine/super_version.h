@@ -55,11 +55,7 @@ struct SuperVersion final {
     }
 };
 
-inline void UnrefSuperVersion(SuperVersion* sv) noexcept {
-    if (sv != nullptr && sv->Unref()) {
-        delete sv;  // GCOVR_EXCL_BR_WITHOUT_HIT: 1/2 nonnull delete receiver
-    }
-}
+void UnrefSuperVersion(SuperVersion* sv) noexcept;
 
 #if defined(_MSC_VER)
 #pragma warning(push)
@@ -118,29 +114,9 @@ public:
     };
 
     // Fast path: checks out the current thread's cached SuperVersion with zero
-    // mutex acquisitions. On miss or stale version, calls `acquire_current()`.
-    template <typename AcquireSlowFn>
-    [[nodiscard]] Lease Acquire(AcquireSlowFn&& acquire_current) {
-        SuperVersionSlot* const slot = GetOrRegisterThreadSlot();
-        if (slot == nullptr) {  // GCOVR_EXCL_BR_WITHOUT_HIT: 1/2 OOM TLS fallback
-            return Lease{.sv = acquire_current(), .slot = nullptr, .from_tls = false};  // GCOVR_EXCL_LINE: OOM TLS fallback
-        }
-        void* const in_use = SuperVersionInUseSentinel();
-        void* const prev = slot->ptr.exchange(in_use, std::memory_order_acq_rel);
-        if (prev == in_use) {
-            // Re-entrant read on the same thread; leave slot untouched on release.
-            return Lease{.sv = acquire_current(), .slot = nullptr, .from_tls = false};
-        }
-        if (prev != nullptr) {
-            auto* const cached = static_cast<SuperVersion*>(prev);
-            if (cached->version_number == version_number_.load(std::memory_order_acquire)) {
-                return Lease{.sv = cached, .slot = slot, .from_tls = true};
-            }
-            UnrefSuperVersion(cached);
-        }
-        SuperVersion* const fresh = acquire_current();
-        return Lease{.sv = fresh, .slot = slot, .from_tls = true};
-    }
+    // mutex acquisitions. On miss or stale version, locks `engine_mutex` to
+    // acquire the current SuperVersion.
+    [[nodiscard]] Lease Acquire(std::mutex& engine_mutex);
 
     // Caller holds engine mutex_; returns a Ref()'d current SuperVersion.
     [[nodiscard]] SuperVersion* AcquireCurrentLocked() noexcept;
