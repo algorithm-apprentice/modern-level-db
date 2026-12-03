@@ -29,11 +29,27 @@ void Assign(std::string& destination, ByteView source) { destination.assign(AsSt
 
 DbIterator::DbIterator(std::unique_ptr<InternalIterator> internal,
                        const Comparator& user_comparator, SequenceNumber sequence,
-                       ReadSampling sampling) noexcept
+                       ReadSampling sampling, std::optional<std::vector<std::byte>> lower_bound,
+                       std::optional<std::vector<std::byte>> upper_bound) noexcept
     : internal_(std::move(internal)),
       user_comparator_(&user_comparator),
       sequence_(sequence),
-      sampling_(std::move(sampling)) {}
+      lower_bound_(std::move(lower_bound)),
+      upper_bound_(std::move(upper_bound)),
+      sampling_(std::move(sampling)) {
+    if (lower_bound_.has_value() && upper_bound_.has_value() &&
+        user_comparator_->Compare(*lower_bound_, *upper_bound_) >= 0) {
+        empty_range_ = true;
+    }
+}
+
+bool DbIterator::BeforeLower(ByteView user_key) const noexcept {
+    return lower_bound_.has_value() && user_comparator_->Compare(user_key, *lower_bound_) < 0;
+}
+
+bool DbIterator::AtOrPastUpper(ByteView user_key) const noexcept {
+    return upper_bound_.has_value() && user_comparator_->Compare(user_key, *upper_bound_) >= 0;
+}
 
 void DbIterator::CountRead(ByteView key, ByteView value) {
     if (!sampling_.sample) {
@@ -65,6 +81,15 @@ ByteView DbIterator::value() const noexcept {
 }
 
 Status DbIterator::SeekToFirst() {
+    if (empty_range_) {
+        valid_ = false;
+        forward_ = true;
+        saved_value_.clear();
+        return {};
+    }
+    if (lower_bound_.has_value()) {
+        return Seek(*lower_bound_);
+    }
     valid_ = false;
     forward_ = true;
     saved_value_.clear();
@@ -79,7 +104,29 @@ Status DbIterator::SeekToLast() {
     valid_ = false;
     forward_ = false;
     saved_value_.clear();
-    const Status moved = internal_->SeekToLast();
+    if (empty_range_) {
+        forward_ = true;
+        return {};
+    }
+    Status moved;
+    if (upper_bound_.has_value()) {
+        Assign(saved_key_, *upper_bound_);
+        std::array<std::byte, InternalKeyTrailerSize> trailer;
+        EncodeFixedTrusted(std::span(trailer),
+                           PackInternalKeyTrailer(MaxSequenceNumber, SeekValueKind));
+        saved_key_.append(AsStringView(trailer));
+        moved = internal_->Seek(AsBytes(saved_key_));
+        if (!moved.has_value()) {
+            return Fail(moved.error());
+        }
+        if (internal_->valid()) {
+            moved = internal_->Prev();
+        } else {
+            moved = internal_->SeekToLast();
+        }
+    } else {
+        moved = internal_->SeekToLast();
+    }
     if (!moved.has_value()) {
         return Fail(moved.error());
     }
@@ -90,8 +137,12 @@ Status DbIterator::Seek(const ByteView& user_key) {
     valid_ = false;
     forward_ = true;
     saved_value_.clear();
+    if (empty_range_ || AtOrPastUpper(user_key)) {
+        return {};
+    }
+    const ByteView target = BeforeLower(user_key) ? ByteView(*lower_bound_) : user_key;
     // The newest entry of the user key that the sequence sees sorts first.
-    Assign(saved_key_, user_key);
+    Assign(saved_key_, target);
     std::array<std::byte, InternalKeyTrailerSize> trailer;
     EncodeFixedTrusted(std::span(trailer), PackInternalKeyTrailer(sequence_, SeekValueKind));
     saved_key_.append(AsStringView(trailer));
@@ -180,6 +231,9 @@ Status DbIterator::FindNextUserEntry(bool skipping) {
         if (!parsed.has_value()) {
             return Fail(parsed.error());
         }
+        if (AtOrPastUpper(parsed->user_key)) {
+            break;
+        }
         CountRead(internal_->key(), internal_->value());
         if (ConsiderNextEntry(*parsed, skipping)) {
             return {};
@@ -217,6 +271,9 @@ Status DbIterator::FindPrevUserEntry() {
         const Result<InternalKeyView> parsed = ParseInternalKey(internal_->key());
         if (!parsed.has_value()) {
             return Fail(parsed.error());
+        }
+        if (BeforeLower(parsed->user_key)) {
+            break;
         }
         CountRead(internal_->key(), internal_->value());
         if (ConsiderPreviousEntry(*parsed, kind)) {

@@ -970,5 +970,74 @@ TEST(PublicDatabaseTest, SupportsExplicitFlushCompactRangeAndClose) {
     EXPECT_TRUE(Database::Open(OpeningOptions(), directory.path()).has_value());
 }
 
+TEST(PublicDatabaseTest, ReportsStatsAndSupportsBoundedIteratorsWithOwnedBounds) {
+    TemporaryDatabaseDirectory directory;
+    Result<Database> opened = Database::Open(CreatingOptions(), directory.path());
+    ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+    Database database = std::move(*opened);
+
+    for (const char* k : {"a", "b", "c", "d", "e"}) {
+        ASSERT_TRUE(database.Put(AsBytes(k), AsBytes(std::string("old-") + k)).has_value());
+    }
+    ASSERT_TRUE(database.Flush().has_value());
+    for (const char* k : {"a", "b", "c", "d", "e"}) {
+        ASSERT_TRUE(database.Put(AsBytes(k), AsBytes(std::string("val-") + k)).has_value());
+    }
+    ASSERT_TRUE(database.Flush().has_value());
+    ASSERT_TRUE(database.CompactRange().has_value());
+
+    // Caller destroys the bound strings immediately after NewIterator() returns.
+    std::optional<Iterator> bounded;
+    {
+        std::string lo = "b";
+        std::string hi = "e";
+        ReadOptions read_options;
+        read_options.iterate_lower_bound = AsBytes(lo);
+        read_options.iterate_upper_bound = AsBytes(hi);
+        Result<Iterator> created = database.NewIterator(read_options);
+        ASSERT_TRUE(created.has_value()) << created.error().ToString();
+        bounded.emplace(std::move(*created));
+    }
+
+    std::vector<std::string> forward;
+    ASSERT_TRUE(bounded->SeekToFirst().has_value());
+    while (bounded->valid()) {
+        forward.push_back(Text(bounded->key()) + "=" + Text(bounded->value()));
+        ASSERT_TRUE(bounded->Next().has_value());
+    }
+    EXPECT_EQ(forward, (std::vector<std::string>{"b=val-b", "c=val-c", "d=val-d"}));
+
+    std::vector<std::string> backward;
+    ASSERT_TRUE(bounded->SeekToLast().has_value());
+    while (bounded->valid()) {
+        backward.push_back(Text(bounded->key()) + "=" + Text(bounded->value()));
+        ASSERT_TRUE(bounded->Prev().has_value());
+    }
+    EXPECT_EQ(backward, (std::vector<std::string>{"d=val-d", "c=val-c", "b=val-b"}));
+    bounded.reset();
+
+    const auto empty_batch = database.MultiGet({});
+    ASSERT_TRUE(empty_batch.has_value());
+    EXPECT_TRUE(empty_batch->empty());
+    const std::vector<ByteView> keys{AsBytes("a"), AsBytes("c")};
+    const auto batch = database.MultiGet(keys);
+    ASSERT_TRUE(batch.has_value());
+    ASSERT_EQ(batch->size(), 2U);
+
+    const Result<DatabaseStats> stats = database.GetStats();
+    ASSERT_TRUE(stats.has_value()) << stats.error().ToString();
+    EXPECT_GE(stats->flushes_completed, 1U);
+    EXPECT_GT(stats->flush_bytes_written, 0U);
+    EXPECT_GE(stats->compactions_completed, 1U);
+    EXPECT_EQ(stats->multiget_calls, 1U);
+    EXPECT_EQ(stats->multiget_keys, 2U);
+
+    Database moved = std::move(database);
+    const Result<DatabaseStats> moved_stats = database.GetStats();
+    ASSERT_FALSE(moved_stats.has_value());
+    EXPECT_EQ(moved_stats.error().code(), ErrorCode::InvalidArgument);
+    ASSERT_TRUE(moved.Close().has_value());
+}
+
 }  // namespace
 }  // namespace modern_leveldb

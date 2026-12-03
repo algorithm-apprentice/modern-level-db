@@ -38,6 +38,7 @@ Status DatabaseEngine::MakeRoomForWrite(std::unique_lock<std::mutex>& lock, bool
         if (allow_delay && level0_files >= WriteDelayLevel0FileCountThreshold) {
             // Near the stop, each write waits a little once rather than a few
             // writes waiting long, and the compaction gets the time.
+            stats_.RecordWriteDelay();
             lock.unlock();
             static_cast<void>(clock_.get()->SleepFor(std::chrono::milliseconds(1)));
             lock.lock();
@@ -50,6 +51,7 @@ Status DatabaseEngine::MakeRoomForWrite(std::unique_lock<std::mutex>& lock, bool
         }
         if (write_buffers_.is_immutable_queue_full() ||
             level0_files >= WriteStallLevel0FileCountThreshold) {
+            stats_.RecordWriteStall();
             background_finished_.wait(lock);
             continue;
         }

@@ -317,9 +317,10 @@ partitioned by the consumer flow being followed:
 | Source | Coordination responsibility |
 |---|---|
 | `engine/database.cc` | options, owned resources, open/close, SuperVersion publication, and recovery installation |
-| `engine/database_read.cc` | lock-free SuperVersion point reads, engine MultiGet worker pool, iterators, snapshots, read sampling, and state inspection |
+| `engine/database_read.cc` | lock-free SuperVersion point reads, engine MultiGet dispatch, lock-free iterators, snapshots, read sampling, stats, and state inspection |
 | `engine/database_write.cc` | writer entry, backpressure, unlocked WAL rotation, commit, and forced flush entry |
 | `engine/database_background.cc` | dual Flush/Compaction scheduling, manual range compaction, reclamation, shutdown, and sticky failure |
+| `engine/read_worker_pool.cc` | bounded lazily-started worker pool for parallel engine MultiGet fan-out |
 | `engine/super_version.cc` | per-thread cached SuperVersion slots and deterministic idle-slot reclamation |
 
 Within those flows, obsolete-file reclamation separates retention (`KeepFile`),
@@ -341,12 +342,12 @@ Three internal state owners make cross-field invariants explicit:
   and read-pin retention. File creation, WAL close policy, scheduling, and
   `VersionEdit` installation remain `DatabaseEngine` responsibilities.
 - `SuperVersionCache` publishes immutable `{mutable, immutables, version}`
-  snapshots to per-thread cache-line-aligned TLS slots so steady-state `Get` and
-  `MultiGet` execute with zero global mutex acquisitions, while `FileMetadata`
-  tracks `allowed_seeks` atomically and acquires `mutex_` only on budget
-  depletion. Publishing a new `SuperVersion`, closing, or destroying the engine
-  sweeps idle TLS slots deterministically so retired memtables and SSTables are
-  reclaimed promptly.
+  snapshots to per-thread cache-line-aligned TLS slots so steady-state `Get`,
+  `MultiGet`, `NewIterator`, and `RecordReadSample` execute with zero global
+  mutex acquisitions, while `FileMetadata` tracks `allowed_seeks` atomically
+  and acquires `mutex_` only on budget depletion. Publishing a new
+  `SuperVersion`, closing, or destroying the engine sweeps idle TLS slots
+  deterministically so retired memtables and SSTables are reclaimed promptly.
 
 Default background maintenance uses two dedicated `SerialExecutor` lanes—one for
 FIFO immutable flushes and one for compactions—so flushes complete and unblock
@@ -414,6 +415,7 @@ include/modern_leveldb/
   block_cache.h
   clock.h
   database_state_snapshot.h
+  database_stats.h
   db.h
   file_system.h
   iterator.h

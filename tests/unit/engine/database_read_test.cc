@@ -719,5 +719,87 @@ TEST_F(DatabaseSeekTest, EngineMultiGetHandlesEmptyImplicitSnapshotSeekChargingA
     file_system_.SetOperationHook({});
 }
 
+TEST_F(DatabaseTest, LockFreeIteratorsBoundedScansAndEngineStatsTrackMaintenanceActivity) {
+    DatabaseEngineOptions opts = options_;
+    opts.executor = nullptr;
+    opts.max_manifest_file_size = 1;  // Exercise manifest_rotations counter.
+    opts.max_write_buffer_number = 2;
+    auto opened = DatabaseEngine::Open(opts, directory_ / "stats-and-iterators");
+    ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+    auto database = std::move(*opened);
+
+    // 1. Flush + MANIFEST rotation + rewrite compaction + obsolete file cleanup.
+    for (int i = 0; i < 6; ++i) {
+        ASSERT_TRUE(Put(*database, "k" + std::to_string(i), std::string(120, 'v')).has_value());
+        Fill(*database, "p" + std::to_string(i));
+        ASSERT_TRUE(database->FlushMemTable().has_value());
+    }
+    ASSERT_TRUE(database->WaitForBackgroundWork().has_value());
+
+    // 2. Manual CompactRange over the whole database.
+    ASSERT_TRUE(Put(*database, "zzz", "lone").has_value());
+    ASSERT_TRUE(database->FlushMemTable().has_value());
+    ASSERT_TRUE(database->CompactRange(std::nullopt, std::nullopt).has_value());
+
+    // 3. MultiGet counters (empty batch is a no-op; non-empty batch records call + keys).
+    EXPECT_TRUE(database->MultiGet({}, {}, 2).empty());
+    const std::vector<ByteView> query{AsBytes("k0"), AsBytes("k1"), AsBytes("zzz")};
+    const auto batch = database->MultiGet(query, {}, 2);
+    ASSERT_EQ(batch.size(), 3U);
+
+    // 4. Bounded iterator via lock-free NewIterator + concurrent iterator creation, scanning,
+    //    and read sampling while writes & flushes run (exercises lock-free SuperVersionGuard,
+    //    atomic seed_, and lock-free RecordReadSample).
+    {
+        const auto iter = database->NewIterator({}, AsBytes("k1"), AsBytes("k4"));
+        std::vector<std::string> seen;
+        ASSERT_TRUE(iter->SeekToFirst().has_value());
+        while (iter->valid()) {
+            seen.emplace_back(AsStringView(iter->key()));
+            ASSERT_TRUE(iter->Next().has_value());
+        }
+        EXPECT_EQ(seen, (std::vector<std::string>{"k1", "k2", "k3"}));
+    }
+
+    std::atomic<bool> stop{false};
+    std::atomic<bool> scanner_failed{false};
+    std::vector<std::jthread> scanners;
+    for (int t = 0; t < 4; ++t) {
+        scanners.emplace_back([&] {
+            while (!stop.load(std::memory_order_acquire)) {
+                const auto iter = database->NewIterator();
+                if (!iter->SeekToFirst().has_value()) {
+                    scanner_failed.store(true, std::memory_order_release);
+                    return;
+                }
+                while (iter->valid()) {
+                    if (!iter->Next().has_value()) {
+                        scanner_failed.store(true, std::memory_order_release);
+                        return;
+                    }
+                }
+            }
+        });
+    }
+    for (int w = 0; w < 4; ++w) {
+        ASSERT_TRUE(Put(*database, "u" + std::to_string(w), "val").has_value());
+        ASSERT_TRUE(database->FlushMemTable().has_value());
+    }
+    stop.store(true, std::memory_order_release);
+    scanners.clear();
+    EXPECT_FALSE(scanner_failed.load(std::memory_order_acquire));
+
+    const DatabaseEngineStats stats = database->GetStats();
+    EXPECT_GE(stats.flushes_completed, 11U);
+    EXPECT_GT(stats.flush_bytes_written, 0U);
+    EXPECT_GE(stats.compactions_completed, 1U);
+    EXPECT_GT(stats.compaction_bytes_read, 0U);
+    EXPECT_GT(stats.compaction_bytes_written, 0U);
+    EXPECT_GT(stats.manifest_rotations, 0U);
+    EXPECT_EQ(stats.multiget_calls, 1U);
+    EXPECT_EQ(stats.multiget_keys, 3U);
+    EXPECT_GT(stats.obsolete_files_removed, 0U);
+}
+
 }  // namespace database_test
 }  // namespace modern_leveldb

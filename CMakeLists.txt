@@ -95,6 +95,7 @@ set(
     src/engine/flush.cc
     src/engine/iterators.cc
     src/engine/lookup.cc
+    src/engine/read_worker_pool.cc
     src/engine/recovery.cc
     src/engine/seek_statistics.cc
     src/engine/snapshot_registry.cc

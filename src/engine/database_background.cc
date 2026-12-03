@@ -375,8 +375,10 @@ void DatabaseEngine::FlushImmutable(std::unique_lock<std::mutex>& lock) {
     edit.SetLogNumber(next_log_number);
     edit.SetPrevLogNumber(0);
     bool deeper_level = false;
+    std::uint64_t flush_bytes = 0;
     if (built->has_value()) {
         FileMetadata file = std::move(*built).value();
+        flush_bytes = file.file_size;
         std::uint32_t level = 0;
         // Place flushed tables into Level 0 while any compaction is active so
         // concurrent L1+ compaction outputs cannot overlap a flush placement.
@@ -423,6 +425,7 @@ void DatabaseEngine::FlushImmutable(std::unique_lock<std::mutex>& lock) {
         return;
     }
     pending_outputs_.erase(number);
+    stats_.RecordFlush(flush_bytes);
     write_buffers_.PopOldestImmutable();
     seek_statistics_.Retain(*versions_->current());
     InstallSuperVersion(std::move(next_sv));
@@ -513,8 +516,19 @@ void DatabaseEngine::RewriteCompaction(const Compaction& compaction,
         RecordStickyError(edit.error());
         return;
     }
+    std::uint64_t bytes_read = 0;
+    for (const auto& level_inputs : compaction.inputs) {
+        for (const Version::File& file : level_inputs) {
+            bytes_read += file->file_size;
+        }
+    }
+    std::uint64_t bytes_written = 0;
+    for (const NewFile& added : edit->new_files()) {
+        bytes_written += added.file.file_size;
+    }
     auto next_sv = AllocateSuperVersion();
-    FinishCompaction(versions_->LogAndApply(std::move(*edit), lock), std::move(next_sv));
+    FinishCompaction(versions_->LogAndApply(std::move(*edit), lock), std::move(next_sv),
+                     bytes_read, bytes_written, /*trivial=*/false);
 }
 
 void DatabaseEngine::InstallTrivialCompaction(const Compaction& compaction,
@@ -523,14 +537,22 @@ void DatabaseEngine::InstallTrivialCompaction(const Compaction& compaction,
     // The file is valid at the next level, which nothing there overlaps.
     static_cast<void>(edit.AddFile(compaction.level + 1, *compaction.inputs[0].front()));
     auto next_sv = AllocateSuperVersion();
-    FinishCompaction(versions_->LogAndApply(std::move(edit), lock), std::move(next_sv));
+    FinishCompaction(versions_->LogAndApply(std::move(edit), lock), std::move(next_sv), 0, 0,
+                     /*trivial=*/true);
 }
 
 void DatabaseEngine::FinishCompaction(const Status& applied,
-                                      std::unique_ptr<SuperVersion> next_sv) noexcept {
+                                      std::unique_ptr<SuperVersion> next_sv,
+                                      std::uint64_t bytes_read, std::uint64_t bytes_written,
+                                      bool trivial) noexcept {
     if (!applied.has_value()) {
         RecordStickyError(applied.error());
         return;
+    }
+    if (trivial) {
+        stats_.RecordTrivialCompaction();
+    } else {
+        stats_.RecordRewriteCompaction(bytes_read, bytes_written);
     }
     seek_statistics_.Retain(*versions_->current());
     InstallSuperVersion(std::move(next_sv));
@@ -556,14 +578,19 @@ void DatabaseEngine::RemoveObsoleteFiles(std::unique_lock<std::mutex>& lock) {
     }
     const std::vector<std::filesystem::path> obsolete = CollectObsoleteFiles(*children);
     lock.unlock();
+    std::uint64_t removed = 0;
     try {
         for (const std::filesystem::path& path : obsolete) {
-            static_cast<void>(file_system_.get()->RemoveFile(path));
+            if (file_system_.get()->RemoveFile(path).has_value()) {
+                ++removed;
+            }
         }
     } catch (...) {
+        stats_.RecordObsoleteFilesRemoved(removed);
         lock.lock();
         throw;
     }
+    stats_.RecordObsoleteFilesRemoved(removed);
     lock.lock();
 }
 

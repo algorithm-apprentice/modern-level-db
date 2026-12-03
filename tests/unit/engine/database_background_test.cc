@@ -1049,6 +1049,7 @@ TEST_F(DatabaseTest, CompactRangeHandlesBoundedRangesLevelSixChunkingAndErrors) 
     EXPECT_EQ(Get(*database, "d"), "<none>");
     EXPECT_EQ(Get(*database, "g"), "g");
     EXPECT_EQ(Get(*database, "j"), "j");
+    EXPECT_GE(database->GetStats().compaction_trivial_moves, 1U);
 
     // PickRangeCompaction rejects level + 1 >= NumLevels and respects target_file_size chunking.
     const InternalKeyComparator internal_cmp(BytewiseComparator());
@@ -1697,6 +1698,18 @@ TEST_F(DatabaseTest, QueuesMoreThanFourImmutablesThroughSuperVersionOverflowPath
     EXPECT_EQ(Get(*database, "shared"), "gen-5");
     for (int gen = 1; gen <= 5; ++gen) {
         EXPECT_EQ(Get(*database, "k" + std::to_string(gen)), "v" + std::to_string(gen));
+    }
+    // Lock-free NewIterator also observes all 5 overflow immutables via immutable_owners().
+    {
+        const auto iter = database->NewIterator({}, AsBytes("k1"), AsBytes("k6"));
+        ASSERT_TRUE(iter->SeekToFirst().has_value());
+        std::vector<std::string> seen;
+        while (iter->valid()) {
+            seen.push_back(std::string(AsStringView(iter->key())) + "=" +
+                           std::string(AsStringView(iter->value())));
+            ASSERT_TRUE(iter->Next().has_value());
+        }
+        EXPECT_EQ(seen, (std::vector<std::string>{"k1=v1", "k2=v2", "k3=v3", "k4=v4", "k5=v5"}));
     }
 
     // Drain all 5 flushes and verify values persist.

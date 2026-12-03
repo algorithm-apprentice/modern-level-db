@@ -548,5 +548,118 @@ TEST(DbIteratorSamplingTest, SamplesALargeEntryOncePerPeriod) {
     EXPECT_EQ(sampler.periods(), 7);
 }
 
+TEST_F(DbIteratorTest, EnforcesInclusiveLowerAndExclusiveUpperBoundsAcrossAllMoves) {
+    const std::vector<ScriptedEntry> entries{
+        Put("a", 2, "a2"),    Put("a", 1, "a1"),   Put("b", 3, "b3"), Delete("c", 4),
+        Put("c", 2, "c2"),    Put("d", 5, "d5"),   Put("e", 6, "e6"), Put("f", 7, "f7"),
+    };
+    const auto make_bounded = [&](std::optional<std::string> lower,
+                                  std::optional<std::string> upper,
+                                  const std::shared_ptr<MoveScript>& script = nullptr) {
+        std::optional<std::vector<std::byte>> lo;
+        std::optional<std::vector<std::byte>> hi;
+        if (lower.has_value()) {
+            lo = Bytes(*lower);
+        }
+        if (upper.has_value()) {
+            hi = Bytes(*upper);
+        }
+        auto internal = script != nullptr
+                            ? std::make_unique<ScriptedIterator>(comparator_, entries, script)
+                            : std::make_unique<ScriptedIterator>(comparator_, entries);
+        return std::make_unique<DbIterator>(std::move(internal), BytewiseComparator(), 10,
+                                            ReadSampling{}, std::move(lo), std::move(hi));
+    };
+
+    // Bounded [b, f): sees b, d, e (c is deleted; a < b; f >= f).
+    {
+        const auto it = make_bounded("b", "f");
+        EXPECT_EQ(ScanForward(*it), (std::vector<std::string>{"b=b3", "d=d5", "e=e6"}));
+        EXPECT_EQ(ScanBackward(*it), (std::vector<std::string>{"b=b3", "d=d5", "e=e6"}));
+
+        // Seek below lower bound clamps to lower bound; seek at/past upper bound is invalid.
+        EXPECT_EQ(After(it->Seek(AsBytes("a")), *it), "b=b3");
+        EXPECT_EQ(After(it->Prev(), *it), "<end>");
+        EXPECT_EQ(After(it->Seek(AsBytes("f")), *it), "<end>");
+        EXPECT_EQ(After(it->Seek(AsBytes("z")), *it), "<end>");
+
+        // Direction flips at lower and upper boundaries.
+        EXPECT_EQ(After(it->SeekToLast(), *it), "e=e6");
+        EXPECT_EQ(After(it->Prev(), *it), "d=d5");
+        EXPECT_EQ(After(it->Prev(), *it), "b=b3");
+        EXPECT_EQ(After(it->Next(), *it), "d=d5");
+        EXPECT_EQ(After(it->Next(), *it), "e=e6");
+        EXPECT_EQ(After(it->Next(), *it), "<end>");
+    }
+
+    // Lower bound only (no upper bound) includes every key >= lower.
+    {
+        const auto it = make_bounded("d", std::nullopt);
+        EXPECT_EQ(ScanForward(*it), (std::vector<std::string>{"d=d5", "e=e6", "f=f7"}));
+        EXPECT_EQ(ScanBackward(*it), (std::vector<std::string>{"d=d5", "e=e6", "f=f7"}));
+    }
+
+    // Upper bound strictly above all keys exercises SeekToLast fallback when Seek(upper) hits EOF.
+    {
+        const auto it = make_bounded(std::nullopt, "z");
+        EXPECT_EQ(After(it->SeekToLast(), *it), "f=f7");
+        EXPECT_EQ(ScanForward(*it),
+                  (std::vector<std::string>{"a=a2", "b=b3", "d=d5", "e=e6", "f=f7"}));
+    }
+
+    // Empty and inverted bounds [d, d) and [e, b) yield empty results on every seek.
+    for (const auto& [lo, hi] :
+         std::vector<std::pair<std::string, std::string>>{{"d", "d"}, {"e", "b"}}) {
+        const auto it = make_bounded(lo, hi);
+        EXPECT_EQ(After(it->SeekToFirst(), *it), "<end>");
+        EXPECT_EQ(After(it->SeekToLast(), *it), "<end>");
+        EXPECT_EQ(After(it->Seek(AsBytes("c")), *it), "<end>");
+    }
+
+    // Engaged empty ByteView{} bounds ("") vs std::nullopt.
+    {
+        std::vector<ScriptedEntry> with_empty{
+            Put("", 1, "empty"), Put("a", 2, "a2"), Put("b", 3, "b3"),
+        };
+        auto empty_upper = std::make_unique<DbIterator>(
+            std::make_unique<ScriptedIterator>(comparator_, with_empty), BytewiseComparator(), 10,
+            ReadSampling{}, std::nullopt, std::vector<std::byte>{});
+        EXPECT_TRUE(ScanForward(*empty_upper).empty());
+        EXPECT_TRUE(ScanBackward(*empty_upper).empty());
+
+        auto empty_lower = std::make_unique<DbIterator>(
+            std::make_unique<ScriptedIterator>(comparator_, with_empty), BytewiseComparator(), 10,
+            ReadSampling{}, std::vector<std::byte>{}, Bytes("b"));
+        EXPECT_EQ(ScanForward(*empty_lower), (std::vector<std::string>{"=empty", "a=a2"}));
+        EXPECT_EQ(ScanBackward(*empty_lower), (std::vector<std::string>{"=empty", "a=a2"}));
+    }
+
+    // Custom ReverseComparator honors [lower, upper) in reverse key order (e >= d > b > a).
+    {
+        const ReverseComparator reverse;
+        const InternalKeyComparator rev_comparator(reverse);
+        std::vector<ScriptedEntry> rev_entries{
+            Put("e", 5, "e5"), Put("d", 4, "d4"), Put("c", 3, "c3"), Put("b", 2, "b2"),
+            Put("a", 1, "a1"),
+        };
+        DbIterator rev_it(std::make_unique<ScriptedIterator>(rev_comparator, rev_entries), reverse,
+                          10, ReadSampling{}, Bytes("d"), Bytes("b"));
+        EXPECT_EQ(ScanForward(rev_it), (std::vector<std::string>{"d=d4", "c=c3"}));
+        EXPECT_EQ(ScanBackward(rev_it), (std::vector<std::string>{"d=d4", "c=c3"}));
+        EXPECT_EQ(After(rev_it.Seek(AsBytes("e")), rev_it), "d=d4");
+        EXPECT_EQ(After(rev_it.Seek(AsBytes("b")), rev_it), "<end>");
+    }
+
+    // Error propagation during SeekToLast with upper bound (both Seek failure and Prev failure).
+    for (int fail_step : {1, 2}) {
+        const auto script = std::make_shared<MoveScript>();
+        script->fail_at = fail_step;
+        const auto it = make_bounded("b", "f", script);
+        const Status moved = it->SeekToLast();
+        ASSERT_FALSE(moved.has_value());
+        EXPECT_FALSE(it->valid());
+    }
+}
+
 }  // namespace
 }  // namespace modern_leveldb

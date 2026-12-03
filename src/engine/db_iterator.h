@@ -40,9 +40,13 @@ public:
     // the first such entry, and samples the entry once for each period that the
     // count passes.
     DbIterator(std::unique_ptr<InternalIterator> internal, const Comparator& user_comparator,
-               SequenceNumber sequence, ReadSampling sampling = {}) noexcept;
+               SequenceNumber sequence, ReadSampling sampling = {},
+               std::optional<std::vector<std::byte>> lower_bound = std::nullopt,
+               std::optional<std::vector<std::byte>> upper_bound = std::nullopt) noexcept;
     DbIterator(std::unique_ptr<InternalIterator> internal, const Comparator&& user_comparator,
-               SequenceNumber sequence, ReadSampling sampling = {}) = delete;
+               SequenceNumber sequence, ReadSampling sampling = {},
+               std::optional<std::vector<std::byte>> lower_bound = std::nullopt,
+               std::optional<std::vector<std::byte>> upper_bound = std::nullopt) = delete;
 
     DbIterator(const DbIterator&) = delete;
     DbIterator& operator=(const DbIterator&) = delete;
@@ -63,6 +67,8 @@ public:
     [[nodiscard]] Status Prev();
 
 private:
+    [[nodiscard]] bool BeforeLower(ByteView user_key) const noexcept;
+    [[nodiscard]] bool AtOrPastUpper(ByteView user_key) const noexcept;
     [[nodiscard]] Status AdvanceForNext();
     [[nodiscard]] Result<bool> PositionBeforeCurrentUser();
     [[nodiscard]] bool ConsiderNextEntry(const InternalKeyView& entry, bool& skipping);
@@ -83,8 +89,11 @@ private:
     // only invisible entries between them, or past the beginning.
     bool forward_ = true;
     bool valid_ = false;
+    bool empty_range_ = false;
     std::string saved_key_;
     std::vector<std::byte> saved_value_;
+    std::optional<std::vector<std::byte>> lower_bound_;
+    std::optional<std::vector<std::byte>> upper_bound_;
     ReadSampling sampling_;
     // The bytes to read before the next sample, once the first entry drew it.
     std::optional<std::uint64_t> bytes_until_sample_;

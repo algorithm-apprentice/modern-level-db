@@ -119,6 +119,9 @@ public:
     }
     [[nodiscard]] std::uint64_t log_number() const noexcept { return log_number_; }
     [[nodiscard]] std::uint64_t prev_log_number() const noexcept { return prev_log_number_; }
+    [[nodiscard]] std::uint64_t manifest_rotations() const noexcept {
+        return manifest_rotations_.load(std::memory_order_relaxed);
+    }
 
     // Records the edit in the MANIFEST and makes the version it produces current.
     // Returns InvalidArgument, writing nothing, once allocation has passed
@@ -189,6 +192,7 @@ private:
     std::uint64_t manifest_file_number_ = 1;
     std::uint64_t manifest_file_size_ = 0;
     std::uint64_t max_manifest_file_size_ = DefaultMaxManifestFileSize;
+    std::atomic<std::uint64_t> manifest_rotations_{0};
     std::uint64_t next_file_number_ = 2;
     std::atomic<SequenceNumber> last_sequence_{0};
     std::uint64_t log_number_ = 0;

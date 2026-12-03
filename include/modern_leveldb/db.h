@@ -11,6 +11,7 @@
 #include "modern_leveldb/base/bytes.h"
 #include "modern_leveldb/base/result.h"
 #include "modern_leveldb/database_state_snapshot.h"
+#include "modern_leveldb/database_stats.h"
 #include "modern_leveldb/iterator.h"
 #include "modern_leveldb/options.h"
 #include "modern_leveldb/snapshot.h"
@@ -75,6 +76,9 @@ public:
     // Copies topology/maintenance state without I/O or waiting for background work.
     // This observation is not a visibility pin and cannot be passed to ReadOptions.
     [[nodiscard]] Result<DatabaseStateSnapshot> GetState();
+    // Captures cumulative maintenance, batch-read, and backpressure counters
+    // without locking or I/O.
+    [[nodiscard]] Result<DatabaseStats> GetStats();
     // Flushes the current mutable memtable to an SSTable and waits for completion.
     [[nodiscard]] Status Flush();
     // Compacts files overlapping [begin, end] (unbounded when omitted).

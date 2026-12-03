@@ -6,7 +6,6 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <expected>
 #include <filesystem>
 #include <functional>
@@ -16,14 +15,14 @@
 #include <set>
 #include <source_location>
 #include <span>
-#include <stop_token>
 #include <string_view>
-#include <thread>
 #include <vector>
 
 #include "base/result_internal.h"
 #include "engine/db_iterator.h"
 #include "engine/dependency.h"
+#include "engine/engine_stats.h"
+#include "engine/read_worker_pool.h"
 #include "engine/seek_statistics.h"
 #include "engine/snapshot_registry.h"
 #include "engine/super_version.h"
@@ -97,7 +96,7 @@ struct DatabaseEngineOptions {
 struct DatabaseEngineReadOptions {
     // The sequence of a GetSnapshot registration that is not yet released;
     // without one, reads see the last sequence.
-    std::optional<SequenceNumber> snapshot;
+    std::optional<SequenceNumber> snapshot{};
     bool fill_cache = true;
 };
 
@@ -176,7 +175,9 @@ public:
     // Returns an iterator that must be destroyed before the database, since its
     // samples of what it reads charge the database's seek budgets.
     [[nodiscard]] std::unique_ptr<DbIterator> NewIterator(
-        const DatabaseEngineReadOptions& options = {});
+        const DatabaseEngineReadOptions& options = {},
+        std::optional<ByteView> lower_bound = std::nullopt,
+        std::optional<ByteView> upper_bound = std::nullopt);
 
     // Registers the last sequence and keeps what it reads until the registration
     // is released. Each call returns a distinct registration.
@@ -185,6 +186,10 @@ public:
 
     // Returns an owning snapshot of the current topology and maintenance state.
     [[nodiscard]] Result<DatabaseEngineState> GetState();
+
+    // Returns cumulative maintenance, batch-read, and backpressure counters
+    // without locking or I/O.
+    [[nodiscard]] DatabaseEngineStats GetStats() const noexcept;
 
     // Switches to a new memtable, even an empty one, and waits until the old one
     // is flushed. Returns the sticky error if there is one.
@@ -265,9 +270,11 @@ private:
     [[nodiscard]] CompactionHooks MakeCompactionHooks(std::vector<std::uint64_t>& outputs);
     void RewriteCompaction(const Compaction& compaction, std::unique_lock<std::mutex>& lock,
                            std::vector<std::uint64_t>& outputs);
-    // Records the error of applying a compaction's edit, or installs the new
-    // SuperVersion and forgets the seek budgets the new version no longer needs.
-    void FinishCompaction(const Status& applied, std::unique_ptr<SuperVersion> next_sv) noexcept;
+    // Records the error of applying a compaction's edit, or updates compaction
+    // stats, installs the new SuperVersion, and forgets obsolete seek budgets.
+    void FinishCompaction(const Status& applied, std::unique_ptr<SuperVersion> next_sv,
+                          std::uint64_t bytes_read, std::uint64_t bytes_written,
+                          bool trivial) noexcept;
     void RecordReadSample(ByteView internal_key);
     void RemoveObsoleteFiles(std::unique_lock<std::mutex>& lock);
     // Selects and evicts obsolete tables from a directory listing with mutex_ held.
@@ -299,8 +306,9 @@ private:
     SnapshotRegistry snapshots_;
     std::set<std::uint64_t> pending_outputs_;
     SeekStatistics seek_statistics_;
-    // The last seed of an iterator's read sampling.
-    std::uint32_t seed_ = 0;
+    EngineStats stats_;
+    // The last seed of an iterator's read sampling (updated lock-free by NewIterator).
+    std::atomic<std::uint32_t> seed_{0};
     TerminalError sticky_error_;
     bool flush_scheduled_ = false;
     bool compaction_scheduled_ = false;
@@ -314,29 +322,6 @@ private:
     // Mirror state that a compaction checks without the mutex.
     std::atomic<bool> closing_ = false;
     std::atomic<bool> stop_compaction_ = false;
-
-    // Lazy, bounded DB-wide worker pool shared across concurrent MultiGet calls.
-    class ReadWorkerPool final {
-    public:
-        static constexpr std::size_t MaxWorkers = 15;
-
-        ReadWorkerPool() = default;
-        ReadWorkerPool(const ReadWorkerPool&) = delete;
-        ReadWorkerPool& operator=(const ReadWorkerPool&) = delete;
-        ~ReadWorkerPool();
-
-        void EnsureWorkers(std::size_t desired);
-        void Submit(std::function<void()> task);
-
-    private:
-        void Run(std::stop_token stop_token);
-
-        std::mutex mutex_;
-        std::condition_variable_any available_;
-        std::deque<std::function<void()>> queue_;
-        std::vector<std::jthread> workers_;
-        bool stopping_ = false;
-    };
 
     // Destroyed first, so that workers stop before anything that their tasks use.
     ReadWorkerPool read_pool_;

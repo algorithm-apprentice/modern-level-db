@@ -19,6 +19,7 @@ exceptions.
 | `NewIterator` | Creates an initially invalid bidirectional iterator |
 | `GetSnapshot` | Returns an RAII visibility pin |
 | `GetState` | Returns an owning, no-I/O snapshot of LSM and maintenance state |
+| `GetStats` | Returns cumulative, lock-free maintenance, batch-read, and write-backpressure counters |
 | `Flush` | Forces the active memtable to flush to an immutable SSTable |
 | `CompactRange` | Runs bounded manual compaction across overlapping levels for `[begin, end]` |
 | `Close` | Explicitly closes the WAL, drains background maintenance, and surfaces any close or latched sticky error; the directory lock is released once all live child handles are destroyed |
@@ -200,9 +201,16 @@ in that ADR.
 
 ## Read and write options
 
-`ReadOptions` selects an optional live snapshot and whether newly read blocks
-may enter the block cache. Existing cache hits, the table cache, and the OS
-cache remain available when `fill_cache=false`.
+`ReadOptions` selects an optional live snapshot, whether newly read blocks
+may enter the block cache, and optional half-open iterator bounds
+`[iterate_lower_bound, iterate_upper_bound)` (inclusive lower bound, exclusive
+upper bound). Existing cache hits, the table cache, and the OS cache remain
+available when `fill_cache=false`. `Database::NewIterator` copies any supplied
+bounds into owned iterator storage (so caller bound buffers need only outlive
+the `NewIterator` call), prunes non-overlapping L0 and L1+ SSTables before
+building child iterators, and treats `lower >= upper` as an empty range. Bounds
+are ignored by `Get` and `MultiGet`. See
+[ADR-0096](../adr/0096-lockfree-iterators-range-bounds-and-runtime-stats.md).
 
 `WriteOptions::sync=true` flushes the committed WAL contents before the write
 is acknowledged. It does not turn the whole database into a transaction and

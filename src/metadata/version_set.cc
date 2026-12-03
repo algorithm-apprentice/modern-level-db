@@ -531,6 +531,9 @@ void VersionSet::PublishPreparedEdit(std::unique_ptr<CompactPointers>& compact_p
         retired_manifest = std::move(manifest_);
         manifest_ = std::move(written_manifest.created);
         manifest_file_number_ = written_manifest.manifest_number;
+        if (retired_manifest != nullptr) {
+            manifest_rotations_.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     manifest_file_size_ = written_manifest.file_size;
     log_number_ = log_number;

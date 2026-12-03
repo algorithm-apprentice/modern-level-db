@@ -41,6 +41,23 @@ DatabaseStateSnapshot PublicState(DatabaseEngineState state) {
     return result;
 }
 
+DatabaseStats PublicStats(const DatabaseEngineStats& stats) noexcept {
+    return {
+        .flushes_completed = stats.flushes_completed,
+        .flush_bytes_written = stats.flush_bytes_written,
+        .compactions_completed = stats.compactions_completed,
+        .compaction_trivial_moves = stats.compaction_trivial_moves,
+        .compaction_bytes_read = stats.compaction_bytes_read,
+        .compaction_bytes_written = stats.compaction_bytes_written,
+        .manifest_rotations = stats.manifest_rotations,
+        .write_delays = stats.write_delays,
+        .write_stalls = stats.write_stalls,
+        .multiget_calls = stats.multiget_calls,
+        .multiget_keys = stats.multiget_keys,
+        .obsolete_files_removed = stats.obsolete_files_removed,
+    };
+}
+
 Error MovedFromDatabase(std::string_view operation) {
     return Error::InvalidArgument(std::string(operation) + " used a moved-from database");
 }
@@ -276,12 +293,13 @@ Result<Iterator> Database::NewIterator(const ReadOptions& options) {
     }
     std::shared_ptr<detail::SnapshotRegistration> snapshot =
         options.snapshot != nullptr ? options.snapshot->registration_ : nullptr;
-    const Result<DatabaseEngineReadOptions> prepared =
+    Result<DatabaseEngineReadOptions> prepared =
         PrepareReadOptions(*state, options.snapshot != nullptr, snapshot.get(), options.fill_cache);
     if (!prepared.has_value()) {
         return std::unexpected(prepared.error());
     }
-    std::unique_ptr<DbIterator> iterator = state->engine().NewIterator(*prepared);
+    std::unique_ptr<DbIterator> iterator = state->engine().NewIterator(
+        *prepared, options.iterate_lower_bound, options.iterate_upper_bound);
     auto impl = std::make_unique<Iterator::Impl>(state, std::move(snapshot), std::move(iterator));
     return Iterator(std::move(impl));
 }
@@ -302,6 +320,14 @@ Result<DatabaseStateSnapshot> Database::GetState() {
     }
     return state->engine().GetState().transform(
         [](DatabaseEngineState captured) { return PublicState(std::move(captured)); });
+}
+
+Result<DatabaseStats> Database::GetStats() {
+    detail::DatabaseState* const state = state_.get();
+    if (state == nullptr) {
+        return std::unexpected(MovedFromDatabase("GetStats"));
+    }
+    return PublicStats(state->engine().GetStats());
 }
 
 Status Database::Flush() {
