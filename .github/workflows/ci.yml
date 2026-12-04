@@ -87,7 +87,13 @@ jobs:
 
       - name: Run tests
         if: env.RUN_FULL_CI == 'true'
-        run: ctest --test-dir build --output-on-failure --no-tests=error --parallel 4
+        shell: bash
+        run: |
+          if [ "${{ matrix.build_type }}" = "Debug" ]; then
+            ctest --test-dir build -L unit --output-on-failure --no-tests=error --parallel 4
+          else
+            ctest --test-dir build --output-on-failure --no-tests=error --parallel 4
+          fi
 
   crc32c-portable:
     name: ${{ github.event_name == 'push' && 'push / crc32c-portable' || 'crc32c-portable' }}

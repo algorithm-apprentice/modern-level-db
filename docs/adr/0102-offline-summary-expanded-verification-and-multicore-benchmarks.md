@@ -65,15 +65,24 @@ three operational, verification, and measurement gaps remained:
      scaling, concurrent `MultiGet`, present vs missing prefix-pruned scans,
      and mixed RW + parallel subcompactions with full read verification and
      structured JSON output, plus CTest `benchmark.multicore_smoke`.
-4. **CI execution efficiency and macOS queue de-congestion**:
+4. **CI execution efficiency, redundancy elimination, and macOS queue de-congestion**:
    - Add PR `concurrency` cancellation (`cancel-in-progress` on `pull_request`,
      never on `main`), replace hardcoded `--parallel 2` builds with full-core
-     `cmake --build --parallel`, enable `ctest --parallel 4` on non-timing
+     `cmake --build --parallel`, and enable `ctest --parallel 4` on non-timing
      suites (`unit`, `coverage`, `asan`, `tsan`, `compatibility`,
-     `windows-compatibility`), and run `tsan` on `ubuntu-24.04` with LLVM 19
-     `clang-19` (natively supporting 32-bit Linux ASLR entropy without
-     weakening host ASLR, refining [ADR-0041](0041-engine-hardening-gates.md)'s
-     older macOS workaround and relieving macOS runner queue starvation).
+     `windows-compatibility`).
+   - Run nested `cmake.*` packaging/consumer sub-builds in Release `unit` jobs
+     only (Debug `unit` runs `-L unit`), eliminating 3× redundant nested CMake
+     builds per PR while preserving full Debug and Release C++ test coverage on
+     Linux, macOS, and Windows.
+   - Run `tsan` on `ubuntu-24.04` with LLVM 19 `clang-19` (natively supporting
+     Linux ASLR without weakening host ASLR, refining
+     [ADR-0041](0041-engine-hardening-gates.md)'s macOS workaround), building
+     and testing `modern_leveldb_unit_tests`, `modern_leveldb_public_api_tests`,
+     and `modern_leveldb_model_tests` while excluding single-threaded
+     `alloc_hook`/`codec_unit`/`script`/`tool`/`cmake` targets (whose global
+     `operator new` overrides conflict with static Linux TSan runtime and do
+     not exercise concurrency).
 
 ## Consequences
 
