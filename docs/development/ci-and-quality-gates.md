@@ -3,10 +3,12 @@
 [Development guide](README.md)
 
 The primary workflow is `.github/workflows/ci.yml`. It runs for pull requests
-(including new commits pushed to an open pull request) and pushes to `main`.
+(including new commits pushed to an open pull request, with PR-level
+`concurrency` cancellation of superseded runs) and pushes to `main`.
 Pushes to other branches do not start a separate run, avoiding duplicate
-branch-push and pull-request CI. A first `changes` job validates routing and
-decides whether a change is documentation-only.
+branch-push and pull-request CI. A first `changes` job validates routing,
+documentation, and layer-DAG contracts and decides whether a change is
+documentation-only.
 
 ## Documentation-only routing
 
@@ -75,15 +77,15 @@ Full CI includes:
 
 | Gate | Purpose |
 |---|---|
-| Linux/macOS/Windows Debug and Release units | Core behavior, consumers, and CMake integration |
+| Linux/macOS/Windows Debug and Release units | Core C++ behavior and tools on all three OSes in Debug (`-L unit`) and Release, plus full consumer/packaging `cmake.*` sub-builds (`cmake.install_package`, etc.) in Release |
 | Portable CRC32C | Forced non-hardware checksum implementation |
 | Coverage | GCC line/branch report plus changed-code 100% gate |
 | Compatibility | Model, golden, differential, crash, and recovery evidence |
 | Windows compatibility | Native Debug/Release cross-open and process recovery |
-| ASan/UBSan and TSan | Memory/undefined/concurrency diagnostics |
-| Fuzz | Bounded codec/parser campaigns |
-| Ordinary benchmarks | Severe-regression gate on POSIX |
-| Windows benchmark | Copied/mapped diagnostic baseline with bound policy |
+| ASan/UBSan and TSan | Memory/undefined diagnostics (`asan`) and Linux `clang-19` concurrency race detection (`tsan` over unit, public-API, and model suites) |
+| Fuzz | Bounded codec/parser and stateful engine campaigns |
+| Ordinary benchmarks | Severe-regression gate on POSIX plus `benchmark.multicore_smoke` |
+| Windows benchmark | Copied/mapped diagnostic baseline with bound policy plus `benchmark.multicore_smoke` |
 | POSIX performance | Selected workload and profiling contracts |
 | Windows performance | Selected workloads, diagnostics, calibration, epochs, symbols, and owned collector cleanup |
 

@@ -43,6 +43,16 @@ binding. Metadata cannot select a weaker checker mode.
 | `windows-benchmarks`, copied | `build/windows-benchmarks/benchmarks/results-Release.json` | `benchmark_policy-Release.json` in the same directory | `results-Release.provenance.json` |
 | `windows-benchmarks`, mapped default | `build/windows-benchmarks/benchmarks/results-mapped-Release.json` | `benchmark_policy-mapped-Release.json` in the same directory | `results-mapped-Release.provenance.json` |
 
+## Multi-core scaling benchmark
+
+The `benchmarks` and `windows-benchmarks` presets also build
+`modern_leveldb_multicore_bench` and run `benchmark.multicore_smoke` via CTest
+([ADR-0102](../adr/0102-offline-summary-expanded-verification-and-multicore-benchmarks.md)).
+The executable measures aggregate throughput across configurable reader/writer
+thread counts (`--threads`, `--keys`, `--ops`, `--batch`, `--workloads`) for
+point `Get`, batched `MultiGet`, mixed read/write, and `PrefixBloom1`
+prefix-pruned scan workloads.
+
 ## Selected workloads
 
 POSIX:

@@ -78,23 +78,24 @@ Modern is not missing the basic LSM pipeline:
 |---|---|---|
 | Ordered binary keys and Put/Get/Delete | Yes | Yes |
 | Atomic Put/Delete batches | Yes | Yes, plus an explicitly exclusive batch path |
-| Ordered one-sequence batch reads | No public MultiGet | Bounded synchronous MultiGet with owning per-key results |
-| Snapshots and bidirectional iteration | Yes | Yes, with RAII child lifetimes |
-| WAL, MANIFEST, CURRENT, SSTable formats | Yes | Compatible core formats with golden/differential tests |
-| Bloom filters | Legacy block-range layout, configurable policy | Built-in Legacy and persisted full-table layouts; automatic full filtering for the built-in bytewise path |
+| Ordered one-sequence batch reads | No public MultiGet | Bounded synchronous `MultiGet` with SSTable/data-block coalescing and reusable worker pool |
+| Snapshots and bidirectional iteration | Yes | Yes, with RAII child lifetimes, lock-free `SuperVersion` setup, `[lower, upper)` bounds, and `prefix_same_as_start` pruning |
+| WAL, MANIFEST, CURRENT, SSTable formats | Yes | Compatible core formats with golden/differential tests and 64 MiB MANIFEST rotation |
+| Bloom filters | Legacy block-range layout, configurable policy | Built-in Legacy, persisted full-table (`FullTable`), and `PrefixBloom1` prefix layouts; automatic full filtering for the built-in bytewise path |
 | None/Snappy block compression | Yes | Yes |
 | Zstd block compression | Yes | Yes |
-| Leveled and seek-triggered compaction | Yes | Yes |
-| Concurrent API callers and grouped writes | Yes | Yes |
-| Table/block caches and native mapped reads | Yes | Yes on admitted POSIX and Windows backends, with an explicit copied-read option |
+| Leveled and seek-triggered compaction | Yes | Yes, plus dual Flush/Compaction channels, optional dynamic level bytes, parallel subcompactions, and clock-driven background rate limiting |
+| Concurrent API callers and grouped writes | Yes | Yes, with bounded FIFO immutable memtable queues (`max_write_buffer_number`) |
+| Table/block caches and native mapped reads | Yes | Yes on admitted POSIX and Windows backends, with copied-read control and optional `cache_index_and_filter_blocks` |
 | Block-cache replacement | Sharded LRU | Automatic remains LRU; explicit CLOCK is available through the checked options factory |
 | Point-read table-reader reuse | Shared table-cache lookup | Same baseline, with optional bounded weak hints that default off |
-| Public state/properties | Formatted string `GetProperty` | Typed owning `DatabaseStateSnapshot`; no arbitrary property strings |
-| Storage-file diagnostics | `DumpFile` and `leveldbutil dump` | Versioned `modern_leveldb_tool dump` for WAL, MANIFEST, and SSTable files |
-| Approximate disk usage by key range | `GetApproximateSizes` | Not exposed |
-| Manual range compaction | `CompactRange` | Not implemented as a public/manual operation |
-| Destroy and lossy repair helpers | `DestroyDB`, `RepairDB` | Not exposed |
-| Public environment/cache/filter extension objects | Yes | Separate filesystem/clock/executor interfaces, a shared opaque block cache, and built-in Bloom configuration |
+| Public state/properties | Formatted string `GetProperty` | Typed owning `DatabaseStateSnapshot` (`GetState`) and lock-free cumulative `DatabaseStats` (`GetStats`); no arbitrary property strings |
+| Storage-file diagnostics | `DumpFile` and `leveldbutil dump` | Versioned `modern_leveldb_tool dump` for WAL/MANIFEST/SSTable files and `summary` for closed database directories |
+| Explicit lifecycle and manual flush | Destructor close; no public Flush | Explicit `Database::Close()` (surfaces WAL/sticky errors) and `Database::Flush()` |
+| Approximate disk usage by key range | `GetApproximateSizes` | Lock-free `Database::GetApproximateSizes` (`Table::ApproximateOffsetOf`) |
+| Manual range compaction | `CompactRange` | `Database::CompactRange(begin, end)` |
+| Destroy and lossy repair helpers | `DestroyDB`, `RepairDB` | Exclusive-locked `DestroyDatabase` and streaming offline `RepairDatabase` with `lost/` archival |
+| Public environment/cache/filter extension objects | Yes | Separate filesystem/clock/executor interfaces, a shared opaque block cache, `PrefixExtractor`, and built-in Bloom configuration |
 
 Read-path and write-path baseline parity are recorded as complete in
 [ADR-0053](../adr/0053-leveldb-read-path-parity.md) and
@@ -137,21 +138,25 @@ as new features: they are already implemented.
 
 For this project's educational purpose, a useful extension should make a
 hidden invariant or transition observable without making the engine much
-harder to understand.
+harder to understand. The operational boundaries below were added sequentially
+under dedicated ADRs rather than copied wholesale as an unchecked checklist:
 
-| Priority | Proposal | Knowledge made visible | Smallest useful boundary |
-|---|---|---|---|
-| Next | Public deterministic flush | WAL/memtable/table transitions and installation barriers | Reuse the internal flush mechanism with explicit blocking/error semantics |
-| Next, separate task | Manual range compaction | Input selection, tombstone retention, and physical reclamation | Define scheduling/range/completion contracts before implementing |
-| Lower priority | Approximate range disk sizes | Logical versus compressed physical space | Clearly approximate SSTable accounting; not exact live-value size |
+| Capability | Knowledge made visible | Delivered boundary |
+|---|---|---|
+| Public deterministic flush & close | WAL/memtable/table transitions, installation barriers, and surfaced close errors | `Database::Flush()` and `Database::Close()` ([ADR-0094](../adr/0094-architecture-remediation-representation-durability-and-packaging.md)) |
+| Manual range compaction & subcompactions | Input selection, tombstone retention, key-range partitioning, and physical reclamation | `Database::CompactRange()` ([ADR-0094](../adr/0094-architecture-remediation-representation-durability-and-packaging.md)) and `Options::max_subcompactions` ([ADR-0098](../adr/0098-parallel-subcompactions.md)) |
+| Approximate range disk sizes, destroy, and repair | Logical versus compressed physical space, exclusive directory locks, and lossy salvage boundaries | `Database::GetApproximateSizes()`, `DestroyDatabase()`, and `RepairDatabase()` ([ADR-0101](../adr/0101-approximate-sizes-destroy-and-repair.md)) |
+| Cumulative runtime stats & offline DB summary | Lock-free operational counters vs offline MANIFEST/on-disk `.ldb` cross-checks | `Database::GetStats()` ([ADR-0096](../adr/0096-lockfree-iterators-range-bounds-and-runtime-stats.md)) and `modern_leveldb_tool summary` ([ADR-0102](../adr/0102-offline-summary-expanded-verification-and-multicore-benchmarks.md)) |
 
 ### Typed state inspection is now implemented
 
-`Database::GetState` now exposes per-level file counts/bytes, the published
+`Database::GetState` exposes per-level file counts/bytes, the published
 sequence, explicit snapshot retention, write-queue depth, mutable/immutable
 memtable arena reservations, protected output numbers, accepted background
-work, and the recorded sticky error.
-It answers questions such as:
+work, and the recorded sticky error. `Database::GetStats` complements it with
+lock-free cumulative counters for flushes, compactions, subcompactions,
+rate-limiter wait time, `MultiGet` batches, and write backpressure.
+Together they answer questions such as:
 
 ```text
 Why did this write slow down?
@@ -160,9 +165,9 @@ Why are old tables still present?
 Did this workload leave maintenance debt?
 ```
 
-Those facts are more useful to a learner than many tuning knobs. The value is
-an owning on-demand snapshot, not a metrics stream, file inspector,
-background-progress estimate, or total process-memory report.
+Those facts are more useful to a learner than many tuning knobs. `GetState()`
+is an owning on-demand snapshot, and `GetStats()` is a lightweight counter
+snapshot—neither adds per-key instrumentation to single-key `Get()` or `Put()`.
 
 Ordinary profiling reports and CPU capture remain available.
 Fine-grained read diagnostics were retired under
@@ -172,35 +177,43 @@ The production state API does not add expensive read instrumentation.
 ### Read-only storage diagnostics are now implemented
 
 `modern_leveldb_tool dump` decodes canonical WAL, MANIFEST, and SSTable files
-through existing production readers. It shows escaped binary keys and values,
-batch sequences, VersionEdit fields, and visible table history.
+through existing production readers, and `modern_leveldb_tool summary` reads
+`CURRENT`, replays the active MANIFEST offline, and cross-checks live table
+numbers against on-disk `.ldb` files. They show escaped binary keys and values,
+batch sequences, VersionEdit fields, visible table history, and missing/orphan
+tables without opening the engine or acquiring `LOCK`.
 This directly connects lessons 02, 04, and 05 without adding online engine
 state.
 
-Use it on a closed disposable database or an already consistent offline copy.
-Blindly copying an actively changing database directory does not create a
+Use the tool on a closed disposable database or an already consistent offline
+copy. Blindly copying an actively changing database directory does not create a
 consistent backup.
 Encountered corruption remains a non-success result even when safe partial
-text is available. The text is not restore input, a whole-file verification
-certificate, or automatic repair.
+text is available. The diagnostic tool is not restore input, a whole-file
+verification certificate, or automatic repair (offline best-effort salvage is
+instead exposed explicitly through `RepairDatabase`, which archives damaged or
+superseded files under `lost/`).
 
-### Flush is smaller than manual compaction
+### Operational maintenance boundaries are explicit
 
-`DatabaseEngine::FlushMemTable` already supplies an internal flush barrier.
-Making it public still needs a precise ownership, error, and waiting
-contract, but can reuse existing behavior.
+`Database::Flush()` exposes the deterministic flush barrier with explicit
+blocking and error contracts, while `Database::Close()` stops new writes,
+closes the active WAL, waits for background maintenance, and surfaces any close
+or latched sticky error that a destructor cannot return.
 
-Manual range compaction is not just exporting that method.
-It needs a selection/scheduling path and a definition of what completion
-means while writes and snapshots remain active.
-Neither operation can promise immediate reclamation of pinned old files.
+`Database::CompactRange(begin, end)` flushes first, rejects `begin > end` with
+`InvalidArgument`, and compacts overlapping ranges level by level without
+starving behind background compaction. Neither `Flush()` nor `CompactRange()`
+can promise immediate deletion of old files still pinned by live snapshots or
+iterators.
 
 ### Cache capacity is a budget
 
 Capacity is already configurable through the shared public cache factories.
 The checked options factory also selects LRU or CLOCK; Automatic remains LRU.
 The retained block charge is not RSS: pinned blocks, mapped pages, table
-metadata, memtables, and allocator/cache metadata complicate a hard-memory
+metadata (unless budgeted via `Options::cache_index_and_filter_blocks`),
+memtables, and allocator/cache metadata complicate a hard-memory
 claim. A policy with cheaper hit maintenance can still lose through a worse
 miss pattern. Do not turn the explicit CLOCK or reader-reuse options into
 default recommendations without the relevant workload evidence.
@@ -209,13 +222,12 @@ default recommendations without the relevant workload evidence.
 
 | Feature | Reason to defer for the current learning scope |
 |---|---|
-| Iterator bounds | Still require a concrete caller and precise comparator/range semantics; one-sequence MultiGet is already implemented |
-| Live checkpoint/backup | Requires a consistent file/WAL boundary; not a primitive in the pinned LevelDB DB API |
-| Lossy repair | Large correctness/data-loss contract; an inspector and corruption exercises provide a safer first step |
+| Live checkpoint/backup | Requires a consistent hard-link/WAL boundary across live writes; not a primitive in the pinned LevelDB DB API |
 | Additional Windows platforms and storage | Native x64/MSVC local-NTFS opening, LevelDB-aligned mappings, diagnostics, benchmarks and profiling are implemented; strict namespace durability, other architectures/toolchains and non-NTFS/network storage remain outside the admitted scope |
 | Transactions, column families, merge operators | Expand the storage model and are explicit current non-goals |
-| TTL and range deletion | Add visibility/retention semantics, not just convenience methods |
-| Parallel compaction or asynchronous writes | Introduce scheduling, ordering, resource, and shutdown complexity before a measured need |
+| TTL and range deletion (`DeleteRange`) | Add visibility/retention semantics across memtables, SSTables, and compaction, not just convenience methods |
+| Pipelined/concurrent memtable writes or asynchronous writes | Introduce multi-stage write ordering, concurrent skip-list publication, and shutdown complexity; evaluate only after measured write-path bottlenecks |
+| Partitioned index/filter blocks | Adds two-level metadata layout complexity beyond whole-table cached index/filter blocks |
 | SQL, replication, remote storage | Change the product category rather than illuminate this small embedded engine |
 
 For performance work, prefer a measured, bounded investigation.
@@ -227,10 +239,10 @@ unfavorable measurements.
 ## A useful next-step sequence
 
 For study, finish the learning path and existing labs first.
-If extending the engine afterward, prefer one deterministic maintenance
-experiment, beginning with a precisely designed manual compaction or public
-flush boundary.
-Do not implement every row above simply to match an API checklist.
+If extending the engine afterward, start from measured benchmark/profiling
+evidence or one bounded invariant (for example, a live checkpoint boundary,
+offline whole-DB verification, or range tombstones) rather than implementing
+every row above simply to match an API checklist.
 
 The decision rule remains [need-driven simplicity](../adr/0010-need-driven-simplicity.md):
 identify the caller, invariant, lifetime, failure model, and verification

@@ -192,10 +192,11 @@ it still borrows the cache, whose owner must outlive every pin.
 Tiny pin moves, null checks, and accessors are visible in private headers;
 substantial lookup/reclamation work stays outlined. Header visibility lets
 the compiler eliminate wrapper work, but `inline` alone is not proof that
-it did. It also does not move synchronization obligations: database read pins
-still require the database mutex during acquisition and release, including
-after a lookup throws. Use behavioral tests for lifetime and
-[generated-code/whole-workload evidence](09-verification-and-performance.md)
+it did. It also does not remove synchronization obligations: steady-state
+database read pins use an atomic per-thread `SuperVersionCache` swap protocol
+(falling back to the database mutex on cache miss or teardown), and exception
+paths still restore the pin cleanly via RAII. Use behavioral tests for lifetime
+and [generated-code/whole-workload evidence](09-verification-and-performance.md)
 for cost. Neither replaces the other.
 
 ### Count cleanup separately from transfer
@@ -248,7 +249,11 @@ operation. It does not replace an error:
 `Get` uses both expected and optional because "key absent" is different from
 "read failed."
 
-Errors carry a code, message, and source location.
+Errors carry a code, message, and source location inside an 8-byte intrusive
+reference-counted immutable payload (`sizeof(Status) == 16`), so copying an
+`Error` is `noexcept` and allocation-free, and immortal static fallback payloads
+preserve terminal-error latching even under allocation exhaustion
+([ADR-0094](../adr/0094-architecture-remediation-representation-durability-and-packaging.md)).
 `[[nodiscard]]` makes accidental ignored results visible to the compiler.
 It does not force a caller to handle them correctly.
 
@@ -309,19 +314,20 @@ A `unique_lock` can temporarily release a mutex around slow I/O.
 Before unlocking, the caller must have retained everything it will use.
 On every return or exception path, it must restore the required lock state.
 
-Trace one reader against a rotating writer:
+Trace one reader against a rotating writer using `SuperVersionCache`:
 
 ```text
-reader under mutex: retain old memtable/Version pins
-reader unlocks:     lookup can use their immutable entries
-writer:             rotate/flush/install, retaining pinned old owners
-reader:             finish lookup or catch an exception, then relock
-reader under mutex: release pins; final retention can end
+reader (fast path): atomic swap takes the thread-local SuperVersion (no global mutex)
+writer:             rotate/flush/install a new SuperVersion; sweep idle TLS slots under mutex
+reader:             finish lookup or unwind via RAII guard, returning SuperVersion to TLS slot
+                    (or releasing retired SuperVersion ownership if superseded)
 ```
 
-Without the first pin, the writer could reclaim the source during lookup.
-Without relocking on the exception path, pin counters and retained-owner
-state could be changed outside their synchronization domain.
+Without pinning the `SuperVersion`, the writer could reclaim old memtables or
+SSTables during lookup. Without RAII return on exception paths, slots could
+leak or prevent deterministic teardown reclamation. On a cold thread-local slot
+(first read on a thread or after a publication sweep), acquisition briefly
+takes the database mutex to fetch the current `SuperVersion`.
 
 Conversely, holding the database mutex is not proof for every field:
 mutable arena accounting can change during an unlocked write commit.
@@ -382,9 +388,10 @@ Public handles must not be moved or destroyed concurrently with operations
 on those same objects. "Database methods support concurrent calls" does not
 authorize a race with destruction.
 
-Destructors cannot return a typed close failure. RAII guarantees resource
-cleanup, not that unsynced updates became durable; request the required
-write synchronization before relying on that guarantee.
+Destructors cannot return a typed close failure; call `Database::Close()` when
+you need to observe WAL close or previously latched sticky errors explicitly.
+RAII guarantees resource cleanup, not that unsynced updates became durable;
+request the required write synchronization before relying on that guarantee.
 
 ### Batch lifetime and read consistency are separate proofs
 
@@ -413,11 +420,14 @@ and retain borrowed buffers and services until the blocked read finishes.
 An Io result remains a per-key error; an allocation exception is joined and
 re-thrown, never published as a missing key.
 
-See the [batch implementation](../../src/api/multi_get.cc) and
+See the [batch implementation](../../src/api/multi_get.cc),
+[worker pool](../../src/engine/read_worker_pool.cc), and
 [actual failure schedules](../../tests/unit/api/multi_get_internal_test.cc).
-More parallelism is not a latency guarantee: per-batch startup and owning
-output have measured costs, especially for one-key batches or applications
-that already keep persistent read workers.
+`DatabaseEngine` reuses a lazily started bounded `ReadWorkerPool` (capped at 15
+helper workers database-wide) rather than spawning fresh threads per call,
+while `max_concurrency = 1` runs inline with zero worker dispatch. Even with
+reusable workers, synchronization and owning output still carry measurable cost
+for tiny batches.
 
 ## Proven invariants, not repeated guesses
 

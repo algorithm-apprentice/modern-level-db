@@ -21,8 +21,9 @@ the repository root unless a section says otherwise.
 Windows commands require an **x64 Native Tools Command Prompt** or another
 shell after `vcvars64.bat` has initialized the same process environment.
 
-The repository currently provides a CMake target for source-tree consumption.
-It does **not** install a package configuration for `find_package`.
+The repository supports both source-tree consumption (`add_subdirectory`) and
+installable package consumption (`MODERN_LEVELDB_INSTALL=ON` with
+`cmake --install` and `find_package(modern_leveldb CONFIG REQUIRED)`).
 
 ## Build the repository
 
@@ -61,6 +62,34 @@ target_link_libraries(example PRIVATE modern_leveldb::modern_leveldb)
 The parent may provide the pinned compression/checksum dependencies through
 the repository's supported CMake targets or FetchContent overrides. Public
 Modern LevelDB headers do not expose codec headers.
+
+## Install and consume with `find_package`
+
+Enable `MODERN_LEVELDB_INSTALL=ON` when configuring the library to install
+headers, static archives, and `modern_leveldbConfig.cmake`:
+
+```bash
+cmake -S . -B build/install-lib -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DMODERN_LEVELDB_INSTALL=ON \
+  -DMODERN_LEVELDB_BUILD_TESTS=OFF \
+  -DMODERN_LEVELDB_BUILD_TOOLS=OFF
+cmake --build build/install-lib --parallel
+cmake --install build/install-lib --prefix /path/to/prefix
+```
+
+A consumer then passes `-DCMAKE_PREFIX_PATH=/path/to/prefix` and links the
+imported target:
+
+```cmake
+cmake_minimum_required(VERSION 3.25)
+project(example LANGUAGES CXX)
+
+find_package(modern_leveldb CONFIG REQUIRED)
+
+add_executable(example main.cc)
+target_link_libraries(example PRIVATE modern_leveldb::modern_leveldb)
+```
 
 ## Open and use a database
 

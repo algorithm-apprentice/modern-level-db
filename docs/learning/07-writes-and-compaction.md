@@ -104,24 +104,33 @@ or follower completion after an exception.
 ## Rotation and flush
 
 A full mutable memtable becomes immutable, and a new WAL/memtable pair
-accepts later writes.
-There is one ordinary immutable slot; a writer that needs another rotation
-waits if the previous immutable is still pending.
-Older memtables may remain retained by readers after that slot is cleared.
+accepts later writes. WAL creation, directory sync, and closing the old WAL
+during rotation execute outside the database mutex so readers and state
+inspection do not block behind filesystem I/O.
+`WriteBufferState` retains a bounded FIFO ring of immutable memtables
+(`Options::max_write_buffer_number`, default 2—one mutable plus one immutable,
+configurable up to 64); a writer that needs another rotation waits only when
+the immutable queue is full. Older memtables may remain retained by readers
+via `SuperVersion` after they are popped from the queue.
 
-Background flush builds and syncs a table, protects its output number,
-installs the MANIFEST edit, clears the immutable slot, and wakes writers.
-It selects L0, L1, or L2 according to overlap and grandparent limits.
-Recovery flushes use L0 instead.
+Default background maintenance uses two dedicated serial lanes—one for FIFO
+immutable flushes and one for compactions—so a flush builds and syncs its
+SSTable, protects its output number, installs its MANIFEST edit (serialized
+through `VersionSet::LogAndApply`), pops the oldest immutable, and unblocks
+writers even while a slow compaction is running
+([ADR-0095](../adr/0095-multi-core-read-and-background-scalability.md)).
+A standalone flush selects L0, L1, or L2 according to overlap and grandparent
+limits (or L0 directly when a compaction is already active); recovery flushes
+always place outputs in L0.
 
-The current public facade does not expose Flush.
-`DatabaseEngine::FlushMemTable` is an internal deterministic barrier used
-by engine callers and tests; it is not a public maintenance API.
+The public facade exposes explicit deterministic maintenance via
+`Database::Flush()` and `Database::CompactRange(begin, end)`
+([ADR-0094](../adr/0094-architecture-remediation-representation-durability-and-packaging.md)).
 
 ## How compaction is selected
 
 There are seven levels, numbered zero through six.
-Size compaction scores the eligible source levels:
+By default, static size compaction scores the eligible source levels:
 
 ```text
 L0 score = number of files / 4
@@ -130,6 +139,18 @@ L2 score = bytes / 100 MiB
 L3 score = bytes / 1000 MiB
 ...
 ```
+
+When `Options::level_compaction_dynamic_level_bytes` is enabled, level targets
+scale backward from the bottommost level (`max_bytes_for_level_base` and
+`max_bytes_for_level_multiplier`) and L0 compacts directly into the shallowest
+active base level without skipping non-empty shallower levels
+([ADR-0100](../adr/0100-dynamic-level-bytes-and-background-rate-limiter.md)).
+When `Options::max_subcompactions > 1`, rewrite compactions can partition work
+across disjoint user-key ranges in parallel and install all outputs in one
+atomic `VersionEdit` ([ADR-0098](../adr/0098-parallel-subcompactions.md)).
+When `Options::background_write_rate_bytes_per_sec > 0`, a shared clock-driven
+`RateLimiter` paces background flush and compaction SSTable writes without
+throttling foreground WAL writes.
 
 Score at least one means size pressure.
 Otherwise an exhausted seek budget can select a file.
@@ -278,13 +299,14 @@ detailed error. A failed observation can throw without undoing the latch.
 This separation applies to foreground commits, metadata owners, and background
 task accounting, not just one catch block.
 
-Follow cleanup in `database_background.cc` as three responsibilities:
-`KeepFile` expresses retention policy, `CollectObsoleteFiles` snapshots pinned
-Versions and pending outputs and evicts obsolete tables with the mutex held,
-and `RemoveObsoleteFiles` deletes the collected paths with the mutex released.
-A listing error returns without unlocking; a successful empty collection still
-passes through unlock/relock. Filesystem deletion remains best effort, not a
-new durability or error-recovery protocol.
+Follow cleanup in `database_background.cc` as four responsibilities:
+`ListDirectory` enumerates directory entries with the mutex released (rechecking
+`sticky_error_` after relocking), `KeepFile` expresses retention policy,
+`CollectObsoleteFiles` snapshots pinned Versions, queued immutables, and pending
+outputs and evicts obsolete tables with the mutex held, and
+`RemoveObsoleteFiles` deletes the collected paths with the mutex released.
+A listing error returns cleanly without selecting deletions. Filesystem
+deletion remains best effort, not a new durability or error-recovery protocol.
 
 ## Backpressure is a correctness-of-progress feature
 
@@ -302,8 +324,9 @@ It is not a blanket rule that every write blocks immediately at twelve
 files.
 
 Backpressure does not guarantee a device-throughput or tail-latency target.
-It prevents unbounded foreground progress from overwhelming the chosen
-single-background-work pipeline.
+It prevents unbounded foreground progress from overwhelming the background
+maintenance pipeline (dual Flush and Compaction channels by default, or one
+supplied executor).
 
 For a fluid debt model, let foreground rate be lambda updates/second,
 maintenance demand alpha bytes/update, and background service mu bytes/second.
