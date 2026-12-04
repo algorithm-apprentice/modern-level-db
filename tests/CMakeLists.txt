@@ -32,6 +32,7 @@ add_executable(
   unit/cache/sharded_lru_cache_test.cc
   unit/diagnostics/dump_command_test.cc
   unit/diagnostics/dump_file_test.cc
+  unit/diagnostics/summary_database_test.cc
   unit/engine/build_table_test.cc
   unit/engine/compaction_test.cc
   unit/engine/compaction_picker_test.cc

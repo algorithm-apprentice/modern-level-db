@@ -165,7 +165,7 @@ TEST(NativeDumpCommandTest, HelpDoesNotUseAnUnavailableErrorSink) {
     WindowsOutputFile unavailable(nullptr);
     const std::array<std::filesystem::path, 1> arguments{std::filesystem::path{"--help"}};
     EXPECT_EQ(RunNativeDiagnosticTool(arguments, file_system, output, unavailable), 0);
-    EXPECT_EQ(output.text, "Usage: modern_leveldb_tool dump FILE...\n");
+    EXPECT_EQ(output.text, "Usage: modern_leveldb_tool <dump FILE... | summary DIR...>\n");
 }
 
 }  // namespace

@@ -83,6 +83,16 @@ if(MODERN_LEVELDB_BUILD_BENCHMARKS)
       --cmake "${CMAKE_COMMAND}" --source "${PROJECT_SOURCE_DIR}"
   )
   set_tests_properties(benchmark.reference_provenance PROPERTIES LABELS benchmark TIMEOUT 120)
+
+  add_executable(modern_leveldb_multicore_bench multicore_bench.cc)
+  target_include_directories(modern_leveldb_multicore_bench PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+  target_link_libraries(modern_leveldb_multicore_bench PRIVATE modern_leveldb::modern_leveldb)
+  modern_leveldb_set_project_warnings(modern_leveldb_multicore_bench PRIVATE)
+  add_test(
+    NAME benchmark.multicore_smoke
+    COMMAND modern_leveldb_multicore_bench --entries 1024 --threads 4 --batch 16 --trials 1
+  )
+  set_tests_properties(benchmark.multicore_smoke PROPERTIES LABELS benchmark TIMEOUT 120)
 endif()
 
 if(MODERN_LEVELDB_BUILD_PERFORMANCE_TESTS)

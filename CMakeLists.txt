@@ -85,6 +85,7 @@ set(
     src/cache/sharded_lru_cache_core.cc
     src/diagnostics/dump_command.cc
     src/diagnostics/dump_file.cc
+    src/diagnostics/summary_database.cc
     src/engine/build_table.cc
     src/engine/compaction.cc
     src/engine/compaction_picker.cc

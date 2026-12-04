@@ -1,6 +1,7 @@
 #include "stress/concurrent_stress.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <charconv>
 #include <condition_variable>
@@ -17,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "modern_leveldb/base/prefix_extractor.h"
 #include "modern_leveldb/db.h"
 #include "modern_leveldb/write_batch.h"
 #include "stress/linearizability.h"
@@ -381,11 +383,91 @@ void CheckSnapshotView(Database& database, std::size_t writer_count,
                        const std::unique_ptr<std::atomic<std::size_t>[]>& issued) {
     std::optional<Snapshot> snapshot(Take(database.GetSnapshot()));
     ReadOptions options{.snapshot = &*snapshot};
+    std::vector<std::string> batch_storage;
+    batch_storage.reserve(writer_count * 2);
+    for (std::size_t writer = 0; writer != writer_count; ++writer) {
+        batch_storage.push_back(PartitionKey(writer, 'a'));
+        batch_storage.push_back(PartitionKey(writer, 'b'));
+    }
+    std::vector<ByteView> batch_keys;
+    batch_keys.reserve(batch_storage.size());
+    for (const std::string& key : batch_storage) {
+        batch_keys.push_back(AsBytes(key));
+    }
+    auto batch_values =
+        Take(database.MultiGet(batch_keys, {.read_options = options, .max_concurrency = 2}));
+    if (batch_values.size() != batch_keys.size()) {
+        throw std::runtime_error("MultiGet returned wrong result count");
+    }
+    std::vector<std::optional<std::string>> observed_left(writer_count);
+    std::vector<std::optional<std::string>> observed_right(writer_count);
     for (std::size_t writer = 0; writer != writer_count; ++writer) {
         const auto left = ReadValue(database, PartitionKey(writer, 'a'), options);
         const auto right = ReadValue(database, PartitionKey(writer, 'b'), options);
-        ValidatePartitionPair(left, right, writer, issued[writer].load(std::memory_order_acquire));
+        const std::size_t writer_issued = issued[writer].load(std::memory_order_acquire);
+        ValidatePartitionPair(left, right, writer, writer_issued);
+
+        const auto batch_left = Take(std::move(batch_values[writer * 2]));
+        const auto batch_right = Take(std::move(batch_values[writer * 2 + 1]));
+        const std::optional<std::string> mleft =
+            batch_left.has_value() ? std::optional<std::string>(AsStringView(*batch_left))
+                                   : std::nullopt;
+        const std::optional<std::string> mright =
+            batch_right.has_value() ? std::optional<std::string>(AsStringView(*batch_right))
+                                    : std::nullopt;
+        if (mleft != left || mright != right) {
+            throw std::runtime_error("snapshot MultiGet disagreed with point Get");
+        }
+        observed_left[writer] = left;
+        observed_right[writer] = right;
     }
+    // Bounded + prefix-pruned snapshot scan must observe the EXACT same atomic partition pairs.
+    {
+        ReadOptions bounded = options;
+        bounded.iterate_lower_bound = AsBytes("partition/");
+        bounded.iterate_upper_bound = AsBytes("partition0");
+        bounded.prefix_same_as_start = true;
+        Iterator bounded_it = Take(database.NewIterator(bounded));
+        Check(bounded_it.Seek(AsBytes("partition/")));
+        std::map<std::string, std::string> bounded_entries;
+        while (bounded_it.valid()) {
+            const std::string_view key = AsStringView(bounded_it.key());
+            if (!key.starts_with("partition/")) {
+                throw std::runtime_error("prefix-pruned iterator escaped its prefix");
+            }
+            const auto [it_entry, inserted] =
+                bounded_entries.emplace(key, AsStringView(bounded_it.value()));
+            static_cast<void>(it_entry);
+            if (!inserted) {
+                throw std::runtime_error("prefix-pruned iterator returned a duplicate key");
+            }
+            Check(bounded_it.Next());
+        }
+        for (std::size_t writer = 0; writer != writer_count; ++writer) {
+            std::optional<std::string> left;
+            std::optional<std::string> right;
+            if (const auto e = bounded_entries.find(PartitionKey(writer, 'a'));
+                e != bounded_entries.end()) {
+                left = e->second;
+            }
+            if (const auto e = bounded_entries.find(PartitionKey(writer, 'b'));
+                e != bounded_entries.end()) {
+                right = e->second;
+            }
+            if (left != observed_left[writer] || right != observed_right[writer]) {
+                throw std::runtime_error(
+                    "prefix-pruned snapshot scan disagreed with snapshot Get/MultiGet");
+            }
+        }
+    }
+    // Exercise lock-free GetApproximateSizes concurrently with active writers and flushes.
+    const std::array<KeyRange, 1> size_range{
+        {{.start = AsBytes("partition/"), .limit = AsBytes("partition0")}}};
+    const auto approx = Take(database.GetApproximateSizes(size_range));
+    if (approx.size() != 1U) {
+        throw std::runtime_error("GetApproximateSizes returned wrong count");
+    }
+
     Iterator iterator = Take(database.NewIterator(options));
     snapshot.reset();
     const std::map<std::string, std::string> entries = ConsumeIterator(iterator);
@@ -669,6 +751,9 @@ ConcurrentStressSummary RunConcurrentStress(const ConcurrentStressArguments& arg
     history_log.Write("format=" + std::string(HistoryFormat) + "\n");
     try {
         Options options = StressDatabaseOptions(arguments.compression);
+        options.prefix_extractor = NewFixedPrefixExtractor(10);
+        options.max_subcompactions = 2;
+        options.level_compaction_dynamic_level_bytes = true;
         std::optional<Database> database(Take(Database::Open(options, paths.database)));
         LinearizabilityPhase linear;
         if (arguments.mode == ConcurrentStressMode::Checked) {
