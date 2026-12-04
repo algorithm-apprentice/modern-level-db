@@ -1051,11 +1051,26 @@ TEST(PublicDatabaseTest, SupportsBlockCacheBudgetedIndexAndFilterBlocksAcrossPol
         options.block_cache = *cache;
         options.cache_index_and_filter_blocks = true;
         options.bloom_bits_per_key = 10;
+        options.max_subcompactions = 4;
 
         auto opened = Database::Open(options, directory.path());
         ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
         Database database = std::move(*opened);
 
+        for (int i = 0; i < 20; ++i) {
+            ASSERT_TRUE(database
+                            .Put(AsBytes("k" + std::to_string(100 + i)),
+                                 AsBytes("old-" + std::to_string(i)))
+                            .has_value());
+        }
+        ASSERT_TRUE(database.Flush().has_value());
+        for (int i = 10; i < 32; ++i) {
+            ASSERT_TRUE(database
+                            .Put(AsBytes("k" + std::to_string(100 + i)),
+                                 AsBytes("mid-" + std::to_string(i)))
+                            .has_value());
+        }
+        ASSERT_TRUE(database.Flush().has_value());
         for (int i = 0; i < 32; ++i) {
             ASSERT_TRUE(database
                             .Put(AsBytes("k" + std::to_string(100 + i)),
@@ -1063,6 +1078,7 @@ TEST(PublicDatabaseTest, SupportsBlockCacheBudgetedIndexAndFilterBlocksAcrossPol
                             .has_value());
         }
         ASSERT_TRUE(database.Flush().has_value());
+        ASSERT_TRUE(database.CompactRange().has_value());
 
         // Single Get, MultiGet, and Iterator all succeed with cached index & filter blocks.
         const auto got = database.Get(AsBytes("k105"));

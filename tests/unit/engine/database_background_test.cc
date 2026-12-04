@@ -1720,5 +1720,77 @@ TEST_F(DatabaseTest, QueuesMoreThanFourImmutablesThroughSuperVersionOverflowPath
     }
 }
 
+TEST_F(DatabaseTest, RunsParallelSubcompactionsAcrossOverlappingFlushesAndManualCompactRange) {
+    // Verify Sanitize() clamps out-of-range max_subcompactions to [1, 16].
+    {
+        DatabaseEngineOptions low = options_;
+        low.max_subcompactions = 0;
+        low.Sanitize();
+        EXPECT_EQ(low.max_subcompactions, 1U);
+
+        DatabaseEngineOptions high = options_;
+        high.max_subcompactions = 99;
+        high.Sanitize();
+        EXPECT_EQ(high.max_subcompactions, 16U);
+    }
+
+    DatabaseEngineOptions options = options_;
+    options.executor = nullptr;
+    options.max_subcompactions = 4;
+    auto opened = DatabaseEngine::Open(options, directory_ / "subcompact");
+    ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+    auto database = std::move(*opened);
+
+    // Flush staggered overlapping key ranges so L0 files expose >= 8 distinct endpoints,
+    // causing PlanSubcompactions() to execute multiple parallel subcompaction workers
+    // end-to-end through DatabaseEngine::RewriteCompaction and produce >= 2 output files.
+    const std::vector<std::pair<int, int>> windows{
+        {0, 20}, {10, 30}, {20, 40}, {5, 25}, {15, 35}, {0, 40},
+    };
+    for (std::size_t round = 0; round < windows.size(); ++round) {
+        for (int i = windows[round].first; i < windows[round].second; ++i) {
+            const std::string key = "k" + std::to_string(100 + i);
+            const std::string val = "round-" + std::to_string(round) + "-" +
+                                    std::string(120, static_cast<char>('a' + (i % 26)));
+            ASSERT_TRUE(Put(*database, key, val).has_value());
+        }
+        ASSERT_TRUE(database->FlushMemTable().has_value());
+    }
+    ASSERT_TRUE(database->WaitForBackgroundWork().has_value());
+    ASSERT_TRUE(database->CompactRange(std::nullopt, std::nullopt).has_value());
+
+    // Parallel subcompactions over staggered overlapping ranges produce multiple disjoint outputs.
+    const auto state = database->GetState();
+    ASSERT_TRUE(state.has_value());
+    std::size_t total_deeper_files = 0;
+    for (std::size_t lvl = 1; lvl < state->levels.size(); ++lvl) {
+        total_deeper_files += state->levels[lvl].file_count;
+    }
+    EXPECT_GE(total_deeper_files, 2U);
+
+    for (int i = 0; i < 40; ++i) {
+        const std::string key = "k" + std::to_string(100 + i);
+        const std::string expected =
+            "round-5-" + std::string(120, static_cast<char>('a' + (i % 26)));
+        EXPECT_EQ(Get(*database, key), expected);
+    }
+    EXPECT_GE(database->GetStats().compactions_completed, 1U);
+
+    ASSERT_TRUE(database->Close().has_value());
+    database.reset();
+
+    // Reopen with clamped out-of-range max_subcompactions (99 -> 16) and verify persisted data.
+    options.create_if_missing = false;
+    options.max_subcompactions = 99;
+    auto reopened = DatabaseEngine::Open(options, directory_ / "subcompact");
+    ASSERT_TRUE(reopened.has_value()) << reopened.error().ToString();
+    for (int i = 0; i < 40; ++i) {
+        const std::string key = "k" + std::to_string(100 + i);
+        const std::string expected =
+            "round-5-" + std::string(120, static_cast<char>('a' + (i % 26)));
+        EXPECT_EQ(Get(**reopened, key), expected);
+    }
+}
+
 }  // namespace database_test
 }  // namespace modern_leveldb

@@ -2,16 +2,21 @@
 #define MODERN_LEVELDB_ENGINE_COMPACTION_H_
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <vector>
 
 #include "engine/compaction_picker.h"
 #include "engine/internal_iterator.h"
 #include "engine/table_cache.h"
 #include "format/internal_key.h"
 #include "metadata/version_edit.h"
+#include "modern_leveldb/base/bytes.h"
+#include "modern_leveldb/base/comparator.h"
 #include "modern_leveldb/base/result.h"
 #include "platform/file_system.h"
 #include "table/table_builder.h"
@@ -23,9 +28,13 @@ struct CompactionOptions {
     // Ends an output at this size, or earlier when grandparent overlap exceeds
     // ten times it, bounding the work of a future compaction.
     std::uint64_t target_file_size = std::uint64_t{2} << 20U;
+    // Maximum parallel subcompaction workers for RunParallelCompaction.
+    std::size_t max_subcompactions = 1;
 };
 
 // The engine's steps within a compaction, which may take the database mutex.
+// When RunParallelCompaction executes with max_subcompactions > 1, callbacks
+// may be invoked concurrently from subcompaction worker threads.
 struct CompactionHooks {
     // Returns a fresh file number for an output and protects it from
     // obsolete-file cleanup.
@@ -37,18 +46,41 @@ struct CompactionHooks {
     const std::atomic<bool>* stop_flag = nullptr;
 };
 
+// Half-open user-key partition [lower, upper) assigned to one subcompaction
+// worker. Views borrow immutable metadata owned by Compaction.
+struct SubcompactionRange {
+    std::optional<ByteView> lower{};
+    std::optional<ByteView> upper{};
+};
+
+// Partitions a compaction into 1..max_subcompactions disjoint user-key ranges
+// using input and grandparent file boundaries with zero disk I/O. Every version
+// of a given user key belongs to exactly one range, preserving snapshot/tombstone
+// semantics and producing globally sorted, disjoint output tables.
+[[nodiscard]] std::vector<SubcompactionRange> PlanSubcompactions(
+    const Compaction& compaction, const Comparator& user_comparator,
+    std::size_t max_subcompactions);
+std::vector<SubcompactionRange> PlanSubcompactions(const Compaction&& compaction,
+                                                   const Comparator& user_comparator,
+                                                   std::size_t max_subcompactions) = delete;
+
 // Merges overlapping level-0 files individually and each deeper level as a
-// disjoint run. Reads do not fill the block cache; construction performs no I/O.
+// disjoint run, optionally pruning files outside [lower_bound, upper_bound).
+// Reads do not fill the block cache; construction performs no I/O.
 // Retains the Version but borrows input lists: the unchanged compaction,
 // table cache, and comparator must outlive the iterator.
 [[nodiscard]] std::unique_ptr<InternalIterator> NewCompactionIterator(
-    const Compaction& compaction, TableCache& table_cache, const InternalKeyComparator& comparator);
+    const Compaction& compaction, TableCache& table_cache, const InternalKeyComparator& comparator,
+    std::optional<ByteView> lower_bound = std::nullopt,
+    std::optional<ByteView> upper_bound = std::nullopt);
 std::unique_ptr<InternalIterator> NewCompactionIterator(
-    const Compaction&& compaction, TableCache& table_cache,
-    const InternalKeyComparator& comparator) = delete;
+    const Compaction&& compaction, TableCache& table_cache, const InternalKeyComparator& comparator,
+    std::optional<ByteView> lower_bound = std::nullopt,
+    std::optional<ByteView> upper_bound = std::nullopt) = delete;
 std::unique_ptr<InternalIterator> NewCompactionIterator(
-    const Compaction& compaction, TableCache& table_cache,
-    const InternalKeyComparator&& comparator) = delete;
+    const Compaction& compaction, TableCache& table_cache, const InternalKeyComparator&& comparator,
+    std::optional<ByteView> lower_bound = std::nullopt,
+    std::optional<ByteView> upper_bound = std::nullopt) = delete;
 
 // Rewrites sorted history into level + 1 and returns the edit, not its installation.
 // Drops a shadowed entry of either kind once a newer entry is visible to every
@@ -69,6 +101,17 @@ std::unique_ptr<InternalIterator> NewCompactionIterator(
     const InternalKeyComparator& comparator, const CompactionOptions& options,
     TableCache& table_cache, const Compaction& compaction, InternalIterator& input,
     SequenceNumber smallest_snapshot, const CompactionHooks& hooks);
+
+// Plans and executes up to options.max_subcompactions disjoint user-key ranges
+// in parallel over internal-key SSTables, syncing the directory once and
+// returning one atomic VersionEdit containing all outputs in global key order.
+// When only one subrange is planned, runs directly on the caller thread without
+// spawning worker threads.
+[[nodiscard]] Result<VersionEdit> RunParallelCompaction(
+    FileSystem& file_system, const std::filesystem::path& directory,
+    const InternalKeyComparator& comparator, const CompactionOptions& options,
+    TableCache& table_cache, const Compaction& compaction, SequenceNumber smallest_snapshot,
+    const CompactionHooks& hooks);
 
 }  // namespace modern_leveldb
 

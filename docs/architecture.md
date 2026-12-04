@@ -353,9 +353,12 @@ Default background maintenance uses two dedicated `SerialExecutor` lanes—one f
 FIFO immutable flushes and one for compactions—so flushes complete and unblock
 writers while a compaction is active (placing concurrent flush outputs in Level
 0 and serializing MANIFEST publication inside `VersionSet::LogAndApply`, which
-also rotates MANIFEST files at 64 MiB). When a caller injects a single
-`BackgroundExecutor`, a shared dispatcher runs both work classes with flush
-priority.
+also rotates MANIFEST files at 64 MiB). When `Options::max_subcompactions > 1`,
+`RunParallelCompaction` partitions rewrite compactions into disjoint half-open
+user-key ranges across parallel workers and installs all outputs in one atomic
+`VersionEdit` ([ADR-0098](adr/0098-parallel-subcompactions.md)). When a caller
+injects a single `BackgroundExecutor`, a shared dispatcher runs both work
+classes with flush priority.
 
 `TableCache` selects its typed backend once: ordinary unique `Table` ownership by
 default, shared immutable `Table` ownership when point-read reuse is enabled.

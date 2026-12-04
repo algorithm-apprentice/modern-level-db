@@ -3,16 +3,21 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <initializer_list>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -105,7 +110,7 @@ class Harness {
 public:
     Harness() { options.table_options.block_size = 1; }
 
-    FileMetadata WriteTable(std::uint64_t number, std::initializer_list<Entry> entries) {
+    FileMetadata WriteTable(std::uint64_t number, std::span<const Entry> entries) {
         MemTable memtable(BytewiseComparator());
         for (const Entry& entry : entries) {
             memtable.Add(entry.sequence, entry.kind, AsBytes(entry.key), AsBytes(entry.value));
@@ -114,6 +119,10 @@ public:
                                 memtable, number);
         EXPECT_TRUE(built.has_value() && built->has_value());
         return std::move(built).value().value();
+    }
+
+    FileMetadata WriteTable(std::uint64_t number, std::initializer_list<Entry> entries) {
+        return WriteTable(number, std::span<const Entry>(entries.begin(), entries.size()));
     }
 
     FileMetadata WriteRawTable(std::uint64_t number, std::vector<std::byte> contents,
@@ -748,6 +757,268 @@ TEST(CompactionTest, FinalInputFailureSuppressesOutputCompletion) {
     EXPECT_EQ(std::ranges::find(operations, "open_random_access 000100.ldb"), operations.end());
     EXPECT_EQ(std::ranges::find(operations, "sync_directory db"), operations.end());
     EXPECT_TRUE(harness.file_system.Contents(harness.directory / "000100.ldb").has_value());
+}
+
+TEST(CompactionTest, PlansBalancedDisjointSubcompactionsFromInputsAndGrandparents) {
+    Harness harness;
+    const auto version = harness.MakeVersion({
+        {0, Metadata(10, "a", "d", 4 * MiB)},
+        {0, Metadata(11, "e", "h", 4 * MiB)},
+        {1, Metadata(20, "i", "l", 4 * MiB)},
+        {1, Metadata(21, "m", "m", 4 * MiB)},  // single-key file
+        {2, Metadata(30, "a", "f", 2 * MiB)},
+        {2, Metadata(31, "g", "z", 2 * MiB)},
+    });
+    const Compaction multi = Harness::MakeCompaction(version, 0, {10, 11}, {20, 21});
+
+    // max_subcompactions <= 1 always yields a single unbounded range.
+    const auto seq = PlanSubcompactions(multi, BytewiseComparator(), 1);
+    ASSERT_EQ(seq.size(), 1U);
+    EXPECT_FALSE(seq[0].lower.has_value());
+    EXPECT_FALSE(seq[0].upper.has_value());
+
+    // Fewer than 3 unique endpoints cannot split without data I/O.
+    const auto single_v = harness.MakeVersion({{1, Metadata(10, "a", "z", 4 * MiB)}});
+    const Compaction single_c = Harness::MakeCompaction(single_v, 1, {10}, {});
+    const auto unsplit = PlanSubcompactions(single_c, BytewiseComparator(), 4);
+    ASSERT_EQ(unsplit.size(), 1U);
+    EXPECT_FALSE(unsplit[0].lower.has_value());
+    EXPECT_FALSE(unsplit[0].upper.has_value());
+
+    // Multi-file compaction splits into <= 4 strictly increasing contiguous ranges.
+    const auto planned = PlanSubcompactions(multi, BytewiseComparator(), 4);
+    ASSERT_GE(planned.size(), 2U);
+    ASSERT_LE(planned.size(), 4U);
+    EXPECT_FALSE(planned.front().lower.has_value());
+    EXPECT_FALSE(planned.back().upper.has_value());
+    for (std::size_t i = 0; i + 1 < planned.size(); ++i) {
+        ASSERT_TRUE(planned[i].upper.has_value());
+        ASSERT_TRUE(planned[i + 1].lower.has_value());
+        EXPECT_EQ(AsStringView(*planned[i].upper), AsStringView(*planned[i + 1].lower));
+        if (planned[i].lower.has_value()) {
+            EXPECT_LT(BytewiseComparator().Compare(*planned[i].lower, *planned[i].upper), 0);
+        }
+    }
+
+    // Huge max_subcompactions and huge uint64_t file sizes neither OOM nor overflow,
+    // and zero-weight gaps between disjoint inputs do not emit empty subranges.
+    const auto huge_v = harness.MakeVersion({
+        {0, Metadata(10, "a", "b", std::numeric_limits<std::uint64_t>::max() / 2)},
+        {0, Metadata(11, "x", "z", std::numeric_limits<std::uint64_t>::max() / 2)},
+        {2, Metadata(30, "m", "n", 1)},
+    });
+    const Compaction huge_c = Harness::MakeCompaction(huge_v, 0, {10, 11}, {});
+    const auto huge_planned =
+        PlanSubcompactions(huge_c, BytewiseComparator(), std::numeric_limits<std::size_t>::max());
+    ASSERT_EQ(huge_planned.size(), 2U);
+    ASSERT_TRUE(huge_planned[0].upper.has_value());
+    EXPECT_EQ(AsStringView(*huge_planned[0].upper), "b");
+
+    // Single large L0 file with multiple disjoint grandparents splits along grandparent boundaries.
+    const auto gp_v = harness.MakeVersion({
+        {0, Metadata(10, "a", "z", 12 * MiB)},
+        {2, Metadata(30, "a", "h", 2 * MiB)},
+        {2, Metadata(31, "i", "p", 2 * MiB)},
+        {2, Metadata(32, "q", "z", 2 * MiB)},
+    });
+    const Compaction gp_c = Harness::MakeCompaction(gp_v, 0, {10}, {});
+    const auto gp_planned = PlanSubcompactions(gp_c, BytewiseComparator(), 3);
+    EXPECT_GE(gp_planned.size(), 2U);
+    EXPECT_LE(gp_planned.size(), 3U);
+}
+
+TEST(CompactionTest, RunParallelCompactionMatchesSequentialAndHandlesErrorsExceptionsAndStop) {
+    // 1. Multi-file L0 + L1 + L2 compaction with snapshots, overwrites, and tombstones.
+    auto run_and_dump = [](std::size_t max_subcompactions) {
+        Harness harness;
+        harness.options.target_file_size = 512;
+        harness.options.max_subcompactions = max_subcompactions;
+        std::vector<std::string> key_names;
+        key_names.reserve(40);
+        for (int i = 0; i < 40; ++i) {
+            key_names.push_back("k" + std::to_string(100 + i));
+        }
+        std::vector<Entry> f10;
+        std::vector<Entry> f11;
+        std::vector<Entry> f20;
+        std::vector<Entry> f21;
+        std::vector<Entry> f30;
+        for (int i = 0; i < 40; ++i) {
+            const std::string_view k = key_names[static_cast<std::size_t>(i)];
+            if (i < 20) {
+                f10.push_back({k, 30, i % 5 == 0 ? Deleted : Put, "v30-" + std::to_string(i)});
+                f20.push_back({k, 20, Put, "v20-" + std::to_string(i)});
+                f20.push_back({k, 10, Put, "v10-" + std::to_string(i)});
+            } else {
+                f11.push_back({k, 30, i % 5 == 0 ? Deleted : Put, "v30-" + std::to_string(i)});
+                f21.push_back({k, 20, Put, "v20-" + std::to_string(i)});
+                f21.push_back({k, 10, Put, "v10-" + std::to_string(i)});
+            }
+            if (i % 10 == 0) {
+                f30.push_back({k, 5, Put, "deep-" + std::to_string(i)});
+            }
+        }
+        const auto version = harness.MakeVersion({
+            {0, harness.WriteTable(10, f10)},
+            {0, harness.WriteTable(11, f11)},
+            {1, harness.WriteTable(20, f20)},
+            {1, harness.WriteTable(21, f21)},
+            {2, harness.WriteTable(30, f30)},
+        });
+        const Compaction compaction = Harness::MakeCompaction(version, 0, {10, 11}, {20, 21});
+        std::mutex hook_mutex;
+        std::uint64_t next_num = 100;
+        CompactionHooks hooks;
+        hooks.new_file_number = [&] {
+            const std::lock_guard guard(hook_mutex);
+            return next_num++;
+        };
+        Result<VersionEdit> edit =
+            RunParallelCompaction(harness.file_system, harness.directory, harness.comparator,
+                                  harness.options, harness.cache, compaction,
+                                  /*smallest_snapshot=*/15, hooks);
+        EXPECT_TRUE(edit.has_value()) << edit.error().ToString();
+
+        // Verify all output SSTables are strictly disjoint and ordered in global key order.
+        std::vector<std::string> dumped;
+        const auto& added = edit->new_files();
+        EXPECT_GT(added.size(), 1U);
+        for (std::size_t i = 0; i < added.size(); ++i) {
+            if (i > 0) {
+                EXPECT_LT(harness.comparator.Compare(added[i - 1].file.largest,
+                                                     added[i].file.smallest),
+                          0);
+            }
+            auto handle = harness.cache.Find(added[i].file.number, added[i].file.file_size);
+            EXPECT_TRUE(handle.has_value());
+            Table::Iterator it(**handle);
+            EXPECT_TRUE(it.SeekToFirst().has_value());
+            while (it.valid()) {
+                const auto parsed = ParseInternalKey(it.key());
+                EXPECT_TRUE(parsed.has_value());
+                dumped.push_back(std::string(AsStringView(parsed->user_key)) + "@" +
+                                 std::to_string(parsed->sequence) + ":" +
+                                 (parsed->kind == ValueKind::Deletion
+                                      ? "<del>"
+                                      : std::string(AsStringView(it.value()))));
+                EXPECT_TRUE(it.Next().has_value());
+            }
+        }
+        return dumped;
+    };
+
+    const std::vector<std::string> sequential = run_and_dump(1);
+    const std::vector<std::string> parallel = run_and_dump(4);
+    EXPECT_EQ(parallel, sequential);
+
+    // 2. Parallel compaction with all-dropped tombstones produces 0 outputs and skips dir sync.
+    {
+        Harness harness;
+        harness.options.max_subcompactions = 4;
+        const auto version = harness.MakeVersion({
+            {0, harness.WriteTable(10, {{"a", 10, Deleted}, {"b", 10, Deleted}})},
+            {0, harness.WriteTable(11, {{"c", 10, Deleted}, {"d", 10, Deleted}})},
+            {1, harness.WriteTable(20, {{"a", 5, Put, "va"}, {"d", 5, Put, "vd"}})},
+        });
+        const Compaction compaction = Harness::MakeCompaction(version, 0, {10, 11}, {20});
+        std::mutex hook_mutex;
+        std::uint64_t next_num = 100;
+        CompactionHooks hooks;
+        hooks.new_file_number = [&] {
+            const std::lock_guard guard(hook_mutex);
+            return next_num++;
+        };
+        const auto edit =
+            RunParallelCompaction(harness.file_system, harness.directory, harness.comparator,
+                                  harness.options, harness.cache, compaction, 20, hooks);
+        ASSERT_TRUE(edit.has_value()) << edit.error().ToString();
+        EXPECT_TRUE(edit->new_files().empty());
+        EXPECT_EQ(std::ranges::find(harness.file_system.operations(), "sync_directory db"),
+                  harness.file_system.operations().end());
+    }
+
+    // 3. Error priority (root-cause Io error overrides sibling Aborted), stop_flag Aborted,
+    //    and worker exception propagation.
+    {
+        Harness harness;
+        harness.options.max_subcompactions = 4;
+        const auto version = harness.MakeVersion({
+            {0, harness.WriteTable(10, {{"a", 10, Put, "va"}, {"b", 10, Put, "vb"}})},
+            {0, harness.WriteTable(11, {{"c", 10, Put, "vc"}, {"d", 10, Put, "vd"}})},
+            {1, harness.WriteTable(20, {{"e", 10, Put, "ve"}, {"f", 10, Put, "vf"}})},
+            {1, harness.WriteTable(21, {{"g", 10, Put, "vg"}, {"h", 10, Put, "vh"}})},
+        });
+        const Compaction compaction = Harness::MakeCompaction(version, 0, {10, 11}, {20, 21});
+        std::atomic<std::uint64_t> next_num{200};
+        CompactionHooks hooks;
+        hooks.new_file_number = [&] { return next_num.fetch_add(1); };
+
+        // Deterministic root-cause error priority: evict cached inputs, fail file 21
+        // (owned by a later slot) with Io while slot 0 (opening file 10) waits until that
+        // failure sets local_stop, guaranteeing slot 0 sees Aborted and Io overrides it.
+        for (const std::uint64_t num : {10U, 11U, 20U, 21U}) {
+            harness.cache.Evict(num);
+        }
+        std::atomic<bool> failed_later_slot{false};
+        harness.file_system.SetOperationHook([&](std::string_view op) -> Status {
+            if (op == "open_random_access 000021.ldb") {
+                failed_later_slot.store(true, std::memory_order_release);
+                return std::unexpected(Error::Io("subcompaction io error"));
+            }
+            if (op == "open_random_access 000010.ldb") {
+                while (!failed_later_slot.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+            }
+            return {};
+        });
+        const auto failed =
+            RunParallelCompaction(harness.file_system, harness.directory, harness.comparator,
+                                  harness.options, harness.cache, compaction, 20, hooks);
+        harness.file_system.SetOperationHook({});
+        ASSERT_FALSE(failed.has_value());
+        EXPECT_EQ(failed.error().code(), ErrorCode::Io);
+
+        // Also verify failure on slot 0 directly returns Io (not overridden by sibling Aborted).
+        for (const std::uint64_t num : {10U, 11U, 20U, 21U}) {
+            harness.cache.Evict(num);
+        }
+        harness.file_system.SetOperationHook([&](std::string_view op) -> Status {
+            if (op == "open_random_access 000010.ldb") {
+                return std::unexpected(Error::Io("slot 0 io error"));
+            }
+            return {};
+        });
+        const auto failed_slot0 =
+            RunParallelCompaction(harness.file_system, harness.directory, harness.comparator,
+                                  harness.options, harness.cache, compaction, 20, hooks);
+        harness.file_system.SetOperationHook({});
+        ASSERT_FALSE(failed_slot0.has_value());
+        EXPECT_EQ(failed_slot0.error().code(), ErrorCode::Io);
+
+        // External stop_flag stops all subcompactions with Aborted.
+        std::atomic<bool> stop{true};
+        hooks.stop_flag = &stop;
+        const auto stopped =
+            RunParallelCompaction(harness.file_system, harness.directory, harness.comparator,
+                                  harness.options, harness.cache, compaction, 20, hooks);
+        ASSERT_FALSE(stopped.has_value());
+        EXPECT_EQ(stopped.error().code(), ErrorCode::Aborted);
+        hooks.stop_flag = nullptr;
+
+        // Escaping worker exception joins all siblings and propagates cleanly.
+        std::atomic<int> calls{0};
+        hooks.before_entry = [&]() -> Status {
+            if (++calls == 2) {
+                throw std::runtime_error("worker boom");
+            }
+            return {};
+        };
+        EXPECT_THROW(static_cast<void>(RunParallelCompaction(
+                         harness.file_system, harness.directory, harness.comparator,
+                         harness.options, harness.cache, compaction, 20, hooks)),
+                     std::runtime_error);
+    }
 }
 
 }  // namespace

@@ -103,11 +103,12 @@ does not relax checked batch framing or replay sequence ordering.
 | `reuse_table_readers` | `false` | Bounded weak point-read hints; false preserves ordinary table-cache maintenance |
 | `max_write_buffer_number` | `2` | Total write-buffer count (1 active mutable memtable plus queued immutables flushed FIFO); clipped to 2 through 64 |
 | `cache_index_and_filter_blocks` | `false` | Store heap-allocated SSTable index and filter blocks inside `block_cache` (subject to eviction) rather than pinning them inline per open `Table` |
+| `max_subcompactions` | `1` | Maximum parallel subcompaction workers per rewrite compaction; clipped to 1 through 16 |
 
 The engine clips `max_open_files` to 74 through 50,000,
 `write_buffer_size` to 64 KiB through 1 GiB, `max_file_size` to 1 MiB through
-1 GiB, `block_size` to 1 KiB through 4 MiB, and `max_write_buffer_number` to 2
-through 64. Unsupported compression
+1 GiB, `block_size` to 1 KiB through 4 MiB, `max_write_buffer_number` to 2
+through 64, and `max_subcompactions` to 1 through 16. Unsupported compression
 values, invalid Zstd levels, and invalid table/filter settings return explicit
 errors. See [`options.h`](../../include/modern_leveldb/options.h) for public
 types and defaults.

@@ -75,6 +75,8 @@ void DatabaseEngineOptions::Sanitize() noexcept {
     constexpr std::size_t MaxTableBlockSize = std::size_t{4} << 20U;
     constexpr std::size_t MinWriteBufferNumber = 2;
     constexpr std::size_t MaxWriteBufferNumber = 64;
+    constexpr std::size_t MinSubcompactions = 1;
+    constexpr std::size_t MaxSubcompactions = 16;
 
     max_open_files = std::clamp(max_open_files, MinOpenFiles, MaxOpenFiles);
     memtable_size_threshold =
@@ -84,6 +86,7 @@ void DatabaseEngineOptions::Sanitize() noexcept {
         std::clamp(table_options.block_size, MinTableBlockSize, MaxTableBlockSize);
     max_write_buffer_number =
         std::clamp(max_write_buffer_number, MinWriteBufferNumber, MaxWriteBufferNumber);
+    max_subcompactions = std::clamp(max_subcompactions, MinSubcompactions, MaxSubcompactions);
 }
 
 Result<std::unique_ptr<DatabaseEngine>> DatabaseEngine::Open(DatabaseEngineOptions options,
@@ -111,6 +114,7 @@ DatabaseEngine::DatabaseEngine(PrivateTag, const DatabaseEngineOptions& options,
               .max_file_size = options.max_file_size,
               .max_manifest_file_size = options.max_manifest_file_size,
               .sync_wal_creation = options.sync_wal_creation,
+              .max_subcompactions = options.max_subcompactions,
               .table_options = options.table_options},  // GCOVR_EXCL_LINE: GCC constructor clone
       shared_executor_(options.executor != nullptr),
       directory_(std::move(directory)),

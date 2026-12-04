@@ -87,11 +87,13 @@ struct DatabaseEngineOptions {
     std::size_t max_write_buffer_number = 2;
     // Places heap-allocated SSTable index and filter blocks in block_cache.
     bool cache_index_and_filter_blocks = false;
+    // Maximum parallel subcompaction workers for a single rewrite compaction.
+    std::size_t max_subcompactions = 1;
 
     // Clips resource policy to supported ranges: max_open_files to 74
     // through 50,000, memtable_size_threshold to 64 KiB through 1 GiB, max_file_size to
-    // 1 MiB through 1 GiB, the block size to 1 KiB through 4 MiB, and
-    // max_write_buffer_number to 2 through 64.
+    // 1 MiB through 1 GiB, the block size to 1 KiB through 4 MiB,
+    // max_write_buffer_number to 2 through 64, and max_subcompactions to 1 through 16.
     void Sanitize() noexcept;
 };
 
@@ -137,6 +139,7 @@ class DatabaseEngine final {
         std::uint64_t max_file_size;
         std::uint64_t max_manifest_file_size;
         bool sync_wal_creation;
+        std::size_t max_subcompactions;
         TableBuilderOptions table_options;
     };
 
