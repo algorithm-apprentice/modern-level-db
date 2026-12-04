@@ -1051,5 +1051,235 @@ TEST(CacheAllocationTest, UncompressedMappedTablePointReadAllocatesNoBlockOnHeap
     }
 }
 
+TEST(CacheAllocationTest, BlockIteratorInlineKeysAllocateNothingAndOverflowOomPreservesCurrentKey) {
+    const auto build_block = [](std::uint32_t restart_interval,
+                                const std::vector<std::pair<std::string, std::string>>& entries) {
+        BlockBuilder builder(restart_interval);
+        for (const auto& [k, v] : entries) {
+            builder.Add(AsBytes(k), AsBytes(v));
+        }
+        const ByteView finished = builder.Finish();
+        return Block::Create(std::vector<std::byte>(finished.begin(), finished.end())).value();
+    };
+
+    // Part A: <= 64-byte prefix-compressed keys (including exact 64B boundary) perform zero heap
+    // allocations across SeekToFirst, Next, Seek, Detach, and Reset.
+    const std::string p50(50, 'a');
+    const std::string p63(63, 'b');
+    const std::vector<std::pair<std::string, std::string>> inline_a = {
+        {p50 + "01", "va0"},
+        {p50 + "02", "va1"},
+        {p50 + "03_12345678901", "va2"},  // 64B
+        {p63 + "0", "va3"},               // 64B
+        {p63 + "1", "va4"},               // 64B, shared=63
+    };
+    const std::vector<std::pair<std::string, std::string>> inline_b = {
+        {"k000000000000000000001", "vb0"},
+        {"k000000000000000000002", "vb1"},
+        {"k000000000000000000003", "vb2"},
+    };
+    const Block block_a = build_block(16, inline_a);
+    const Block block_b = build_block(16, inline_b);
+
+    Block::Iterator inline_iter(block_a, BytewiseComparator());
+    {
+        AllocationSnapshot inline_allocs;
+        AllocationSession record(inline_allocs);
+        ASSERT_TRUE(inline_iter.SeekToFirst().has_value());
+        for (const auto& [k, v] : inline_a) {
+            ASSERT_TRUE(inline_iter.valid());
+            EXPECT_EQ(AsStringView(inline_iter.key()), k);
+            EXPECT_EQ(AsStringView(inline_iter.value()), v);
+            ASSERT_TRUE(inline_iter.Next().has_value());
+        }
+        EXPECT_FALSE(inline_iter.valid());
+        ASSERT_TRUE(inline_iter.Seek(AsBytes(inline_a[3].first)).has_value());
+        ASSERT_TRUE(inline_iter.valid());
+        EXPECT_EQ(AsStringView(inline_iter.key()), inline_a[3].first);
+        inline_iter.Detach();
+        inline_iter.Reset(block_b);
+        ASSERT_TRUE(inline_iter.SeekToFirst().has_value());
+        for (const auto& [k, v] : inline_b) {
+            ASSERT_TRUE(inline_iter.valid());
+            EXPECT_EQ(AsStringView(inline_iter.key()), k);
+            EXPECT_EQ(AsStringView(inline_iter.value()), v);
+            ASSERT_TRUE(inline_iter.Next().has_value());
+        }
+        EXPECT_FALSE(inline_iter.valid());
+        EXPECT_EQ(inline_allocs.calls, 0U);
+    }
+
+    // Part B: Deterministic OOM during overflow_key_ allocation/growth preserves valid(),
+    // current_key_, and value_ unmodified (strong exception guarantee).
+    const std::string shared50(50, 'm');
+    const std::string k0 = shared50 + std::string(20, '0');   // 70B restart (borrowed)
+    const std::string k1 = shared50 + std::string(20, '1');   // 70B (borrowed -> overflow)
+    const std::string k2 = shared50 + std::string(350, '2');  // 400B (overflow -> reallocated overflow)
+    const Block overflow_block = build_block(16, {{k0, "v0"}, {k1, "v1"}, {k2, "v2"}});
+
+    Block::Iterator oom_iter(overflow_block, BytewiseComparator());
+    ASSERT_TRUE(oom_iter.SeekToFirst().has_value());
+    ASSERT_TRUE(oom_iter.valid());
+    ASSERT_EQ(AsStringView(oom_iter.key()), k0);
+
+    // Fail allocation when transitioning borrowed -> overflow (k0 -> k1).
+    {
+        AllocationSnapshot failed;
+        bool threw = false;
+        {
+            AllocationSession fail_first(failed, 0);
+            try {
+                static_cast<void>(oom_iter.Next());
+            } catch (const std::bad_alloc&) {
+                threw = true;
+            }
+        }
+        ASSERT_TRUE(threw);
+        ASSERT_TRUE(oom_iter.valid());
+        EXPECT_EQ(AsStringView(oom_iter.key()), k0);
+        EXPECT_EQ(AsStringView(oom_iter.value()), "v0");
+    }
+
+    // Advance cleanly onto k1 (stored inside overflow_key_).
+    ASSERT_TRUE(oom_iter.Next().has_value());
+    ASSERT_TRUE(oom_iter.valid());
+    ASSERT_EQ(AsStringView(oom_iter.key()), k1);
+
+    // Fail allocation when growing overflow_key_ in-place (k1 70B -> k2 400B).
+    {
+        AllocationSnapshot failed;
+        bool threw = false;
+        {
+            AllocationSession fail_growth(failed, 0);
+            try {
+                static_cast<void>(oom_iter.Next());
+            } catch (const std::bad_alloc&) {
+                threw = true;
+            }
+        }
+        ASSERT_TRUE(threw);
+        ASSERT_TRUE(oom_iter.valid());
+        EXPECT_EQ(AsStringView(oom_iter.key()), k1);
+        EXPECT_EQ(AsStringView(oom_iter.value()), "v1");
+    }
+
+    // Subsequent retry without OOM lands cleanly on k2.
+    ASSERT_TRUE(oom_iter.Next().has_value());
+    ASSERT_TRUE(oom_iter.valid());
+    EXPECT_EQ(AsStringView(oom_iter.key()), k2);
+    EXPECT_EQ(AsStringView(oom_iter.value()), "v2");
+
+    // Part C: Deterministic k-th OOM loop across ReverseCache allocation/growth in Prev().
+    std::size_t reverse_failures = 0;
+    for (std::size_t fail_at = 0; fail_at < 32; ++fail_at) {
+        Block::Iterator rev_iter(overflow_block, BytewiseComparator());
+        ASSERT_TRUE(rev_iter.SeekToLast().has_value());
+        ASSERT_TRUE(rev_iter.valid());
+        ASSERT_EQ(AsStringView(rev_iter.key()), k2);
+        AllocationSnapshot shot;
+        bool threw = false;
+        Status prev1;
+        Status prev2;
+        {
+            AllocationSession fail_k(shot, fail_at);
+            try {
+                prev1 = rev_iter.Prev();
+                if (prev1.has_value()) {
+                    prev2 = rev_iter.Prev();
+                }
+            } catch (const std::bad_alloc&) {
+                threw = true;
+            }
+        }
+        if (!threw) {
+            ASSERT_TRUE(prev1.has_value());
+            ASSERT_TRUE(prev2.has_value());
+            EXPECT_TRUE(rev_iter.valid());
+            EXPECT_EQ(AsStringView(rev_iter.key()), k0);
+            break;
+        }
+        ++reverse_failures;
+        // Positioning cleanly recovers after any OOM during reverse replay.
+        ASSERT_TRUE(rev_iter.SeekToFirst().has_value());
+        ASSERT_TRUE(rev_iter.valid());
+        EXPECT_EQ(AsStringView(rev_iter.key()), k0);
+    }
+    EXPECT_GT(reverse_failures, 0U);
+}
+
+TEST(CacheAllocationTest, TableIteratorReusesBlockIteratorWithoutHeapAllocationsAcrossBlockSwitches) {
+    class MappedBufferFile final : public RandomAccessFile {
+    public:
+        explicit MappedBufferFile(std::vector<std::byte> bytes) : bytes_(std::move(bytes)) {}
+
+        Result<std::size_t> Read(std::uint64_t offset, MutableByteView scratch) const override {
+            if (offset >= bytes_.size()) {
+                return std::size_t{0};
+            }
+            const std::size_t available = bytes_.size() - static_cast<std::size_t>(offset);
+            const std::size_t count = std::min(scratch.size(), available);
+            std::copy_n(bytes_.data() + offset, count, scratch.data());
+            return count;
+        }
+
+        std::optional<ByteView> TryReadView(std::uint64_t offset,
+                                            std::size_t size) const noexcept override {
+            if (offset > bytes_.size() || size > bytes_.size() - static_cast<std::size_t>(offset)) {
+                return std::nullopt;
+            }
+            return ByteView(bytes_.data() + static_cast<std::size_t>(offset), size);
+        }
+
+    private:
+        std::vector<std::byte> bytes_;
+    };
+
+    test_support::MemoryFileSystem file_system;
+    const std::filesystem::path dir("table-iter-zero-alloc");
+    ASSERT_TRUE(file_system.CreateDir(dir).has_value());
+    const std::filesystem::path path = TableFileName(dir, 1);
+    auto writable = file_system.OpenWritable(path);
+    ASSERT_TRUE(writable.has_value());
+
+    const InternalKeyComparator comparator(BytewiseComparator());
+    TableBuilderOptions builder_options;
+    builder_options.compression = BlockCompression::None;
+    builder_options.block_size = 128;  // Force multiple data blocks.
+    TableBuilder builder(std::move(*writable), comparator, builder_options);
+    std::vector<InternalKey> keys;
+    for (int i = 0; i < 40; ++i) {
+        std::string user_key = "user_key_prefix_0000" + std::to_string(100 + i);  // 23B (+8B = 31B)
+        keys.push_back(InternalKey::Create(AsBytes(user_key), 10, ValueKind::Value).value());
+        ASSERT_TRUE(builder.Add(keys.back().encoded(), AsBytes("payload_value_0123456789")).has_value());
+    }
+    ASSERT_TRUE(builder.Finish().has_value());
+
+    const auto contents = file_system.Contents(path);
+    ASSERT_TRUE(contents.has_value());
+    auto opened = Table::Open(std::make_unique<MappedBufferFile>(*contents), contents->size(),
+                              comparator, TableOptions{});
+    ASSERT_TRUE(opened.has_value());
+
+    Table::Iterator iter(**opened);
+    // Warm the first block so optional<Block::Iterator> is emplaced once.
+    ASSERT_TRUE(iter.SeekToFirst().has_value());
+    ASSERT_TRUE(iter.valid());
+
+    AllocationSnapshot switch_allocs;
+    {
+        AllocationSession record(switch_allocs);
+        // Walk across every data block and jump across blocks with Seek().
+        while (iter.valid()) {
+            ASSERT_TRUE(iter.Next().has_value());
+        }
+        for (int idx : {35, 2, 28, 5, 39, 0, 19}) {
+            ASSERT_TRUE(iter.Seek(keys[static_cast<std::size_t>(idx)].encoded()).has_value());
+            ASSERT_TRUE(iter.valid());
+            EXPECT_EQ(iter.key().size(), keys[static_cast<std::size_t>(idx)].encoded().size());
+        }
+    }
+    EXPECT_EQ(switch_allocs.calls, 0U);
+}
+
 }  // namespace
 }  // namespace modern_leveldb

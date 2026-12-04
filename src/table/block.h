@@ -1,6 +1,7 @@
 #ifndef MODERN_LEVELDB_TABLE_BLOCK_H_
 #define MODERN_LEVELDB_TABLE_BLOCK_H_
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -9,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "format/internal_key.h"
 #include "modern_leveldb/base/bytes.h"
 #include "modern_leveldb/base/comparator.h"
 #include "modern_leveldb/base/result.h"
@@ -110,9 +112,16 @@ public:
     Iterator& operator=(Iterator&&) = delete;
     ~Iterator();
 
+    // Rebinds the iterator to another block while retaining reusable key storage.
+    void Reset(const Block& block) noexcept;
+    void Reset(Block&& block) = delete;
+    void Reset(const Block&& block) = delete;
+    // Releases borrowed block pointers while retaining reusable key storage.
+    void Detach() noexcept;
+
     [[nodiscard]] bool valid() const noexcept { return current_ < layout_.entries_end; }
-    [[nodiscard]] ByteView key() const noexcept;
-    [[nodiscard]] ByteView value() const noexcept;
+    [[nodiscard]] ByteView key() const noexcept { return current_key_; }
+    [[nodiscard]] ByteView value() const noexcept { return value_; }
 
     [[nodiscard]] Status SeekToFirst();
     [[nodiscard]] Status SeekToLast();
@@ -121,6 +130,8 @@ public:
     [[nodiscard]] Status Prev();
 
 private:
+    static constexpr std::size_t InlineKeyCapacity = 64;
+
     struct ReverseCache;
 
     void BeginPositioning() noexcept;
@@ -134,6 +145,7 @@ private:
     [[nodiscard]] bool RestartPoint(std::size_t index, std::size_t& offset) const noexcept;
     [[nodiscard]] bool RestartKey(std::size_t index, ByteView& key) noexcept;
     [[nodiscard]] bool SeekToRestartPoint(std::size_t index) noexcept;
+    void RefreshNextRestartOffset() noexcept;
     // False means end or corruption; CurrentStatus distinguishes them at the boundary.
     bool ParseNextEntry();
     [[nodiscard]] bool CommitEntry(const std::byte* key, std::uint32_t shared,
@@ -141,8 +153,12 @@ private:
     [[nodiscard]] bool AdvanceRestartIndex() noexcept;
     bool Corruption() noexcept;
     [[nodiscard]] Status CurrentStatus() const;
-    [[nodiscard]] bool AcceptsKeySize(std::size_t size) const noexcept;
-    [[nodiscard]] int Compare(const ByteView& left, const ByteView& right) const noexcept;
+    [[nodiscard]] bool AcceptsKeySize(std::size_t size) const noexcept {
+        return format_ != BlockKeyFormat::Internal || size >= InternalKeyTrailerSize;
+    }
+    [[nodiscard]] int Compare(const ByteView& left, const ByteView& right) const noexcept {
+        return comparator_->Compare(left, right);
+    }
     void Invalidate() noexcept;
 
     Layout layout_;
@@ -151,11 +167,14 @@ private:
     std::size_t current_;
     std::size_t next_;
     std::size_t restart_index_;
-    std::string key_;
-    // A non-null pointer selects borrowed bytes, including a complete empty key.
-    ByteView borrowed_key_;
+    std::size_t next_restart_offset_;
+    std::array<std::byte, InlineKeyCapacity> inline_key_{};
+    std::string overflow_key_;
+    // Points to borrowed block bytes, inline_key_, overflow_key_, or reverse_cache_.
+    ByteView current_key_;
     ByteView value_;
     std::unique_ptr<ReverseCache> reverse_cache_;
+    bool borrowed_from_block_ = false;
     // Only uninterrupted cached Prev calls share one checked replay context.
     bool reverse_cache_active_ = false;
     // Corruption invalidates the position before setting this error-only latch.

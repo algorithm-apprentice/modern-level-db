@@ -185,21 +185,36 @@ TEST(ShardedLruCacheTest, GrowsItsHashTableWithinOneShard) {
 TEST(ShardedLruCacheTest, DistinguishesDifferentKeysWithTheSameHash) {
     constexpr std::string_view First = "collision-3728";
     constexpr std::string_view Second = "collision-161100";
+    constexpr std::string_view EqualLenA = "aaaa0000";
+    constexpr std::string_view EqualLenB = "!5aaxm'&";
     ASSERT_EQ(Hash32(AsBytes(First), 0U), Hash32(AsBytes(Second), 0U));
+    ASSERT_EQ(EqualLenA.size(), EqualLenB.size());
+    ASSERT_EQ(Hash32(AsBytes(EqualLenA), 0U), Hash32(AsBytes(EqualLenB), 0U));
     Cache cache(32);
     ASSERT_TRUE(cache.Insert(AsBytes(First), std::make_unique<const int>(1), 1).has_value());
     ASSERT_TRUE(cache.Insert(AsBytes(Second), std::make_unique<const int>(2), 1).has_value());
+    ASSERT_TRUE(cache.Insert(AsBytes(EqualLenA), std::make_unique<const int>(3), 1).has_value());
+    ASSERT_TRUE(cache.Insert(AsBytes(EqualLenB), std::make_unique<const int>(4), 1).has_value());
 
     auto first = cache.Lookup(AsBytes(First));
     auto second = cache.Lookup(AsBytes(Second));
+    auto equal_a = cache.Lookup(AsBytes(EqualLenA));
+    auto equal_b = cache.Lookup(AsBytes(EqualLenB));
 
     ASSERT_TRUE(first.has_value());
     ASSERT_TRUE(second.has_value());
+    ASSERT_TRUE(equal_a.has_value());
+    ASSERT_TRUE(equal_b.has_value());
     EXPECT_EQ(**first, 1);
     EXPECT_EQ(**second, 2);
+    EXPECT_EQ(**equal_a, 3);
+    EXPECT_EQ(**equal_b, 4);
     cache.Erase(AsBytes(First));
     EXPECT_FALSE(cache.Lookup(AsBytes(First)).has_value());
     EXPECT_TRUE(cache.Lookup(AsBytes(Second)).has_value());
+    cache.Erase(AsBytes(EqualLenA));
+    EXPECT_FALSE(cache.Lookup(AsBytes(EqualLenA)).has_value());
+    EXPECT_TRUE(cache.Lookup(AsBytes(EqualLenB)).has_value());
 }
 
 TEST(ShardedLruCacheTest, CollisionGrowthKeepsReplacementAndRemainingMappings) {

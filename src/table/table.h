@@ -142,6 +142,8 @@ private:
                                                        const TableReadOptions& options) const;
     [[nodiscard]] Result<TableLookupKind> LookupDataBlock(const Block& block, const LookupKey& key,
                                                           std::vector<std::byte>& value) const;
+    [[nodiscard]] Result<TableLookupKind> LookupInBlockIterator(
+        Block::Iterator& entry, const LookupKey& key, std::vector<std::byte>& value) const;
 
     std::unique_ptr<RandomAccessFile> file_;
     // Offset of the footer, which follows every block.
@@ -199,7 +201,7 @@ public:
     ~Iterator() = default;
 
     // Every positioning call leaves a data block iterator only at a valid entry.
-    [[nodiscard]] bool valid() const noexcept { return data_.has_value(); }
+    [[nodiscard]] bool valid() const noexcept { return data_active_; }
     [[nodiscard]] ByteView key() const noexcept;
     [[nodiscard]] ByteView value() const noexcept;
 
@@ -216,6 +218,7 @@ private:
         Last,
     };
 
+    void DetachData() noexcept;
     [[nodiscard]] Status EnsureIndex();
     // Reads the data block at the index position, or leaves the iterator
     // invalid if the index is.
@@ -234,6 +237,7 @@ private:
     // The current data block outlives its iterator, which is declared after it.
     std::optional<BlockReference> block_;
     std::optional<Block::Iterator> data_;
+    bool data_active_ = false;
 };
 
 }  // namespace modern_leveldb

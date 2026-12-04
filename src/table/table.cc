@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <limits>
 #include <memory>
@@ -504,6 +505,7 @@ void Table::MultiGet(std::span<TableMultiGetItem> items, const TableReadOptions&
     bool index_past_end = false;
     std::optional<BlockHandle> current_handle;
     std::optional<BlockReference> current_block;
+    std::optional<Block::Iterator> data_iter;
 
     for (TableMultiGetItem& item : items) {
         const LookupKey& key = *item.key;
@@ -551,6 +553,9 @@ void Table::MultiGet(std::span<TableMultiGetItem> items, const TableReadOptions&
             index_positioned = true;
             if (!index->valid()) {
                 index_past_end = true;
+                if (data_iter.has_value()) {
+                    data_iter->Detach();
+                }
                 current_handle.reset();
                 current_block.reset();
                 item.result = TableLookupKind::Missing;
@@ -585,16 +590,29 @@ void Table::MultiGet(std::span<TableMultiGetItem> items, const TableReadOptions&
                 item.result = std::unexpected(std::move(block).error());
                 continue;
             }
+            if (data_iter.has_value()) {
+                data_iter->Detach();
+            }
             current_handle = handle;
             current_block.emplace(std::move(*block));
+            if (data_iter.has_value()) {
+                data_iter->Reset(current_block->block());
+            } else {
+                data_iter.emplace(current_block->block(), *block_comparator_, block_key_format_);
+            }
         }
-        item.result = LookupDataBlock(current_block->block(), key, *item.value);
+        item.result = LookupInBlockIterator(*data_iter, key, *item.value);
     }
 }
 
 Result<TableLookupKind> Table::LookupDataBlock(const Block& block, const LookupKey& key,
                                                std::vector<std::byte>& value) const {
     Block::Iterator entry(block, *block_comparator_, block_key_format_);
+    return LookupInBlockIterator(entry, key, value);
+}
+
+Result<TableLookupKind> Table::LookupInBlockIterator(Block::Iterator& entry, const LookupKey& key,
+                                                     std::vector<std::byte>& value) const {
     const Status data_sought = entry.Seek(key.internal_key());
     if (!data_sought.has_value()) {
         return std::unexpected(data_sought.error());
@@ -850,7 +868,7 @@ Status Table::Iterator::Seek(const ByteView& target) {
     if (!loaded.has_value()) {
         return Fail(loaded.error());
     }
-    if (!data_.has_value()) {
+    if (!data_active_) {
         return {};
     }
     const Status data_sought = data_->Seek(target);
@@ -905,25 +923,39 @@ Status Table::Iterator::Prev() {
     return EnterBlock(Edge::Last);
 }
 
+void Table::Iterator::DetachData() noexcept {
+    if (data_.has_value()) {
+        data_->Detach();
+    }
+    block_.reset();
+    block_handle_ = {};
+    data_active_ = false;
+}
+
 Status Table::Iterator::LoadBlock() {
     if (!index_->valid()) {
-        data_.reset();
-        block_.reset();
+        DetachData();
         return {};
     }
     const ByteView handle = index_->value();
-    if (data_.has_value() && std::ranges::equal(handle, block_handle_)) {
+    // Validated index handles are non-empty, so both data pointers are non-null.
+    if (data_active_ && handle.size() == block_handle_.size() &&
+        std::memcmp(handle.data(), block_handle_.data(), handle.size()) == 0) {
         return {};
     }
-    data_.reset();
-    block_.reset();
+    DetachData();
     Result<BlockReference> block = table_->ReadDataBlock(IndexHandle(handle), options_);
     if (!block.has_value()) {
         return std::unexpected(std::move(block).error());
     }
     block_.emplace(std::move(*block));
-    data_.emplace(block_->block(), *table_->block_comparator_, table_->block_key_format_);
+    if (data_.has_value()) {
+        data_->Reset(block_->block());
+    } else {
+        data_.emplace(block_->block(), *table_->block_comparator_, table_->block_key_format_);
+    }
     block_handle_ = handle;
+    data_active_ = true;
     return {};
 }
 
@@ -932,7 +964,7 @@ Status Table::Iterator::EnterBlock(Edge edge) {
     if (!loaded.has_value()) {
         return Fail(loaded.error());
     }
-    if (data_.has_value()) {
+    if (data_active_) {
         Status positioned;
         if (edge == Edge::First) {
             positioned = data_->SeekToFirst();
@@ -951,8 +983,7 @@ Status Table::Iterator::EnterBlock(Edge edge) {
 }
 
 Status Table::Iterator::Fail(Error error) {
-    data_.reset();
-    block_.reset();
+    DetachData();
     return std::unexpected(std::move(error));
 }
 

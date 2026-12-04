@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <new>
@@ -19,10 +20,11 @@ ByteView ShardedLruCacheCore::Entry::key() const noexcept {
 
 bool ShardedLruCacheCore::Entry::Matches(const ByteView& candidate_key,
                                          std::uint32_t candidate_hash) const noexcept {
-    if (hash != candidate_hash) {
+    if (hash != candidate_hash || key_length != candidate_key.size()) {
         return false;
     }
-    return std::ranges::equal(key(), candidate_key);
+    const auto* bytes = reinterpret_cast<const std::byte*>(this) + sizeof(Entry);
+    return key_length == 0 || std::memcmp(bytes, candidate_key.data(), key_length) == 0;
 }
 
 // GCOVR_EXCL_START: GCC emits duplicate constructor ABI clones
