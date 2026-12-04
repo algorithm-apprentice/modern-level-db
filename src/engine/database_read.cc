@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -128,22 +129,25 @@ std::vector<Result<std::optional<std::vector<std::byte>>>> DatabaseEngine::Multi
     }
     stats_.RecordMultiGet(keys.size());
 
-    // Sort larger batches by user key for SSTable/block locality; small batches
-    // skip the permutation allocation and scan in input order.
-    constexpr std::size_t SortThreshold = 8;
-    std::vector<std::size_t> order;
-    const bool sorted = keys.size() > SortThreshold;
-    if (sorted) {
-        order.resize(keys.size());
-        std::iota(order.begin(), order.end(), std::size_t{0});
+    // Sort batches by user key so each worker slice preserves SSTable and
+    // data-block locality for coalesced LookupValues / Table::MultiGet scans.
+    constexpr std::size_t InlineOrderCapacity = 16;
+    std::array<std::size_t, InlineOrderCapacity> inline_order{};
+    std::vector<std::size_t> overflow_order;
+    std::span<std::size_t> order;
+    if (keys.size() <= InlineOrderCapacity) {
+        order = std::span<std::size_t>(inline_order.data(), keys.size());
+    } else {
+        overflow_order.resize(keys.size());
+        order = overflow_order;
+    }
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    if (keys.size() > 1) {
         const Comparator& user_comparator = comparator_.user_comparator();
         std::ranges::stable_sort(order, [&](std::size_t left, std::size_t right) {
             return user_comparator.Compare(keys[left], keys[right]) < 0;
         });
     }
-    const auto index_at = [&](std::size_t pos) noexcept -> std::size_t {
-        return sorted ? order[pos] : pos;
-    };
 
     const TableReadOptions table_options = ReadOptionsFor(options);
     const std::size_t concurrency = std::min(keys.size(), std::max<std::size_t>(1, max_concurrency));
@@ -159,14 +163,9 @@ std::vector<Result<std::optional<std::vector<std::byte>>>> DatabaseEngine::Multi
     std::vector<std::exception_ptr> worker_exceptions(concurrency);
     std::atomic<bool> stopped{false};
 
-    auto lookup_position = [&](std::size_t slot, std::size_t pos) {
-        const std::size_t key_index = index_at(pos);
-        std::vector<std::byte> value;
-        std::optional<SeekCharge> seek;
-        const LookupKey lookup_key = LookupKey::CreateTrusted(keys[key_index], sequence);
-        Result<bool> found =
-            LookupValue(mutable_memtable, immutable_memtables, version, table_cache_, comparator_,
-                        lookup_key, value, seek, table_options);
+    auto record_result = [&](std::size_t slot, std::size_t key_index, Result<bool> found,
+                             std::vector<std::byte>& value,
+                             const std::optional<SeekCharge>& seek) {
         if (seek.has_value() && (**seek->file).allowed_seeks.Decrement() <= 0 &&
             !seek_statistics_.HasRecordedHint() && !worker_seeks[slot].has_value()) {
             worker_seeks[slot] = seek;
@@ -182,11 +181,42 @@ std::vector<Result<std::optional<std::vector<std::byte>>>> DatabaseEngine::Multi
 
     auto run_slice = [&](std::size_t slot, std::size_t begin, std::size_t end) noexcept {
         try {
-            for (std::size_t pos = begin; pos < end; ++pos) {
-                if (stopped.load(std::memory_order_acquire)) {
-                    return;
-                }
-                lookup_position(slot, pos);
+            // GCOVR_EXCL_START: timing-dependent sibling cancellation on worker exception
+            if (stopped.load(std::memory_order_acquire)) {
+                return;
+            }
+            // GCOVR_EXCL_STOP
+            const std::size_t count = end - begin;
+            if (count == 1) {
+                const std::size_t key_index = order[begin];
+                std::vector<std::byte> value;
+                std::optional<SeekCharge> seek;
+                const LookupKey lookup_key = LookupKey::CreateTrusted(keys[key_index], sequence);
+                Result<bool> found =
+                    LookupValue(mutable_memtable, immutable_memtables, version, table_cache_,
+                                comparator_, lookup_key, value, seek, table_options);
+                record_result(slot, key_index, std::move(found), value, seek);
+                return;
+            }
+            std::vector<LookupKey> lookup_keys;
+            lookup_keys.reserve(count);
+            std::vector<std::vector<std::byte>> values(count);
+            std::vector<BatchLookupRequest> requests(count);
+            for (std::size_t i = 0; i < count; ++i) {
+                lookup_keys.push_back(LookupKey::CreateTrusted(keys[order[begin + i]], sequence));
+                requests[i].key = &lookup_keys.back();
+                requests[i].value = &values[i];
+            }
+            LookupValues(mutable_memtable, immutable_memtables, version, table_cache_, comparator_,
+                         requests, table_options, &stopped);
+            // GCOVR_EXCL_START: timing-dependent sibling cancellation on worker exception
+            if (stopped.load(std::memory_order_acquire)) {
+                return;
+            }
+            // GCOVR_EXCL_STOP
+            for (std::size_t i = 0; i < count; ++i) {
+                record_result(slot, order[begin + i], std::move(requests[i].result), values[i],
+                              requests[i].seek);
             }
         } catch (...) {
             worker_exceptions[slot] = std::current_exception();
@@ -195,9 +225,7 @@ std::vector<Result<std::optional<std::vector<std::byte>>>> DatabaseEngine::Multi
     };
 
     if (concurrency == 1) {
-        for (std::size_t pos = 0; pos < keys.size(); ++pos) {
-            lookup_position(0, pos);
-        }
+        run_slice(0, 0, keys.size());
     } else {
         const std::size_t helper_count = concurrency - 1;
         read_pool_.EnsureWorkers(helper_count);

@@ -54,8 +54,10 @@ Dependency<Clock> PrepareClock(const DatabaseEngineOptions& options) {
 }
 
 TableOptions ReadTableOptions(const DatabaseEngineOptions& options, BlockCache* block_cache) {
-    TableOptions table_options{.filter_policy = options.table_options.filter_policy,
-                               .block_cache = block_cache};
+    TableOptions table_options{
+        .filter_policy = options.table_options.filter_policy,
+        .block_cache = block_cache,
+        .cache_index_and_filter_blocks = options.cache_index_and_filter_blocks};
     return table_options;
 }
 

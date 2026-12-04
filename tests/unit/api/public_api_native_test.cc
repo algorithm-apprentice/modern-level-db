@@ -1039,5 +1039,59 @@ TEST(PublicDatabaseTest, ReportsStatsAndSupportsBoundedIteratorsWithOwnedBounds)
     ASSERT_TRUE(moved.Close().has_value());
 }
 
+TEST(PublicDatabaseTest, SupportsBlockCacheBudgetedIndexAndFilterBlocksAcrossPolicies) {
+    for (const BlockCachePolicy policy : {BlockCachePolicy::Lru, BlockCachePolicy::Clock}) {
+        SCOPED_TRACE(static_cast<int>(policy));
+        TemporaryDatabaseDirectory directory;
+        auto cache = CreateBlockCacheWithOptions({.capacity = 1 << 20, .policy = policy});
+        ASSERT_TRUE(cache.has_value()) << cache.error().ToString();
+
+        Options options = CreatingOptions();
+        options.allow_mmap_reads = false;
+        options.block_cache = *cache;
+        options.cache_index_and_filter_blocks = true;
+        options.bloom_bits_per_key = 10;
+
+        auto opened = Database::Open(options, directory.path());
+        ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+        Database database = std::move(*opened);
+
+        for (int i = 0; i < 32; ++i) {
+            ASSERT_TRUE(database
+                            .Put(AsBytes("k" + std::to_string(100 + i)),
+                                 AsBytes("v" + std::to_string(i)))
+                            .has_value());
+        }
+        ASSERT_TRUE(database.Flush().has_value());
+
+        // Single Get, MultiGet, and Iterator all succeed with cached index & filter blocks.
+        const auto got = database.Get(AsBytes("k105"));
+        ASSERT_TRUE(got.has_value() && got->has_value());
+        EXPECT_EQ(Text(**got), "v5");
+        EXPECT_GT(BlockCacheCharge(**cache), 0U);
+
+        const std::vector<ByteView> keys{AsBytes("k120"), AsBytes("k101"), AsBytes("k102"),
+                                         AsBytes("missing")};
+        const auto batch = database.MultiGet(keys);
+        ASSERT_TRUE(batch.has_value());
+        ASSERT_EQ(batch->size(), 4U);
+        EXPECT_EQ(Text(**(*batch)[0]), "v20");
+        EXPECT_EQ(Text(**(*batch)[1]), "v1");
+        EXPECT_EQ(Text(**(*batch)[2]), "v2");
+        EXPECT_FALSE((*batch)[3]->has_value());
+
+        auto iter = database.NewIterator();
+        ASSERT_TRUE(iter.has_value());
+        ASSERT_TRUE(iter->SeekToFirst().has_value());
+        int count = 0;
+        while (iter->valid()) {
+            ++count;
+            ASSERT_TRUE(iter->Next().has_value());
+        }
+        EXPECT_EQ(count, 32);
+        ASSERT_TRUE(database.Close().has_value());
+    }
+}
+
 }  // namespace
 }  // namespace modern_leveldb

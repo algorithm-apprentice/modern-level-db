@@ -85,6 +85,8 @@ struct DatabaseEngineOptions {
     bool reuse_table_readers = false;
     // Maximum number of write buffers (1 mutable + remaining queued immutables).
     std::size_t max_write_buffer_number = 2;
+    // Places heap-allocated SSTable index and filter blocks in block_cache.
+    bool cache_index_and_filter_blocks = false;
 
     // Clips resource policy to supported ranges: max_open_files to 74
     // through 50,000, memtable_size_threshold to 64 KiB through 1 GiB, max_file_size to

@@ -801,5 +801,60 @@ TEST_F(DatabaseTest, LockFreeIteratorsBoundedScansAndEngineStatsTrackMaintenance
     EXPECT_GT(stats.obsolete_files_removed, 0U);
 }
 
+TEST_F(DatabaseTest, MultiGetCoalescesLargeBatchesAndSupportsCachedIndexAndFilterBlocks) {
+    BlockCache cache(1 << 20);
+    DatabaseEngineOptions opts = options_;
+    opts.executor = nullptr;
+    opts.block_cache = &cache;
+    opts.cache_index_and_filter_blocks = true;
+    opts.table_options.filter_policy = BloomFilterPolicy(10);
+    opts.table_options.block_size = 256;
+    auto opened = DatabaseEngine::Open(opts, directory_ / "cached-meta-multiget");
+    ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+    auto database = std::move(*opened);
+
+    for (int i = 0; i < 40; ++i) {
+        ASSERT_TRUE(Put(*database, "key-" + std::to_string(100 + i),
+                        "value-" + std::to_string(i))
+                        .has_value());
+    }
+    ASSERT_TRUE(database->FlushMemTable().has_value());
+
+    // Single-key MultiGet exercises the fast single-key path (no sort, no batch vector).
+    {
+        const std::array<ByteView, 1> one{AsBytes("key-100")};
+        const auto single = database->MultiGet(one, {}, 1);
+        ASSERT_EQ(single.size(), 1U);
+        ASSERT_TRUE(single[0].has_value() && single[0]->has_value());
+        EXPECT_EQ(AsStringView(**single[0]), "value-0");
+    }
+
+    // Batch > 16 keys exercises overflow_order + LookupValues + cached index/filter hits.
+    std::vector<std::string> storage;
+    for (int i = 39; i >= 0; --i) {
+        storage.push_back("key-" + std::to_string(100 + i));
+    }
+    storage.push_back("key-999-missing");
+    std::vector<ByteView> query;
+    query.reserve(storage.size());
+    for (const auto& s : storage) {
+        query.push_back(AsBytes(s));
+    }
+
+    for (const std::size_t concurrency : {std::size_t{1}, std::size_t{4}}) {
+        const auto results = database->MultiGet(query, {}, concurrency);
+        ASSERT_EQ(results.size(), query.size());
+        for (int i = 0; i < 40; ++i) {
+            ASSERT_TRUE(results[static_cast<std::size_t>(i)].has_value());
+            ASSERT_TRUE(results[static_cast<std::size_t>(i)]->has_value());
+            EXPECT_EQ(AsStringView(**results[static_cast<std::size_t>(i)]),
+                      "value-" + std::to_string(39 - i));
+        }
+        ASSERT_TRUE(results[40].has_value());
+        EXPECT_FALSE(results[40]->has_value());
+    }
+    EXPECT_GT(cache.total_charge(), 0U);
+}
+
 }  // namespace database_test
 }  // namespace modern_leveldb

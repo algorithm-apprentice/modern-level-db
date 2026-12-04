@@ -47,6 +47,17 @@ private:
     std::vector<std::byte> result_;
 };
 
+// Validated full-table filter metadata allowing zero-copy probing over cached bytes.
+struct FullFilterMetadata {
+    std::uint32_t regions;
+    std::uint32_t probes;
+    full_filter_detail::Probe probe;
+
+    [[nodiscard]] bool SameLayout(const FullFilterMetadata& other) const noexcept {
+        return regions == other.regions && probes == other.probes;
+    }
+};
+
 // A validated, versioned full-table filter. BlockContents owns backing storage
 // or borrows immutable file bytes; a borrowing reader must not outlive that file.
 class FullFilterReader final {
@@ -61,6 +72,19 @@ public:
     ~FullFilterReader() = default;
 
     [[nodiscard]] bool KeyMayMatch(ByteView user_key) const noexcept;
+    [[nodiscard]] static bool KeyMayMatch(ByteView data, const FullFilterMetadata& metadata,
+                                          ByteView user_key) noexcept;
+    [[nodiscard]] FullFilterMetadata metadata() const noexcept {
+        return {.regions = regions_, .probes = probes_, .probe = probe_};
+    }
+    [[nodiscard]] bool cacheable() const noexcept { return contents_.cacheable(); }
+    // Transfers backing bytes out for external caching; the moved-from reader
+    // must only be destroyed afterward.
+    [[nodiscard]] BlockContents ReleaseContents() && noexcept {
+        regions_ = 0;
+        probes_ = 0;
+        return std::move(contents_);
+    }
 
 private:
     FullFilterReader(BlockContents contents, std::uint32_t regions, std::uint32_t probes) noexcept;

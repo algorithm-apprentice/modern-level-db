@@ -78,6 +78,10 @@ struct Options {
     // Maximum number of write buffers (1 active mutable + remaining queued
     // immutables awaiting flush). Values outside [2, 64] are clamped during Open.
     std::size_t max_write_buffer_number = 2;
+    // Places heap-allocated SSTable index and filter blocks in the BlockCache
+    // (subject to its byte budget and eviction policy) rather than pinning them
+    // inline per open Table. Zero-copy mmap-borrowed blocks remain inline.
+    bool cache_index_and_filter_blocks = false;
 };
 
 struct ReadOptions {

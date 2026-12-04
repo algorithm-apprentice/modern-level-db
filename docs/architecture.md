@@ -369,7 +369,12 @@ The opaque decoded-block cache selects either a heap-owned `ShardedLruCache` or
 an in-place `ClockBlockCache` inside a compact variant (`sizeof(BlockCache) <= 32`)
 so CLOCK caches do not embed inactive 16-shard LRU storage. Both cache backends
 share `src/cache/sharding.h` hashing/sharding helpers and align shards to 64-byte
-cache lines. See [ADR-0088](adr/0088-read-efficient-clock-block-cache.md).
+cache lines. When `Options::cache_index_and_filter_blocks` is enabled, heap-owned
+SSTable index and filter payloads also participate in `BlockCache` eviction under
+collision-free per-table metadata keys, and `LookupValues` / `TableCache::MultiGet`
+/ `Table::MultiGet` coalesce sorted batch lookups per SSTable and data block. See
+[ADR-0088](adr/0088-read-efficient-clock-block-cache.md) and
+[ADR-0097](adr/0097-table-multiget-coalescing-and-cached-metadata-blocks.md).
 
 The 8-layer include and upward-`friend` DAG above is enforced automatically in CI
 by `tools/check_layer_dag.py`.

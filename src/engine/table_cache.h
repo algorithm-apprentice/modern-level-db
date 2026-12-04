@@ -8,6 +8,7 @@
 #include <expected>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -153,20 +154,54 @@ public:
                          options);
     }
 
+    // Batched lookup over items ordered in non-decreasing comparator order of
+    // key->internal_key(). Pins or looks up the table once for the entire batch.
+    [[nodiscard]] Status MultiGet(std::uint64_t file_number, std::uint64_t file_size,
+                                  std::span<TableMultiGetItem> items,
+                                  const TableReadOptions& options = {}) {
+        if (auto* unique = std::get_if<UniqueTables>(&tables_)) {
+            auto found = FindUnique(*unique, file_number, file_size);
+            if (!found.has_value()) {
+                return std::unexpected(std::move(found).error());
+            }
+            (*found)->MultiGet(items, options);
+            return {};
+        }
+        return MultiGetShared(std::get<SharedTables>(tables_), file_number, file_size, items,
+                              options);
+    }
+
     // Stops caching the table of the file number. Handles stay valid, and a Find
     // that is opening the file may cache it again, so before deleting a table
     // file the caller must ensure that no Find for it can run.
     void Evict(std::uint64_t file_number);
 
 private:
+    struct SharedTableLease {
+        std::variant<TableOwner, Handle> pin;
+
+        [[nodiscard]] const Table& table() const noexcept {
+            if (const auto* owner = std::get_if<TableOwner>(&pin)) {
+                return **owner;
+            }
+            return std::get<Handle>(pin).value();
+        }
+    };
+
     // Both Unique point Get and outward Find retain this original typed pin.
     [[nodiscard]] Result<UniqueTables::Handle> FindUnique(UniqueTables& tables,
                                                           std::uint64_t file_number,
                                                           std::uint64_t file_size);
+    [[nodiscard]] Result<SharedTableLease> FindSharedTable(SharedTables& shared,
+                                                           std::uint64_t file_number,
+                                                           std::uint64_t file_size);
     [[nodiscard]] Result<TableLookupKind> GetShared(SharedTables& shared, std::uint64_t file_number,
                                                     std::uint64_t file_size, const LookupKey& key,
                                                     std::vector<std::byte>& value,
                                                     const TableReadOptions& options);
+    [[nodiscard]] Status MultiGetShared(SharedTables& shared, std::uint64_t file_number,
+                                        std::uint64_t file_size, std::span<TableMultiGetItem> items,
+                                        const TableReadOptions& options);
     [[nodiscard]] Result<std::unique_ptr<Table>> OpenTable(std::uint64_t file_number,
                                                            std::uint64_t file_size,
                                                            SharedTables* shared);

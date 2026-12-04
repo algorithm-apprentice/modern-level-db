@@ -180,15 +180,24 @@ bool FilterBlockReader::OffsetsAreValid() const noexcept {
     return true;
 }
 
-bool FilterBlockReader::KeyMayMatch(std::uint64_t block_offset,
-                                    const ByteView& key) const noexcept {
+bool FilterBlockReader::KeyMayMatch(ByteView data, const FilterBlockMetadata& metadata,
+                                    std::uint64_t block_offset, const ByteView& key) noexcept {
     const std::uint64_t index = block_offset >> FilterRangeShift;
-    if (index >= filter_count_) {
+    if (index >= metadata.filter_count) {
         return true;
     }
-    const std::uint32_t start = FilterOffset(static_cast<std::size_t>(index));
-    const std::uint32_t limit = FilterOffset(static_cast<std::size_t>(index) + 1);
-    return policy_.KeyMayMatch(key, contents_.data().subspan(start, limit - start));
+    const auto offset_at = [&](std::size_t pos) noexcept {
+        return DecodeFixedTrusted<std::uint32_t>(
+            data.subspan(metadata.array_offset + Fixed32Size * pos).first<Fixed32Size>());
+    };
+    const std::uint32_t start = offset_at(static_cast<std::size_t>(index));
+    const std::uint32_t limit = offset_at(static_cast<std::size_t>(index) + 1);
+    return metadata.policy.KeyMayMatch(key, data.subspan(start, limit - start));
+}
+
+bool FilterBlockReader::KeyMayMatch(std::uint64_t block_offset,
+                                    const ByteView& key) const noexcept {
+    return KeyMayMatch(contents_.data(), metadata(), block_offset, key);
 }
 
 }  // namespace modern_leveldb
