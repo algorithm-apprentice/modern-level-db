@@ -227,14 +227,16 @@ public:
 
 private:
     void StartUserKey(ByteView key) {
-        if (!user_key_.has_value() || comparator_.Compare(key, *user_key_) != 0) {
-            user_key_.emplace(key.begin(), key.end());
+        if (!has_user_key_ || comparator_.Compare(key, user_key_) != 0) {
+            user_key_.assign(key.begin(), key.end());
+            has_user_key_ = true;
             last_sequence_.reset();
         }
     }
 
     const Comparator& comparator_;
-    std::optional<std::vector<std::byte>> user_key_;
+    std::vector<std::byte> user_key_;
+    bool has_user_key_ = false;
     std::optional<SequenceNumber> last_sequence_;
 };
 
