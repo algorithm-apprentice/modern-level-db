@@ -2479,5 +2479,89 @@ TEST_F(TableTest, PrefixFilterSupportsInlineMappedCachedFallbackAndCorruptionChe
     }
 }
 
+TEST_F(TableTest, ApproximateOffsetOfTracksBlockOffsetsEndAndCachedIndexErrors) {
+    TableBuilderOptions bopts;
+    bopts.block_size = 128;
+    bopts.restart_interval = 4;
+    std::vector<Entry> entries;
+    for (int i = 0; i < 30; ++i) {
+        const std::string key = "k" + std::to_string(100 + i);
+        const std::string val(40, static_cast<char>('a' + (i % 26)));
+        entries.push_back({.key = Key(key, 1), .value = Materialize(AsBytes(val))});
+    }
+    const std::vector<std::byte> bytes = BuildTable(entries, bopts, comparator_);
+
+    // Inline index: monotonically non-decreasing offsets across blocks, ending at blocks_end.
+    {
+        const auto table = Open(bytes);
+        ASSERT_NE(table, nullptr);
+        const auto first = table->ApproximateOffsetOf(Key("k000", 1));
+        const auto mid = table->ApproximateOffsetOf(Key("k115", 1));
+        const auto late = table->ApproximateOffsetOf(Key("k129", 1));
+        const auto past = table->ApproximateOffsetOf(Key("z999", 1));
+        ASSERT_TRUE(first.has_value() && mid.has_value() && late.has_value() && past.has_value());
+        EXPECT_EQ(*first, 0U);
+        EXPECT_GT(*mid, *first);
+        EXPECT_GE(*late, *mid);
+        EXPECT_EQ(*past, bytes.size() - FooterSize);
+        EXPECT_GT(*past, *late);
+
+        // Short / malformed internal keys are rejected on Internal-format tables.
+        ExpectError(table->ApproximateOffsetOf(AsBytes("short")), ErrorCode::Corruption);
+        std::vector<std::byte> bad_kind(9, std::byte{0});
+        bad_kind[1] = std::byte{5};
+        ExpectError(table->ApproximateOffsetOf(bad_kind), ErrorCode::Corruption);
+    }
+
+    // Arbitrary-key table accepts arbitrary keys directly without internal-key validation.
+    {
+        TableOptions arbitrary_opts;
+        arbitrary_opts.block_key_format = BlockKeyFormat::Arbitrary;
+        const auto arbitrary_table = Open(bytes, arbitrary_opts);
+        ASSERT_NE(arbitrary_table, nullptr);
+        const auto off = arbitrary_table->ApproximateOffsetOf(AsBytes("k115"));
+        ASSERT_TRUE(off.has_value());
+        EXPECT_GT(*off, 0U);
+    }
+
+    // Empty (0-entry) table returns blocks_end_ for any valid internal key.
+    {
+        const std::vector<std::byte> empty_bytes = BuildTable({}, bopts, comparator_);
+        const auto empty_table = Open(empty_bytes);
+        ASSERT_NE(empty_table, nullptr);
+        const auto off = empty_table->ApproximateOffsetOf(Key("k100", 1));
+        ASSERT_TRUE(off.has_value());
+        EXPECT_EQ(*off, empty_bytes.size() - FooterSize);
+    }
+
+    // Cached index block: fill_cache = false does not populate cache on reload and propagates I/O error.
+    {
+        BlockCache cache(1 << 20);
+        TableOptions topts;
+        topts.block_cache = &cache;
+        topts.cache_index_and_filter_blocks = true;
+        const auto table = Open(bytes, topts);
+        ASSERT_NE(table, nullptr);
+        const std::size_t usage_after_open = cache.total_charge();
+        const auto cached_mid = table->ApproximateOffsetOf(Key("k115", 1), {.fill_cache = false});
+        ASSERT_TRUE(cached_mid.has_value());
+        EXPECT_GT(*cached_mid, 0U);
+        EXPECT_EQ(cache.total_charge(), usage_after_open);
+
+        BlockCache zero(0);
+        topts.block_cache = &zero;
+        const auto uncached_table = Open(bytes, topts);
+        ASSERT_NE(uncached_table, nullptr);
+        const auto mid = uncached_table->ApproximateOffsetOf(Key("k115", 1), {.fill_cache = false});
+        ASSERT_TRUE(mid.has_value());
+        EXPECT_GT(*mid, 0U);
+        EXPECT_EQ(zero.total_charge(), 0U);
+
+        state_->fail_read_call = state_->read_calls.load() + 1;
+        ExpectError(uncached_table->ApproximateOffsetOf(Key("k115", 1)), ErrorCode::Io);
+        state_->fail_read_call.reset();
+    }
+}
+
 }  // namespace
 }  // namespace modern_leveldb

@@ -2,6 +2,7 @@
 #define MODERN_LEVELDB_DB_H_
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -24,6 +25,12 @@ class DatabaseState;
 }
 
 using OwningReadResult = Result<std::optional<std::vector<std::byte>>>;
+
+// Half-open user-key range [start, limit) for Database::GetApproximateSizes.
+struct KeyRange {
+    ByteView start{};
+    ByteView limit{};
+};
 
 // Owns access to one exclusively locked database directory. Concurrent operations
 // are supported, but moving or destroying this handle must not race with its use.
@@ -79,6 +86,12 @@ public:
     // Captures cumulative maintenance, batch-read, and backpressure counters
     // without locking or I/O.
     [[nodiscard]] Result<DatabaseStats> GetStats();
+    // Estimates approximate on-disk SSTable bytes covered by each [start, limit)
+    // range without reading data blocks or re-caching evicted index blocks
+    // (cold TableCache opens still follow Options::cache_index_and_filter_blocks).
+    // Inverted or empty ranges yield 0.
+    [[nodiscard]] Result<std::vector<std::uint64_t>> GetApproximateSizes(
+        std::span<const KeyRange> ranges);
     // Flushes the current mutable memtable to an SSTable and waits for completion.
     [[nodiscard]] Status Flush();
     // Compacts files overlapping [begin, end] (unbounded when omitted).
@@ -95,6 +108,19 @@ private:
 
     std::shared_ptr<detail::DatabaseState> state_;
 };
+
+// Destroys recognized database files inside `directory` after acquiring its
+// exclusive LOCK file (returning Busy if the database is open). Unrecognized
+// files are left untouched, and `directory` is removed when empty. Returns OK
+// if `directory` does not exist.
+[[nodiscard]] Status DestroyDatabase(Options options, std::filesystem::path directory);
+
+// Attempts to recover surviving WAL records and SSTables in a damaged database
+// directory, resolving overlapping key ranges into disjoint SSTables at Level 1,
+// writing a fresh MANIFEST and CURRENT, and archiving replaced or damaged files
+// under `directory / "lost"`. Acquires the exclusive LOCK file (returning Busy
+// if the database is open).
+[[nodiscard]] Status RepairDatabase(Options options, std::filesystem::path directory);
 
 }  // namespace modern_leveldb
 

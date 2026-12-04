@@ -114,6 +114,11 @@ struct DatabaseEngineReadOptions {
     bool prefix_same_as_start = false;
 };
 
+struct ApproximateSizeRange {
+    ByteView start{};
+    ByteView limit{};
+};
+
 struct DatabaseEngineLevelState {
     std::size_t file_count = 0;
     std::uint64_t file_bytes = 0;
@@ -211,6 +216,12 @@ public:
     // Returns cumulative maintenance, batch-read, and backpressure counters
     // without locking or I/O.
     [[nodiscard]] DatabaseEngineStats GetStats() const noexcept;
+
+    // Estimates approximate on-disk SSTable bytes spanning each [start, limit)
+    // user-key range in the current version without acquiring mutex_ or filling
+    // the block cache. Inverted or empty ranges yield 0.
+    [[nodiscard]] Result<std::vector<std::uint64_t>> GetApproximateSizes(
+        std::span<const ApproximateSizeRange> ranges);
 
     // Switches to a new memtable, even an empty one, and waits until the old one
     // is flushed. Returns the sticky error if there is one.

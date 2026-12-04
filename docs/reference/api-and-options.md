@@ -20,9 +20,22 @@ exceptions.
 | `GetSnapshot` | Returns an RAII visibility pin |
 | `GetState` | Returns an owning, no-I/O snapshot of LSM and maintenance state |
 | `GetStats` | Returns cumulative, lock-free maintenance, batch-read, and write-backpressure counters |
+| `GetApproximateSizes` | Estimates approximate on-disk SSTable bytes for each half-open `KeyRange` `[start, limit)` without reading data blocks or re-caching evicted index blocks |
 | `Flush` | Forces the active memtable to flush to an immutable SSTable |
 | `CompactRange` | Runs bounded manual compaction across overlapping levels for `[begin, end]` |
 | `Close` | Explicitly closes the WAL, drains background maintenance, and surfaces any close or latched sticky error; the directory lock is released once all live child handles are destroyed |
+
+Free operational functions `DestroyDatabase(options, directory)` and
+`RepairDatabase(options, directory)` (also declared in
+[`db.h`](../../include/modern_leveldb/db.h)) acquire the exclusive `LOCK` file
+(returning `Busy` while a database is open). `DestroyDatabase` removes
+recognized database files without touching unrecognized user files and removes
+the directory when empty (succeeding idempotently if missing). `RepairDatabase`
+converts surviving WAL batches, scans/salvages intact, filter-damaged, or
+partially readable SSTables, merges overlapping key ranges into strictly
+disjoint Level 1 SSTables, installs a fresh `MANIFEST` and `CURRENT`, and
+archives superseded or damaged files under `directory / "lost"` with unique
+names. See [ADR-0101](../adr/0101-approximate-sizes-destroy-and-repair.md).
 
 `GetState()` returns a `DatabaseStateSnapshot`, an independent point-in-time
 value that remains valid after later database activity or destruction.

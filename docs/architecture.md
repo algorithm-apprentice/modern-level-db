@@ -363,7 +363,13 @@ directly into the shallowest active `base_level` without jumping over non-empty
 shallower levels; when `Options::background_write_rate_bytes_per_sec > 0`, a
 shared `Clock`-driven `RateLimiter` paces background flush and compaction
 SSTable writes (interruptible on `Close()`, never throttling foreground WAL
-writes) ([ADR-0100](adr/0100-dynamic-level-bytes-and-background-rate-limiter.md)). When a caller
+writes) ([ADR-0100](adr/0100-dynamic-level-bytes-and-background-rate-limiter.md)).
+`Database::GetApproximateSizes` estimates on-disk SSTable range bytes lock-free
+via `SuperVersionGuard` and `Table::ApproximateOffsetOf`, while
+`DestroyDatabase` and `RepairDatabase` (`src/engine/maintenance.cc`) provide
+exclusive-locked teardown and streaming offline salvage into disjoint Level 1
+SSTables with collision-safe `lost/` archival
+([ADR-0101](adr/0101-approximate-sizes-destroy-and-repair.md)). When a caller
 injects a single `BackgroundExecutor`, a shared dispatcher runs both work
 classes with flush priority.
 
