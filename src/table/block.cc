@@ -166,6 +166,10 @@ Result<Block> Block::Create(BlockContents contents) {
     return Block(std::move(contents), entries_end, *restart_count);
 }
 
+Block Block::CreateRaw(BlockContents contents) noexcept {
+    return Block(std::move(contents), 0, 0);
+}
+
 // GCOVR_EXCL_START: GCC emits duplicate constructor ABI clones
 Block::Block(BlockContents contents, std::size_t entries_end, std::size_t restart_count) noexcept
     : contents_(std::move(contents)),

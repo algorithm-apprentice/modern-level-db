@@ -359,15 +359,19 @@ TEST_F(InternalMultiGetTest, ActualEngineReadFailuresKeepTheirCodesAndOtherKeyRe
                           AsBytes("a")};
     const auto results = detail::ReadBatch(state_, keys, {}, nullptr, 1);
     ASSERT_EQ(results.size(), keys.size());
+    // Keys are sorted into {"a"[0], "a"[4], "b"[1], "c"[2], "missing"[3]} before
+    // Table::MultiGet: reads #1/#2 fail the two "a" probes, read #3 loads the
+    // shared data block for "b", and "c" coalesces onto that pinned block with no
+    // fourth file read.
     ASSERT_FALSE(results[0].has_value());
     EXPECT_EQ(results[0].error().code(), ErrorCode::Io);
-    ASSERT_FALSE(results[1].has_value());
-    EXPECT_EQ(results[1].error().code(), ErrorCode::Corruption);
+    EXPECT_EQ(Value(results[1]), "B");
     EXPECT_EQ(Value(results[2]), "C");
     ASSERT_TRUE(results[3].has_value());
     EXPECT_FALSE(results[3]->has_value());
-    EXPECT_EQ(Value(results[4]), "A");
-    EXPECT_EQ(reads, 4U);
+    ASSERT_FALSE(results[4].has_value());
+    EXPECT_EQ(results[4].error().code(), ErrorCode::Corruption);
+    EXPECT_EQ(reads, 3U);
     EXPECT_FALSE(engine().GetState().value().sticky_error.has_value());
     EXPECT_EQ(engine().GetState().value().snapshot_count, 0U);
 }

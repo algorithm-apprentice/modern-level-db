@@ -49,6 +49,17 @@ private:
     std::vector<std::uint32_t> filter_offsets_;
 };
 
+// Validated legacy filter metadata allowing zero-copy probing over cached bytes.
+struct FilterBlockMetadata {
+    BloomFilterPolicy policy;
+    std::size_t array_offset;
+    std::size_t filter_count;
+
+    [[nodiscard]] bool SameLayout(const FilterBlockMetadata& other) const noexcept {
+        return array_offset == other.array_offset && filter_count == other.filter_count;
+    }
+};
+
 // Answers filter queries from validated owned or borrowed block contents.
 // Borrowed backing bytes must remain alive and unchanged for the reader's lifetime;
 // owning the BlockContents wrapper does not extend the backing file's lifetime.
@@ -68,6 +79,20 @@ public:
     // Returns false only if no key of the data block at block_offset can equal
     // key. An offset beyond the last filter may match.
     [[nodiscard]] bool KeyMayMatch(std::uint64_t block_offset, const ByteView& key) const noexcept;
+    [[nodiscard]] static bool KeyMayMatch(ByteView data, const FilterBlockMetadata& metadata,
+                                          std::uint64_t block_offset,
+                                          const ByteView& key) noexcept;
+    [[nodiscard]] FilterBlockMetadata metadata() const noexcept {
+        return {.policy = policy_, .array_offset = array_offset_, .filter_count = filter_count_};
+    }
+    [[nodiscard]] bool cacheable() const noexcept { return contents_.cacheable(); }
+    // Transfers backing bytes out for external caching; the moved-from reader
+    // must only be destroyed afterward.
+    [[nodiscard]] BlockContents ReleaseContents() && noexcept {
+        array_offset_ = 0;
+        filter_count_ = 0;
+        return std::move(contents_);
+    }
 
 private:
     FilterBlockReader(BlockContents contents, BloomFilterPolicy policy, std::size_t array_offset,

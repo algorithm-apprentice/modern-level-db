@@ -109,10 +109,15 @@ FullFilterReader::FullFilterReader(BlockContents contents, std::uint32_t regions
       probes_(probes),
       probe_(full_filter_detail::RuntimeProbe()) {}
 
+bool FullFilterReader::KeyMayMatch(ByteView data, const FullFilterMetadata& metadata,
+                                   ByteView user_key) noexcept {
+    const auto region = RegionOf(Hash32(user_key, BucketSeed), metadata.regions);
+    const auto* region_data = data.data() + HeaderBytes + std::size_t{region} * RegionBytes;
+    return metadata.probe(Hash32(user_key, ProbeSeed), metadata.probes, region_data);
+}
+
 bool FullFilterReader::KeyMayMatch(ByteView user_key) const noexcept {
-    const auto region = RegionOf(Hash32(user_key, BucketSeed), regions_);
-    const auto* data = contents_.data().data() + HeaderBytes + std::size_t{region} * RegionBytes;
-    return probe_(Hash32(user_key, ProbeSeed), probes_, data);
+    return KeyMayMatch(contents_.data(), metadata(), user_key);
 }
 
 }  // namespace modern_leveldb

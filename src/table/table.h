@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -31,6 +32,9 @@ struct TableOptions {
     // Production tables contain internal keys. Direct format tests may select
     // arbitrary bytewise keys explicitly.
     BlockKeyFormat block_key_format = BlockKeyFormat::Internal;
+    // Places heap-allocated index and filter blocks in block_cache rather than
+    // pinning them inline on each Table. Zero-copy mmap-borrowed blocks stay inline.
+    bool cache_index_and_filter_blocks = false;
 };
 
 struct TableReadOptions {
@@ -42,6 +46,14 @@ enum class TableLookupKind {
     Missing,
     Value,
     Deletion,
+};
+
+// One entry in a sorted Table::MultiGet batch. `key` and `value` must be
+// non-null; `result` receives the per-key lookup outcome or error.
+struct TableMultiGetItem {
+    const LookupKey* key = nullptr;
+    std::vector<std::byte>* value = nullptr;
+    Result<TableLookupKind> result = TableLookupKind::Missing;
 };
 
 // An immutable SSTable of internal keys. Its const members are safe for
@@ -76,13 +88,28 @@ public:
     // lookup's user key: the newest version visible at the lookup's sequence.
     [[nodiscard]] Result<TableLookupKind> Get(const LookupKey& key, std::vector<std::byte>& value,
                                               const TableReadOptions& options = {}) const;
+    // Batched lookup over items ordered in non-decreasing order of
+    // key->internal_key() under the table's block comparator
+    // (InternalKeyComparator for BlockKeyFormat::Internal; BytewiseComparator
+    // for BlockKeyFormat::Arbitrary). Reuses the index iterator and coalesces
+    // consecutive keys that land in the same data block into one block read/lookup.
+    void MultiGet(std::span<TableMultiGetItem> items, const TableReadOptions& options = {}) const;
 
 private:
     Table(std::unique_ptr<RandomAccessFile> file, std::uint64_t blocks_end,
-          const InternalKeyComparator& comparator, BlockKeyFormat block_key_format, Block index,
+          const InternalKeyComparator& comparator, BlockKeyFormat block_key_format,
+          std::optional<Block> index, BlockHandle index_handle,
           std::optional<FilterBlockReader> filter, std::optional<FullFilterReader> full_filter,
-          BlockCache* block_cache, std::uint64_t cache_id) noexcept;
+          std::optional<BlockHandle> cached_filter_handle,
+          std::optional<FilterBlockMetadata> cached_filter_meta,
+          std::optional<FullFilterMetadata> cached_full_filter_meta, BlockCache* block_cache,
+          std::uint64_t cache_id, std::uint64_t meta_cache_id) noexcept;
 
+    [[nodiscard]] Result<BlockReference> ReadIndexBlock(const TableReadOptions& options) const;
+    [[nodiscard]] Result<BlockReference> ReadCachedFilterBlock(
+        const TableReadOptions& options) const;
+    [[nodiscard]] Result<const Block*> AcquireIndex(const TableReadOptions& options,
+                                                    std::optional<BlockReference>& holder) const;
     [[nodiscard]] Result<BlockReference> ReadDataBlock(BlockHandle handle,
                                                        const TableReadOptions& options) const;
     [[nodiscard]] Result<TableLookupKind> LookupDataBlock(const Block& block, const LookupKey& key,
@@ -94,11 +121,16 @@ private:
     const InternalKeyComparator* comparator_;
     const Comparator* block_comparator_;
     BlockKeyFormat block_key_format_;
-    Block index_;
+    std::optional<Block> index_;
+    BlockHandle index_handle_;
     std::optional<FilterBlockReader> filter_;
     std::optional<FullFilterReader> full_filter_;
+    std::optional<BlockHandle> cached_filter_handle_;
+    std::optional<FilterBlockMetadata> cached_filter_meta_;
+    std::optional<FullFilterMetadata> cached_full_filter_meta_;
     BlockCache* block_cache_;
     std::uint64_t cache_id_;
+    std::uint64_t meta_cache_id_;
 };
 
 // Keeps a data block alive: through its cache handle, or by owning it inline.
@@ -153,6 +185,7 @@ private:
         Last,
     };
 
+    [[nodiscard]] Status EnsureIndex();
     // Reads the data block at the index position, or leaves the iterator
     // invalid if the index is.
     [[nodiscard]] Status LoadBlock();
@@ -162,8 +195,10 @@ private:
 
     const Table* table_;
     TableReadOptions options_;
-    Block::Iterator index_;
-    // Index values borrow immutable table bytes, so this view survives index moves.
+    // Keeps a cached index block alive while index_ borrows it; declared before index_.
+    std::optional<BlockReference> index_block_;
+    std::optional<Block::Iterator> index_;
+    // Index values borrow immutable table or cached-index bytes, so this view survives moves.
     ByteView block_handle_;
     // The current data block outlives its iterator, which is declared after it.
     std::optional<BlockReference> block_;

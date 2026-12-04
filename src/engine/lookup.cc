@@ -258,6 +258,50 @@ Status ForEachOverlapping(const Version& version, const InternalKeyComparator& c
     return {};
 }
 
+bool Stopped(const std::atomic<bool>* stop) noexcept {
+    return stop != nullptr && stop->load(std::memory_order_acquire);
+}
+
+void ApplyFileResults(const Version::File* file, std::uint32_t level, TableCache& table_cache,
+                      const TableReadOptions& options, std::span<BatchLookupRequest> requests,
+                      std::vector<std::optional<Candidate>>& previous,
+                      std::span<const std::size_t> file_indices,
+                      std::vector<TableMultiGetItem>& file_items,
+                      std::vector<std::uint8_t>& decided) {
+    const Candidate candidate{.level = level, .file = file};
+    file_items.clear();
+    file_items.reserve(file_indices.size());
+    for (const std::size_t idx : file_indices) {
+        if (!requests[idx].seek.has_value() && previous[idx].has_value()) {
+            requests[idx].seek = ChargeOf(*previous[idx]);
+        }
+        previous[idx] = candidate;
+        file_items.push_back(TableMultiGetItem{
+            .key = requests[idx].key,
+            .value = requests[idx].value,
+        });
+    }
+    const Status opened =
+        table_cache.MultiGet((**file).number, (**file).file_size, file_items, options);
+    if (!opened.has_value()) {
+        for (const std::size_t idx : file_indices) {
+            requests[idx].result = std::unexpected(opened.error());
+            decided[idx] = 1;
+        }
+        return;
+    }
+    for (std::size_t j = 0; j < file_indices.size(); ++j) {
+        const std::size_t idx = file_indices[j];
+        if (!file_items[j].result.has_value()) {
+            requests[idx].result = std::unexpected(std::move(file_items[j].result).error());
+            decided[idx] = 1;
+        } else if (*file_items[j].result != TableLookupKind::Missing) {
+            requests[idx].result = (*file_items[j].result == TableLookupKind::Value);
+            decided[idx] = 1;
+        }
+    }
+}
+
 }  // namespace
 
 Result<bool> LookupValue(const MemTable& mutable_memtable,
@@ -305,6 +349,115 @@ Result<bool> LookupValue(const MemTable& mutable_memtable, const MemTable* immut
     }
     return LookupValue(mutable_memtable, std::span<const MemTable* const>{}, version, table_cache,
                        comparator, key, value, seek, options);
+}
+
+void LookupValues(const MemTable& mutable_memtable,
+                  std::span<const MemTable* const> immutable_memtables, const Version& version,
+                  TableCache& table_cache, const InternalKeyComparator& comparator,
+                  std::span<BatchLookupRequest> requests, const TableReadOptions& options,
+                  const std::atomic<bool>* stop) {
+    std::vector<std::size_t> active;
+    active.reserve(requests.size());
+    for (std::size_t idx = 0; idx < requests.size(); ++idx) {
+        requests[idx].seek.reset();
+        if (const auto decision = SearchMemory(mutable_memtable, immutable_memtables,
+                                               *requests[idx].key, *requests[idx].value);
+            decision.has_value()) {
+            requests[idx].result = *decision;
+        } else {
+            requests[idx].result = false;
+            active.push_back(idx);
+        }
+    }
+    if (active.empty() || Stopped(stop)) {
+        return;
+    }
+
+    const Comparator& user_comparator = comparator.user_comparator();
+    std::vector<std::optional<Candidate>> previous(requests.size());
+    std::vector<std::uint8_t> decided(requests.size(), 0);
+    std::vector<std::size_t> file_indices;
+    std::vector<TableMultiGetItem> file_items;
+
+    const auto compact_active = [&] {
+        std::erase_if(active, [&](std::size_t idx) { return decided[idx] != 0; });
+    };
+
+    if (const std::span<const Version::File> level0_files = version.files(0);
+        !level0_files.empty()) {
+        const ByteView min_key = requests[active.front()].key->user_key();
+        const ByteView max_key = requests[active.back()].key->user_key();
+        LevelZeroList candidates;
+        for (const Version::File& file : level0_files) {
+            if (user_comparator.Compare(file->largest.user_key(), min_key) >= 0 &&
+                user_comparator.Compare(file->smallest.user_key(), max_key) <= 0) {
+                candidates.Push(&file);
+            }
+        }
+        std::ranges::sort(candidates.span(), std::ranges::greater{},
+                          [](const Version::File* file) { return (**file).number; });
+        for (const Version::File* file : candidates.span()) {
+            if (Stopped(stop)) {
+                return;
+            }
+            file_indices.clear();
+            for (const std::size_t idx : active) {
+                if (UserKeyInFileRange(**file, user_comparator, requests[idx].key->user_key())) {
+                    file_indices.push_back(idx);
+                }
+            }
+            if (file_indices.empty()) {
+                continue;
+            }
+            ApplyFileResults(file, 0, table_cache, options, requests, previous, file_indices,
+                             file_items, decided);
+            compact_active();
+            if (active.empty()) {
+                return;
+            }
+        }
+    }
+
+    for (std::uint32_t level = 1; level < NumLevels && !active.empty(); ++level) {
+        const std::span<const Version::File> files = version.files(level);
+        if (files.empty()) {
+            continue;
+        }
+        auto file_it = files.begin();
+        std::size_t pos = 0;
+        while (pos < active.size() && file_it != files.end()) {
+            if (Stopped(stop)) {
+                return;
+            }
+            const LookupKey& first_key = *requests[active[pos]].key;
+            file_it =
+                std::ranges::partition_point(file_it, files.end(), [&](const Version::File& file) {
+                    return comparator.Compare(file->largest.encoded(), first_key.internal_key()) <
+                           0;
+                });
+            if (file_it == files.end()) {
+                break;
+            }
+            if (user_comparator.Compare(first_key.user_key(), (*file_it)->smallest.user_key()) <
+                0) {
+                ++pos;
+                continue;
+            }
+            file_indices.clear();
+            file_indices.push_back(active[pos]);
+            ++pos;
+            while (pos < active.size() &&
+                   comparator.Compare((*file_it)->largest.encoded(),
+                                      requests[active[pos]].key->internal_key()) >= 0) {
+                file_indices.push_back(active[pos]);
+                ++pos;
+            }
+            ApplyFileResults(&*file_it, level, table_cache, options, requests, previous,
+                             file_indices, file_items, decided);
+            ++file_it;
+        }
+        compact_active();
+    }
 }
 
 std::optional<SeekCharge> SampleCharge(const Version& version,

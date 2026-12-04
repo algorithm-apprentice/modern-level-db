@@ -1072,6 +1072,40 @@ TEST_F(TableCacheTest, DuplicateSuccessfulOpensCloseHintsBeforeEitherNewReaderIs
     EXPECT_EQ(AsStringView(read_value), "a");
 }
 
+TEST_F(TableCacheTest, MultiGetSharesTableLookupAcrossUniqueAndReusableModes) {
+    const std::uint64_t size = WriteTable(11, "eleven");
+    for (const bool reuse : {false, true}) {
+        SCOPED_TRACE(reuse);
+        TableCache cache(file_system_, directory_, comparator_, {}, 16, reuse);
+        const LookupKey k1 = LookupKey::CreateTrusted(AsBytes("key"), 100);
+        const LookupKey k2 = LookupKey::CreateTrusted(AsBytes("key"), 100);
+        const LookupKey k3 = LookupKey::CreateTrusted(AsBytes("missing"), 100);
+        std::vector<std::byte> v1;
+        std::vector<std::byte> v2;
+        std::vector<std::byte> v3;
+        std::array<TableMultiGetItem, 3> items{{
+            {.key = &k1, .value = &v1},
+            {.key = &k2, .value = &v2},
+            {.key = &k3, .value = &v3},
+        }};
+        ASSERT_TRUE(cache.MultiGet(11, size, items).has_value());
+        ASSERT_EQ(items[0].result, TableLookupKind::Value);
+        EXPECT_EQ(AsStringView(v1), "eleven");
+        ASSERT_EQ(items[1].result, TableLookupKind::Value);
+        EXPECT_EQ(AsStringView(v2), "eleven");
+        ASSERT_EQ(items[2].result, TableLookupKind::Missing);
+
+        // Second call exercises TLS ReaderHint hit when reuse==true.
+        ASSERT_TRUE(cache.MultiGet(11, size, items).has_value());
+        EXPECT_EQ(AsStringView(v1), "eleven");
+
+        // Open error propagates cleanly from TableCache::MultiGet in both modes.
+        const Status missing = cache.MultiGet(999, size, items);
+        ASSERT_FALSE(missing.has_value());
+        EXPECT_EQ(missing.error().code(), ErrorCode::NotFound);
+    }
+}
+
 TEST(TableReaderReuseStateTest, OpenEventsIncludeTheBoundaryThenSaturatePermanently) {
     table_cache_detail::ReuseShard state;
     EXPECT_TRUE(state.enabled(3));

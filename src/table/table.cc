@@ -105,8 +105,11 @@ std::array<std::byte, 2 * sizeof(std::uint64_t)> BlockCacheKey(
     return key;
 }
 
-bool CanCacheDataBlock(const BlockCache* cache, const TableReadOptions& options,
-                       const Block& block) noexcept {
+constexpr std::uint64_t IndexCacheKeyOffset = 0;
+constexpr std::uint64_t FilterCacheKeyOffset = 1;
+
+bool CanCacheBlock(const BlockCache* cache, const TableReadOptions& options,
+                   const Block& block) noexcept {
     return cache != nullptr && options.fill_cache && block.cacheable();
 }
 
@@ -223,6 +226,7 @@ Result<FilterBlockReader> ReadFilterBlock(const RandomAccessFile& file, std::uin
 struct TableFilters {
     std::optional<FilterBlockReader> legacy;
     std::optional<FullFilterReader> full;
+    std::optional<BlockHandle> handle;
 };
 
 // Select exactly one recognized layout; unselected metadata is not decoded.
@@ -248,6 +252,7 @@ Status ReadFilters(const RandomAccessFile& file, std::uint64_t blocks_end, Block
         if (!reader.has_value()) {
             return std::unexpected(std::move(reader).error());
         }
+        filters.handle = **full;
         filters.full.emplace(std::move(*reader));
         return {};
     }
@@ -262,6 +267,7 @@ Status ReadFilters(const RandomAccessFile& file, std::uint64_t blocks_end, Block
     if (!reader.has_value()) {
         return std::unexpected(std::move(reader).error());
     }
+    filters.handle = **handle;
     filters.legacy.emplace(std::move(*reader));
     return {};
 }
@@ -301,19 +307,66 @@ Result<std::unique_ptr<Table>> Table::Open(std::unique_ptr<RandomAccessFile> fil
 
     const std::uint64_t cache_id =
         options.block_cache != nullptr ? options.block_cache->NewId() : 0;
+    const bool cache_meta =
+        options.cache_index_and_filter_blocks && options.block_cache != nullptr;
+    const std::uint64_t meta_cache_id = cache_meta ? options.block_cache->NewId() : 0;
+
+    std::optional<Block> inline_index;
+    if (cache_meta && index->cacheable()) {
+        const std::size_t charge = index->size();
+        auto owned = std::make_unique<const Block>(std::move(*index));
+        const auto key = BlockCacheKey(meta_cache_id, IndexCacheKeyOffset);
+        static_cast<void>(TakeTrusted(options.block_cache->InsertFixed(
+            BlockCache::FixedKey(key), std::move(owned), charge)));
+    } else {
+        inline_index.emplace(std::move(*index));
+    }
+
+    std::optional<BlockHandle> cached_filter_handle;
+    std::optional<FilterBlockMetadata> cached_filter_meta;
+    std::optional<FullFilterMetadata> cached_full_filter_meta;
+    if (cache_meta) {
+        if (filters.full.has_value() && filters.full->cacheable()) {
+            cached_filter_handle = filters.handle;
+            cached_full_filter_meta = filters.full->metadata();
+            Block raw = Block::CreateRaw(std::move(*filters.full).ReleaseContents());
+            const std::size_t charge = raw.size();
+            auto owned = std::make_unique<const Block>(std::move(raw));
+            const auto key = BlockCacheKey(meta_cache_id, FilterCacheKeyOffset);
+            static_cast<void>(TakeTrusted(options.block_cache->InsertFixed(
+                BlockCache::FixedKey(key), std::move(owned), charge)));
+            filters.full.reset();
+        } else if (filters.legacy.has_value() && filters.legacy->cacheable()) {
+            cached_filter_handle = filters.handle;
+            cached_filter_meta = filters.legacy->metadata();
+            Block raw = Block::CreateRaw(std::move(*filters.legacy).ReleaseContents());
+            const std::size_t charge = raw.size();
+            auto owned = std::make_unique<const Block>(std::move(raw));
+            const auto key = BlockCacheKey(meta_cache_id, FilterCacheKeyOffset);
+            static_cast<void>(TakeTrusted(options.block_cache->InsertFixed(
+                BlockCache::FixedKey(key), std::move(owned), charge)));
+            filters.legacy.reset();
+        }
+    }
+
     // GCOVR_EXCL_START: allocation failure propagates as an exception
     auto table = std::unique_ptr<Table>(new Table(
-        std::move(file), blocks_end, comparator, options.block_key_format, std::move(*index),
-        std::move(filters.legacy), std::move(filters.full), options.block_cache, cache_id));
+        std::move(file), blocks_end, comparator, options.block_key_format, std::move(inline_index),
+        footer->index, std::move(filters.legacy), std::move(filters.full), cached_filter_handle,
+        cached_filter_meta, cached_full_filter_meta, options.block_cache, cache_id, meta_cache_id));
     // GCOVR_EXCL_STOP
     return table;
 }
 
 // GCOVR_EXCL_START: GCC emits duplicate constructor ABI clones
 Table::Table(std::unique_ptr<RandomAccessFile> file, std::uint64_t blocks_end,
-             const InternalKeyComparator& comparator, BlockKeyFormat block_key_format, Block index,
+             const InternalKeyComparator& comparator, BlockKeyFormat block_key_format,
+             std::optional<Block> index, BlockHandle index_handle,
              std::optional<FilterBlockReader> filter, std::optional<FullFilterReader> full_filter,
-             BlockCache* block_cache, std::uint64_t cache_id) noexcept
+             std::optional<BlockHandle> cached_filter_handle,
+             std::optional<FilterBlockMetadata> cached_filter_meta,
+             std::optional<FullFilterMetadata> cached_full_filter_meta, BlockCache* block_cache,
+             std::uint64_t cache_id, std::uint64_t meta_cache_id) noexcept
     : file_(std::move(file)),
       blocks_end_(blocks_end),
       comparator_(&comparator),
@@ -322,18 +375,40 @@ Table::Table(std::unique_ptr<RandomAccessFile> file, std::uint64_t blocks_end,
                             : &BytewiseComparator()),
       block_key_format_(block_key_format),
       index_(std::move(index)),
+      index_handle_(index_handle),
       filter_(std::move(filter)),
       full_filter_(std::move(full_filter)),
+      cached_filter_handle_(cached_filter_handle),
+      cached_filter_meta_(cached_filter_meta),
+      cached_full_filter_meta_(cached_full_filter_meta),
       block_cache_(block_cache),
-      cache_id_(cache_id) {}
+      cache_id_(cache_id),
+      meta_cache_id_(meta_cache_id) {}
 // GCOVR_EXCL_STOP
 
 Result<TableLookupKind> Table::Get(const LookupKey& key, std::vector<std::byte>& value,
                                    const TableReadOptions& options) const {
-    if (full_filter_.has_value() && !full_filter_->KeyMayMatch(key.user_key())) {
-        return TableLookupKind::Missing;
+    if (full_filter_.has_value()) {
+        if (!full_filter_->KeyMayMatch(key.user_key())) {
+            return TableLookupKind::Missing;
+        }
+    } else if (cached_full_filter_meta_.has_value()) {
+        const Result<BlockReference> filter_block = ReadCachedFilterBlock(options);
+        if (!filter_block.has_value()) {
+            return std::unexpected(filter_block.error());
+        }
+        if (!FullFilterReader::KeyMayMatch(filter_block->block().raw_contents(),
+                                           *cached_full_filter_meta_, key.user_key())) {
+            return TableLookupKind::Missing;
+        }
     }
-    Block::Iterator index(index_, *block_comparator_, block_key_format_);
+
+    std::optional<BlockReference> cached_index;
+    const Result<const Block*> index_block = AcquireIndex(options, cached_index);
+    if (!index_block.has_value()) {
+        return std::unexpected(index_block.error());
+    }
+    Block::Iterator index(**index_block, *block_comparator_, block_key_format_);
     const Status index_sought = index.Seek(key.internal_key());
     // GCOVR_EXCL_START: full physical index validation makes this seek infallible
     if (!index_sought.has_value()) {
@@ -344,8 +419,19 @@ Result<TableLookupKind> Table::Get(const LookupKey& key, std::vector<std::byte>&
         return TableLookupKind::Missing;
     }
     const BlockHandle handle = IndexHandle(index.value());
-    if (filter_.has_value() && !filter_->KeyMayMatch(handle.offset, key.user_key())) {
-        return TableLookupKind::Missing;
+    if (filter_.has_value()) {
+        if (!filter_->KeyMayMatch(handle.offset, key.user_key())) {
+            return TableLookupKind::Missing;
+        }
+    } else if (cached_filter_meta_.has_value()) {
+        const Result<BlockReference> filter_block = ReadCachedFilterBlock(options);
+        if (!filter_block.has_value()) {
+            return std::unexpected(filter_block.error());
+        }
+        if (!FilterBlockReader::KeyMayMatch(filter_block->block().raw_contents(),
+                                            *cached_filter_meta_, handle.offset, key.user_key())) {
+            return TableLookupKind::Missing;
+        }
     }
 
     const Result<BlockReference> block = ReadDataBlock(handle, options);
@@ -353,6 +439,105 @@ Result<TableLookupKind> Table::Get(const LookupKey& key, std::vector<std::byte>&
         return std::unexpected(block.error());
     }
     return LookupDataBlock(block->block(), key, value);
+}
+
+void Table::MultiGet(std::span<TableMultiGetItem> items, const TableReadOptions& options) const {
+    if (items.empty()) {
+        return;
+    }
+    std::optional<BlockReference> cached_filter;
+    std::optional<BlockReference> cached_index;
+    std::optional<Block::Iterator> index;
+    bool index_positioned = false;
+    bool index_past_end = false;
+    std::optional<BlockHandle> current_handle;
+    std::optional<BlockReference> current_block;
+
+    for (TableMultiGetItem& item : items) {
+        const LookupKey& key = *item.key;
+        if (full_filter_.has_value()) {
+            if (!full_filter_->KeyMayMatch(key.user_key())) {
+                item.result = TableLookupKind::Missing;
+                continue;
+            }
+        } else if (cached_full_filter_meta_.has_value()) {
+            if (!cached_filter.has_value()) {
+                Result<BlockReference> loaded = ReadCachedFilterBlock(options);
+                if (!loaded.has_value()) {
+                    item.result = std::unexpected(std::move(loaded).error());
+                    continue;
+                }
+                cached_filter.emplace(std::move(*loaded));
+            }
+            if (!FullFilterReader::KeyMayMatch(cached_filter->block().raw_contents(),
+                                               *cached_full_filter_meta_, key.user_key())) {
+                item.result = TableLookupKind::Missing;
+                continue;
+            }
+        }
+        if (index_past_end) {
+            item.result = TableLookupKind::Missing;
+            continue;
+        }
+        if (!index.has_value()) {
+            const Result<const Block*> index_block = AcquireIndex(options, cached_index);
+            if (!index_block.has_value()) {
+                item.result = std::unexpected(index_block.error());
+                continue;
+            }
+            index.emplace(**index_block, *block_comparator_, block_key_format_);
+        }
+        if (!index_positioned || block_comparator_->Compare(key.internal_key(), index->key()) > 0) {
+            const Status index_sought = index->Seek(key.internal_key());
+            // GCOVR_EXCL_START: full physical index validation makes this seek infallible
+            if (!index_sought.has_value()) {
+                index_positioned = false;
+                item.result = std::unexpected(index_sought.error());
+                continue;
+            }
+            // GCOVR_EXCL_STOP
+            index_positioned = true;
+            if (!index->valid()) {
+                index_past_end = true;
+                current_handle.reset();
+                current_block.reset();
+                item.result = TableLookupKind::Missing;
+                continue;
+            }
+        }
+        const BlockHandle handle = IndexHandle(index->value());
+        if (filter_.has_value()) {
+            if (!filter_->KeyMayMatch(handle.offset, key.user_key())) {
+                item.result = TableLookupKind::Missing;
+                continue;
+            }
+        } else if (cached_filter_meta_.has_value()) {
+            if (!cached_filter.has_value()) {
+                Result<BlockReference> loaded = ReadCachedFilterBlock(options);
+                if (!loaded.has_value()) {
+                    item.result = std::unexpected(std::move(loaded).error());
+                    continue;
+                }
+                cached_filter.emplace(std::move(*loaded));
+            }
+            if (!FilterBlockReader::KeyMayMatch(cached_filter->block().raw_contents(),
+                                                *cached_filter_meta_, handle.offset,
+                                                key.user_key())) {
+                item.result = TableLookupKind::Missing;
+                continue;
+            }
+        }
+        if (!current_handle.has_value() || current_handle->offset != handle.offset) {
+            Result<BlockReference> block = ReadDataBlock(handle, options);
+            if (!block.has_value()) {
+                item.result = std::unexpected(std::move(block).error());
+                continue;
+            }
+            current_handle = handle;
+            current_block.emplace(std::move(*block));
+        }
+        item.result = LookupDataBlock(current_block->block(), key, *item.value);
+    }
 }
 
 Result<TableLookupKind> Table::LookupDataBlock(const Block& block, const LookupKey& key,
@@ -379,6 +564,75 @@ Result<TableLookupKind> Table::LookupDataBlock(const Block& block, const LookupK
     return TableLookupKind::Value;
 }
 
+Result<Table::BlockReference> Table::ReadIndexBlock(const TableReadOptions& options) const {
+    const auto cache_key = BlockCacheKey(meta_cache_id_, IndexCacheKeyOffset);
+    if (std::optional<BlockCache::Handle> cached =
+            block_cache_->LookupFixed(BlockCache::FixedKey(cache_key));
+        cached.has_value()) {
+        return BlockReference(std::move(*cached));
+    }
+    Result<Block> block =
+        ReadValidatedIndex(*file_, blocks_end_, index_handle_, block_key_format_);
+    if (!block.has_value()) {
+        return std::unexpected(std::move(block).error());
+    }
+    if (CanCacheBlock(block_cache_, options, *block)) {
+        const std::size_t charge = block->size();
+        auto owned = std::make_unique<const Block>(std::move(*block));
+        return BlockReference(TakeTrusted(
+            block_cache_->InsertFixed(BlockCache::FixedKey(cache_key), std::move(owned), charge)));
+    }
+    return BlockReference(std::move(*block));
+}
+
+Result<Table::BlockReference> Table::ReadCachedFilterBlock(const TableReadOptions& options) const {
+    const auto cache_key = BlockCacheKey(meta_cache_id_, FilterCacheKeyOffset);
+    if (std::optional<BlockCache::Handle> cached =
+            block_cache_->LookupFixed(BlockCache::FixedKey(cache_key));
+        cached.has_value()) {
+        return BlockReference(std::move(*cached));
+    }
+    Result<BlockContents> contents = ReadStoredBlock(*file_, blocks_end_, *cached_filter_handle_);
+    if (!contents.has_value()) {
+        return std::unexpected(std::move(contents).error());
+    }
+    if (cached_full_filter_meta_.has_value()) {
+        Result<FullFilterReader> reader = FullFilterReader::Create(std::move(*contents));
+        if (!reader.has_value() || !reader->metadata().SameLayout(*cached_full_filter_meta_)) {
+            return std::unexpected(Error::Corruption("reloaded full filter block is invalid"));
+        }
+        contents.emplace(std::move(*reader).ReleaseContents());
+    } else {
+        Result<FilterBlockReader> reader =
+            FilterBlockReader::Create(std::move(*contents), cached_filter_meta_->policy);
+        if (!reader.has_value() || !reader->metadata().SameLayout(*cached_filter_meta_)) {
+            return std::unexpected(Error::Corruption("reloaded filter block is invalid"));
+        }
+        contents.emplace(std::move(*reader).ReleaseContents());
+    }
+    Block block = Block::CreateRaw(std::move(*contents));
+    if (CanCacheBlock(block_cache_, options, block)) {
+        const std::size_t charge = block.size();
+        auto owned = std::make_unique<const Block>(std::move(block));
+        return BlockReference(TakeTrusted(
+            block_cache_->InsertFixed(BlockCache::FixedKey(cache_key), std::move(owned), charge)));
+    }
+    return BlockReference(std::move(block));
+}
+
+Result<const Block*> Table::AcquireIndex(const TableReadOptions& options,
+                                         std::optional<BlockReference>& holder) const {
+    if (index_.has_value()) {
+        return &*index_;
+    }
+    Result<BlockReference> loaded = ReadIndexBlock(options);
+    if (!loaded.has_value()) {
+        return std::unexpected(std::move(loaded).error());
+    }
+    holder.emplace(std::move(*loaded));
+    return &holder->block();
+}
+
 Result<Table::BlockReference> Table::ReadDataBlock(BlockHandle handle,
                                                    const TableReadOptions& options) const {
     std::array<std::byte, 2 * sizeof(std::uint64_t)> cache_key{};
@@ -398,7 +652,7 @@ Result<Table::BlockReference> Table::ReadDataBlock(BlockHandle handle,
     if (block->empty()) {
         return std::unexpected(Error::Corruption("table data block is empty"));
     }
-    if (CanCacheDataBlock(block_cache_, options, *block)) {
+    if (CanCacheBlock(block_cache_, options, *block)) {
         const std::size_t charge = block->size();
         auto owned = std::make_unique<const Block>(std::move(*block));
         return BlockReference(TakeTrusted(
@@ -409,17 +663,35 @@ Result<Table::BlockReference> Table::ReadDataBlock(BlockHandle handle,
 
 // GCOVR_EXCL_START: GCC emits duplicate constructor ABI clones
 Table::Iterator::Iterator(const Table& table, const TableReadOptions& options) noexcept
-    : table_(&table),
-      options_(options),
-      index_(table.index_, *table.block_comparator_, table.block_key_format_) {}
+    : table_(&table), options_(options) {
+    if (table.index_.has_value()) {
+        index_.emplace(*table.index_, *table.block_comparator_, table.block_key_format_);
+    }
+}
 // GCOVR_EXCL_STOP
+
+Status Table::Iterator::EnsureIndex() {
+    if (index_.has_value()) {
+        return {};
+    }
+    Result<BlockReference> loaded = table_->ReadIndexBlock(options_);
+    if (!loaded.has_value()) {
+        return std::unexpected(std::move(loaded).error());
+    }
+    index_block_.emplace(std::move(*loaded));
+    index_.emplace(index_block_->block(), *table_->block_comparator_, table_->block_key_format_);
+    return {};
+}
 
 ByteView Table::Iterator::key() const noexcept { return data_->key(); }
 
 ByteView Table::Iterator::value() const noexcept { return data_->value(); }
 
 Status Table::Iterator::SeekToFirst() {
-    const Status sought = index_.SeekToFirst();
+    if (const Status ready = EnsureIndex(); !ready.has_value()) {
+        return Fail(ready.error());
+    }
+    const Status sought = index_->SeekToFirst();
     // GCOVR_EXCL_START: full physical index validation makes this move infallible
     if (!sought.has_value()) {
         return Fail(sought.error());
@@ -429,7 +701,10 @@ Status Table::Iterator::SeekToFirst() {
 }
 
 Status Table::Iterator::SeekToLast() {
-    const Status sought = index_.SeekToLast();
+    if (const Status ready = EnsureIndex(); !ready.has_value()) {
+        return Fail(ready.error());
+    }
+    const Status sought = index_->SeekToLast();
     // GCOVR_EXCL_START: full physical index validation makes this move infallible
     if (!sought.has_value()) {
         return Fail(sought.error());
@@ -445,7 +720,10 @@ Status Table::Iterator::Seek(const ByteView& target) {
             return Fail(parsed.error());
         }
     }
-    const Status index_sought = index_.Seek(target);
+    if (const Status ready = EnsureIndex(); !ready.has_value()) {
+        return Fail(ready.error());
+    }
+    const Status index_sought = index_->Seek(target);
     // GCOVR_EXCL_START: validated index bytes and target make this seek infallible
     if (!index_sought.has_value()) {
         return Fail(index_sought.error());
@@ -467,7 +745,7 @@ Status Table::Iterator::Seek(const ByteView& target) {
     }
     // The target follows the block's last key, and the next block starts after
     // the target.
-    const Status advanced = index_.Next();
+    const Status advanced = index_->Next();
     // GCOVR_EXCL_START: full physical index validation makes this move infallible
     if (!advanced.has_value()) {
         return Fail(advanced.error());
@@ -484,7 +762,7 @@ Status Table::Iterator::Next() {
     if (data_->valid()) {
         return {};
     }
-    const Status advanced_index = index_.Next();
+    const Status advanced_index = index_->Next();
     // GCOVR_EXCL_START: full physical index validation makes this move infallible
     if (!advanced_index.has_value()) {
         return Fail(advanced_index.error());
@@ -501,7 +779,7 @@ Status Table::Iterator::Prev() {
     if (data_->valid()) {
         return {};
     }
-    const Status retreated_index = index_.Prev();
+    const Status retreated_index = index_->Prev();
     // GCOVR_EXCL_START: full physical index validation makes this move infallible
     if (!retreated_index.has_value()) {
         return Fail(retreated_index.error());
@@ -511,12 +789,12 @@ Status Table::Iterator::Prev() {
 }
 
 Status Table::Iterator::LoadBlock() {
-    if (!index_.valid()) {
+    if (!index_->valid()) {
         data_.reset();
         block_.reset();
         return {};
     }
-    const ByteView handle = index_.value();
+    const ByteView handle = index_->value();
     if (data_.has_value() && std::ranges::equal(handle, block_handle_)) {
         return {};
     }

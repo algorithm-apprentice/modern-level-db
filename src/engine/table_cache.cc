@@ -138,10 +138,9 @@ Result<TableCache::UniqueTables::Handle> TableCache::FindUnique(UniqueTables& ta
     return tables.Insert(key, std::move(*table), 1);
 }
 
-Result<TableLookupKind> TableCache::GetShared(SharedTables& shared, std::uint64_t file_number,
-                                              std::uint64_t file_size, const LookupKey& key,
-                                              std::vector<std::byte>& value,
-                                              const TableReadOptions& options) {
+Result<TableCache::SharedTableLease> TableCache::FindSharedTable(SharedTables& shared,
+                                                                 std::uint64_t file_number,
+                                                                 std::uint64_t file_size) {
     ReaderHint* hint = nullptr;
     std::uint64_t generation = 0;
     const auto hash = ShardedLruCacheCore::HashKey(CacheKey(file_number));
@@ -153,8 +152,8 @@ Result<TableLookupKind> TableCache::GetShared(SharedTables& shared, std::uint64_
         if (hint->file_number == file_number && hint->generation == generation &&
             !hint->identity.owner_before(shared.identity) &&
             !shared.identity.owner_before(hint->identity)) {
-            if (const auto table = hint->table.lock()) {
-                return table->Get(key, value, options);
+            if (auto table = hint->table.lock()) {
+                return SharedTableLease{.pin = std::move(table)};
             }
         }
     }
@@ -169,7 +168,29 @@ Result<TableLookupKind> TableCache::GetShared(SharedTables& shared, std::uint64_
         hint->generation = generation;
         hint->table = found->shared_owner();
     }
-    return (*found)->Get(key, value, options);
+    return SharedTableLease{.pin = std::move(*found)};
+}
+
+Result<TableLookupKind> TableCache::GetShared(SharedTables& shared, std::uint64_t file_number,
+                                              std::uint64_t file_size, const LookupKey& key,
+                                              std::vector<std::byte>& value,
+                                              const TableReadOptions& options) {
+    auto lease = FindSharedTable(shared, file_number, file_size);
+    if (!lease.has_value()) {
+        return std::unexpected(std::move(lease).error());
+    }
+    return lease->table().Get(key, value, options);
+}
+
+Status TableCache::MultiGetShared(SharedTables& shared, std::uint64_t file_number,
+                                  std::uint64_t file_size, std::span<TableMultiGetItem> items,
+                                  const TableReadOptions& options) {
+    auto lease = FindSharedTable(shared, file_number, file_size);
+    if (!lease.has_value()) {
+        return std::unexpected(std::move(lease).error());
+    }
+    lease->table().MultiGet(items, options);
+    return {};
 }
 
 Result<std::unique_ptr<Table>> TableCache::OpenTable(std::uint64_t file_number,

@@ -135,6 +135,7 @@ DatabaseEngineOptions EngineOptions(const Options& options, BlockCompression com
     engine.allow_mmap_reads = options.allow_mmap_reads;
     engine.reuse_table_readers = options.reuse_table_readers;
     engine.max_write_buffer_number = options.max_write_buffer_number;
+    engine.cache_index_and_filter_blocks = options.cache_index_and_filter_blocks;
     engine.file_system = options.file_system.get();
     engine.block_cache = options.block_cache.get();
     engine.clock = options.clock.get();

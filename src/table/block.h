@@ -49,6 +49,9 @@ public:
 
     [[nodiscard]] static Result<Block> Create(std::vector<std::byte> contents);
     [[nodiscard]] static Result<Block> Create(BlockContents contents);
+    // Stores opaque validated table metadata bytes (such as filter payloads)
+    // in BlockCache without restart-array interpretation.
+    [[nodiscard]] static Block CreateRaw(BlockContents contents) noexcept;
 
     Block(const Block&) = delete;
     Block& operator=(const Block&) = delete;
@@ -60,6 +63,7 @@ public:
     [[nodiscard]] bool empty() const noexcept;
     [[nodiscard]] std::size_t size() const noexcept { return contents_.data().size(); }
     [[nodiscard]] bool cacheable() const noexcept { return contents_.cacheable(); }
+    [[nodiscard]] ByteView raw_contents() const noexcept { return contents_.data(); }
 
     // Table-open validation for index/metaindex blocks. It walks physical entries
     // from byte zero and validates complete restart topology without comparing

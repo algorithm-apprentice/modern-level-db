@@ -69,11 +69,14 @@ TEST(PublicOptionsTest, ReaderReuseHasAnExplicitCopyableControl) {
     Options options;
     EXPECT_FALSE(options.reuse_table_readers);
     EXPECT_EQ(options.max_write_buffer_number, 2U);
+    EXPECT_FALSE(options.cache_index_and_filter_blocks);
     options.reuse_table_readers = true;
     options.max_write_buffer_number = 4U;
+    options.cache_index_and_filter_blocks = true;
     const Options copied = options;
     EXPECT_TRUE(copied.reuse_table_readers);
     EXPECT_EQ(copied.max_write_buffer_number, 4U);
+    EXPECT_TRUE(copied.cache_index_and_filter_blocks);
 }
 
 TEST(PublicOptionsTest, InvalidFilterLayoutIsRejectedEvenWhenFiltersAreDisabled) {

@@ -1,6 +1,7 @@
 #ifndef MODERN_LEVELDB_ENGINE_LOOKUP_H_
 #define MODERN_LEVELDB_ENGINE_LOOKUP_H_
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -63,6 +64,31 @@ Result<bool> LookupValue(const MemTable& mutable_memtable, const MemTable* immut
                          const InternalKeyComparator&& comparator, const LookupKey& key,
                          std::vector<std::byte>& value, std::optional<SeekCharge>& seek,
                          const TableReadOptions& options = {}) = delete;
+
+// One entry in a sorted LookupValues batch. `key` and `value` must be non-null;
+// `result` and `seek` are overwritten with the per-key lookup outcome and seek charge.
+struct BatchLookupRequest {
+    const LookupKey* key = nullptr;
+    std::vector<std::byte>* value = nullptr;
+    Result<bool> result = false;
+    std::optional<SeekCharge> seek{};
+};
+
+// Batched equivalent of LookupValue for requests ordered in non-decreasing
+// comparator order of key->internal_key() (e.g., sorted user keys at one read
+// sequence). Groups overlapping keys per SSTable so TableCache::MultiGet and
+// Table::MultiGet coalesce table lookups, index seeks, and data block reads.
+// If `stop` is non-null and becomes true, remaining table work is skipped.
+void LookupValues(const MemTable& mutable_memtable,
+                  std::span<const MemTable* const> immutable_memtables, const Version& version,
+                  TableCache& table_cache, const InternalKeyComparator& comparator,
+                  std::span<BatchLookupRequest> requests, const TableReadOptions& options = {},
+                  const std::atomic<bool>* stop = nullptr);
+void LookupValues(const MemTable& mutable_memtable,
+                  std::span<const MemTable* const> immutable_memtables, const Version& version,
+                  TableCache& table_cache, const InternalKeyComparator&& comparator,
+                  std::span<BatchLookupRequest> requests, const TableReadOptions& options = {},
+                  const std::atomic<bool>* stop = nullptr) = delete;
 
 // Returns the first file, with its level, that a point read at the internal
 // key would search in the version, if it would search at least two, as

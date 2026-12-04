@@ -1745,5 +1745,455 @@ TEST_F(TableTest, MatchesAnOrderedModel) {
     }
 }
 
+TEST_F(TableTest, MultiGetCoalescesDataBlocksAndMatchesSingleKeyGet) {
+    // 30 keys across multiple 256-byte data blocks with values and a deletion.
+    std::vector<Entry> entries;
+    for (int i = 0; i < 30; ++i) {
+        const std::string name = "k" + std::to_string(100 + i);
+        if (i == 7) {
+            entries.push_back({Key(name, 5, ValueKind::Deletion), {}});
+        } else {
+            entries.push_back(
+                {Key(name, 5), Materialize(AsBytes("val-" + std::to_string(i) + "-padding"))});
+        }
+    }
+    const auto run_case = [&](std::optional<FilterLayout> filter_layout) {
+        TableBuilderOptions bopts;
+        bopts.block_size = 256;
+        TableOptions topts;
+        if (filter_layout.has_value()) {
+            bopts.filter_policy = BloomFilterPolicy(10);
+            bopts.filter_layout = *filter_layout;
+            topts.filter_policy = BloomFilterPolicy(10);
+        }
+        const auto table = Open(BuildTable(entries, bopts, comparator_), topts);
+        ASSERT_NE(table, nullptr);
+
+        // Empty batch is a no-op.
+        table->MultiGet({});
+
+        // Sorted batch hitting block 0 repeatedly (including duplicate & deletion),
+        // an absent key inside range (filtered), block 2 repeatedly, and two keys past EOF.
+        const std::vector<std::string> query_keys{
+            "k100", "k100", "k101", "k102", "k107", "k107_absent",
+            "k125", "k126", "k127", "zzz1", "zzz2",
+        };
+        std::vector<LookupKey> lookup_keys;
+        lookup_keys.reserve(query_keys.size());
+        std::vector<std::vector<std::byte>> values(query_keys.size());
+        std::vector<TableMultiGetItem> items(query_keys.size());
+        for (std::size_t i = 0; i < query_keys.size(); ++i) {
+            lookup_keys.push_back(LookupKey::CreateTrusted(AsBytes(query_keys[i]), 10));
+            items[i].key = &lookup_keys.back();
+            items[i].value = &values[i];
+        }
+        const int before = state_->read_calls.load();
+        table->MultiGet(items);
+        const int disk_reads = state_->read_calls.load() - before;
+        // Multiple keys share the same data block, so reads are strictly fewer than keys hit.
+        EXPECT_LT(disk_reads, 6);
+
+        for (std::size_t i = 0; i < query_keys.size(); ++i) {
+            std::vector<std::byte> single_value;
+            const auto expected = table->Get(lookup_keys[i], single_value);
+            ASSERT_TRUE(expected.has_value());
+            ASSERT_TRUE(items[i].result.has_value());
+            EXPECT_EQ(*items[i].result, *expected) << query_keys[i];
+            if (*expected == TableLookupKind::Value) {
+                EXPECT_EQ(values[i], single_value) << query_keys[i];
+            }
+        }
+
+        // Transient data-block read error affects only the failing lookup, not later lookups.
+        std::vector<LookupKey> err_keys;
+        err_keys.push_back(LookupKey::CreateTrusted(AsBytes("k100"), 10));
+        err_keys.push_back(LookupKey::CreateTrusted(AsBytes("k101"), 10));
+        std::vector<std::vector<std::byte>> err_values(2);
+        std::vector<TableMultiGetItem> err_items{
+            {.key = &err_keys[0], .value = &err_values[0]},
+            {.key = &err_keys[1], .value = &err_values[1]},
+        };
+        state_->fail_read_call = state_->read_calls.load() + 1;
+        table->MultiGet(err_items);
+        state_->fail_read_call.reset();
+        ASSERT_FALSE(err_items[0].result.has_value());
+        EXPECT_EQ(err_items[0].result.error().code(), ErrorCode::Io);
+        ASSERT_TRUE(err_items[1].result.has_value());
+        EXPECT_EQ(*err_items[1].result, TableLookupKind::Value);
+        EXPECT_EQ(AsStringView(err_values[1]), "val-1-padding");
+    };
+
+    run_case(std::nullopt);
+    run_case(FilterLayout::FullTable);
+    run_case(FilterLayout::BlockBased);
+
+    // Edge cases: empty table, key before first block, Snappy-compressed blocks with
+    // fill_cache=false, and corrupt data block error propagation.
+    {
+        const auto empty_table = Open(BuildTable({}, {}, comparator_));
+        ASSERT_NE(empty_table, nullptr);
+        const LookupKey k = LookupKey::CreateTrusted(AsBytes("a"), 1);
+        std::vector<std::byte> val;
+        std::array<TableMultiGetItem, 1> items{{{.key = &k, .value = &val}}};
+        empty_table->MultiGet(items);
+        ASSERT_TRUE(items[0].result.has_value());
+        EXPECT_EQ(*items[0].result, TableLookupKind::Missing);
+    }
+    {
+        TableBuilderOptions snappy_opts;
+        snappy_opts.block_size = 256;
+        snappy_opts.compression = BlockCompression::Snappy;
+        BlockCache cache(1 << 20);
+        TableOptions topts;
+        topts.block_cache = &cache;
+        const auto table = Open(BuildTable(entries, snappy_opts, comparator_), topts);
+        ASSERT_NE(table, nullptr);
+        const LookupKey before_first = LookupKey::CreateTrusted(AsBytes("000"), 10);
+        const LookupKey k1 = LookupKey::CreateTrusted(AsBytes("k100"), 10);
+        const LookupKey k2 = LookupKey::CreateTrusted(AsBytes("k101"), 10);
+        std::vector<std::byte> v0;
+        std::vector<std::byte> v1;
+        std::vector<std::byte> v2;
+        std::array<TableMultiGetItem, 3> items{{
+            {.key = &before_first, .value = &v0},
+            {.key = &k1, .value = &v1},
+            {.key = &k2, .value = &v2},
+        }};
+        const int reads_before = state_->read_calls.load();
+        table->MultiGet(items, {.fill_cache = false});
+        EXPECT_EQ(state_->read_calls.load() - reads_before, 1);
+        EXPECT_EQ(cache.total_charge(), 0U);
+        EXPECT_EQ(*items[0].result, TableLookupKind::Missing);
+        EXPECT_EQ(*items[1].result, TableLookupKind::Value);
+        EXPECT_EQ(AsStringView(v1), "val-0-padding");
+        EXPECT_EQ(*items[2].result, TableLookupKind::Value);
+        EXPECT_EQ(AsStringView(v2), "val-1-padding");
+    }
+    {
+        // Corrupt data block returns Corruption from Table::MultiGet without caching the error.
+        TableAssembler broken;
+        const BlockHandle bad_data = broken.AddBlock(BlockOf({}));  // empty data block -> Corrupt
+        const BlockHandle index = broken.AddBlock(BlockOf({{Key("z", 1), HandleOf(bad_data)}}));
+        const auto table = Open(broken.Finish(broken.AddBlock(BlockOf({})), index));
+        ASSERT_NE(table, nullptr);
+        const LookupKey k = LookupKey::CreateTrusted(AsBytes("a"), 1);
+        std::vector<std::byte> v;
+        std::array<TableMultiGetItem, 1> items{{{.key = &k, .value = &v}}};
+        table->MultiGet(items);
+        ASSERT_FALSE(items[0].result.has_value());
+        EXPECT_EQ(items[0].result.error().code(), ErrorCode::Corruption);
+    }
+}
+
+TEST_F(TableTest, CachesIndexAndFilterBlocksInBlockCacheAndReloadsAfterEviction) {
+    std::vector<Entry> entries;
+    for (int i = 0; i < 40; ++i) {
+        entries.push_back({Key("k" + std::to_string(100 + i), 1),
+                           Materialize(AsBytes("payload-" + std::to_string(i)))});
+    }
+
+    const auto verify_cached = [&](BlockCachePolicy policy, std::optional<FilterLayout> layout) {
+        SCOPED_TRACE(static_cast<int>(policy));
+        TableBuilderOptions bopts;
+        bopts.block_size = 256;
+        bopts.compression = BlockCompression::None;
+        TableOptions topts;
+        topts.cache_index_and_filter_blocks = true;
+        if (layout.has_value()) {
+            bopts.filter_policy = BloomFilterPolicy(10);
+            bopts.filter_layout = *layout;
+            topts.filter_policy = BloomFilterPolicy(10);
+        }
+        const std::vector<std::byte> bytes = BuildTable(entries, bopts, comparator_);
+
+        // 1. Large BlockCache: Open warms index & filter in BlockCache; reads hit cache.
+        BlockCache large_cache(1 << 20, policy);
+        topts.block_cache = &large_cache;
+        const auto table = Open(bytes, topts);
+        ASSERT_NE(table, nullptr);
+        EXPECT_GT(large_cache.total_charge(), 0U);
+
+        // Cached Get, MultiGet, and Table::Iterator (SeekToFirst/SeekToLast/Seek/Next/Prev).
+        const auto got = Get(*table, "k105", 5);
+        ASSERT_TRUE(got.has_value());
+        EXPECT_EQ(AsStringView(got->value), "payload-5");
+        EXPECT_FALSE(Get(*table, "absent-key", 5).has_value());
+
+        std::vector<LookupKey> mkeys;
+        mkeys.push_back(LookupKey::CreateTrusted(AsBytes("absent-a"), 5));
+        mkeys.push_back(LookupKey::CreateTrusted(AsBytes("k105"), 5));
+        mkeys.push_back(LookupKey::CreateTrusted(AsBytes("k106"), 5));
+        mkeys.push_back(LookupKey::CreateTrusted(AsBytes("zzz"), 5));
+        std::vector<std::vector<std::byte>> mvals(mkeys.size());
+        std::vector<TableMultiGetItem> mitems(mkeys.size());
+        for (std::size_t i = 0; i < mkeys.size(); ++i) {
+            mitems[i].key = &mkeys[i];
+            mitems[i].value = &mvals[i];
+        }
+        table->MultiGet(mitems);
+        EXPECT_EQ(*mitems[0].result, TableLookupKind::Missing);
+        EXPECT_EQ(*mitems[1].result, TableLookupKind::Value);
+        EXPECT_EQ(AsStringView(mvals[1]), "payload-5");
+        EXPECT_EQ(*mitems[2].result, TableLookupKind::Value);
+        EXPECT_EQ(AsStringView(mvals[2]), "payload-6");
+        EXPECT_EQ(*mitems[3].result, TableLookupKind::Missing);
+
+        Table::Iterator iter(*table);
+        ASSERT_TRUE(iter.SeekToFirst().has_value());
+        ASSERT_TRUE(iter.valid());
+        EXPECT_EQ(AsStringView(iter.value()), "payload-0");
+        ASSERT_TRUE(iter.Next().has_value());
+        ASSERT_TRUE(iter.valid());
+        EXPECT_EQ(AsStringView(iter.value()), "payload-1");
+        ASSERT_TRUE(iter.SeekToLast().has_value());
+        ASSERT_TRUE(iter.valid());
+        EXPECT_EQ(AsStringView(iter.value()), "payload-39");
+        ASSERT_TRUE(iter.Prev().has_value());
+        ASSERT_TRUE(iter.valid());
+        EXPECT_EQ(AsStringView(iter.value()), "payload-38");
+        ASSERT_TRUE(iter.Seek(Key("k120", 5)).has_value());
+        ASSERT_TRUE(iter.valid());
+        EXPECT_EQ(AsStringView(iter.value()), "payload-20");
+
+        // 2. Zero-capacity BlockCache forces reload on every read (fill_cache=true and false)
+        //    and lets us test I/O error propagation on index & filter reload.
+        BlockCache zero_cache(0, policy);
+        topts.block_cache = &zero_cache;
+        const auto evicted_table = Open(bytes, topts);
+        ASSERT_NE(evicted_table, nullptr);
+        EXPECT_EQ(zero_cache.total_charge(), 0U);
+
+        // Reload with fill_cache=false (bypass cache insertion) and fill_cache=true.
+        for (bool fill : {false, true}) {
+            const auto found = Get(*evicted_table, "k110", 5, {.fill_cache = fill});
+            ASSERT_TRUE(found.has_value());
+            EXPECT_EQ(AsStringView(found->value), "payload-10");
+            EXPECT_FALSE(Get(*evicted_table, "absent-b", 5, {.fill_cache = fill}).has_value());
+        }
+
+        // Reload I/O failure on Get, MultiGet, and Table::Iterator (SeekToFirst/Last/Seek).
+        state_->fail_read_call = state_->read_calls.load() + 1;
+        ExpectError(TryGet(*evicted_table, "k110", 5), ErrorCode::Io);
+        state_->fail_read_call.reset();
+
+        if (layout == FilterLayout::BlockBased) {
+            // 1st read loads index, 2nd read loads legacy filter -> fail 2nd read!
+            state_->fail_read_call = state_->read_calls.load() + 2;
+            ExpectError(TryGet(*evicted_table, "k110", 5), ErrorCode::Io);
+            state_->fail_read_call.reset();
+        }
+
+        // Fail first reload inside MultiGet (full filter / index / legacy filter).
+        {
+            const LookupKey fk = LookupKey::CreateTrusted(AsBytes("k110"), 5);
+            std::vector<std::byte> fv;
+            std::array<TableMultiGetItem, 1> fi{{{.key = &fk, .value = &fv}}};
+            state_->fail_read_call = state_->read_calls.load() + 1;
+            evicted_table->MultiGet(fi);
+            state_->fail_read_call.reset();
+            ASSERT_FALSE(fi[0].result.has_value());
+            EXPECT_EQ(fi[0].result.error().code(), ErrorCode::Io);
+
+            if (layout == FilterLayout::BlockBased) {
+                state_->fail_read_call = state_->read_calls.load() + 2;
+                evicted_table->MultiGet(fi);
+                state_->fail_read_call.reset();
+                ASSERT_FALSE(fi[0].result.has_value());
+                EXPECT_EQ(fi[0].result.error().code(), ErrorCode::Io);
+            }
+        }
+
+        // Fail EnsureIndex() on fresh Table::Iterator for SeekToFirst, SeekToLast, and Seek.
+        {
+            Table::Iterator it1(*evicted_table);
+            state_->fail_read_call = state_->read_calls.load() + 1;
+            ExpectError(it1.SeekToFirst(), ErrorCode::Io);
+            state_->fail_read_call.reset();
+
+            Table::Iterator it2(*evicted_table);
+            state_->fail_read_call = state_->read_calls.load() + 1;
+            ExpectError(it2.SeekToLast(), ErrorCode::Io);
+            state_->fail_read_call.reset();
+
+            Table::Iterator it3(*evicted_table);
+            state_->fail_read_call = state_->read_calls.load() + 1;
+            ExpectError(it3.Seek(Key("k110", 5)), ErrorCode::Io);
+            state_->fail_read_call.reset();
+        }
+
+        // 3. Uncompressed zero-copy mmap-borrowed table keeps index & filter inline (0 charge).
+        BlockCache mmap_cache(1 << 20, policy);
+        topts.block_cache = &mmap_cache;
+        state_ = std::make_shared<ReadableState>();
+        state_->data = bytes;
+        state_->return_views = true;
+        auto mmap_table =
+            Table::Open(std::make_unique<MemoryRandomAccessFile>(state_), bytes.size(),
+                        comparator_, topts);
+        ASSERT_TRUE(mmap_table.has_value()) << mmap_table.error().ToString();
+        EXPECT_EQ(mmap_cache.total_charge(), 0U);
+        const auto mmap_got = Get(**mmap_table, "k115", 5);
+        ASSERT_TRUE(mmap_got.has_value());
+        EXPECT_EQ(AsStringView(mmap_got->value), "payload-15");
+
+        // 4. cache_index_and_filter_blocks=true with block_cache=nullptr falls back inline.
+        topts.block_cache = nullptr;
+        const auto uncached_table = Open(bytes, topts);
+        ASSERT_NE(uncached_table, nullptr);
+        const auto uncached_got = Get(*uncached_table, "k115", 5);
+        ASSERT_TRUE(uncached_got.has_value());
+        EXPECT_EQ(AsStringView(uncached_got->value), "payload-15");
+    };
+
+    for (BlockCachePolicy policy : {BlockCachePolicy::Lru, BlockCachePolicy::Clock}) {
+        verify_cached(policy, std::nullopt);
+        verify_cached(policy, FilterLayout::FullTable);
+        verify_cached(policy, FilterLayout::BlockBased);
+
+        // Genuine non-zero BlockCache eviction pressure: small cache admits index+filter,
+        // data block reads evict them, then reload with fill_cache=false leaves charge unchanged
+        // and reload with fill_cache=true re-admits cleanly.
+        {
+            TableBuilderOptions bopts;
+            bopts.block_size = 256;
+            bopts.compression = BlockCompression::None;
+            bopts.filter_policy = BloomFilterPolicy(10);
+            bopts.filter_layout = FilterLayout::FullTable;
+            const std::vector<std::byte> bytes = BuildTable(entries, bopts, comparator_);
+            BlockCache tight_cache(16 * 512, policy);
+            TableOptions topts;
+            topts.filter_policy = BloomFilterPolicy(10);
+            topts.block_cache = &tight_cache;
+            topts.cache_index_and_filter_blocks = true;
+            const auto table = Open(bytes, topts);
+            ASSERT_NE(table, nullptr);
+            EXPECT_GT(tight_cache.total_charge(), 0U);
+            // Read all keys to churn the tight cache and evict earlier entries.
+            for (int i = 0; i < 40; ++i) {
+                const auto got = Get(*table, "k" + std::to_string(100 + i), 5);
+                ASSERT_TRUE(got.has_value());
+                EXPECT_EQ(AsStringView(got->value), "payload-" + std::to_string(i));
+            }
+            EXPECT_LE(tight_cache.total_charge(), 16U * 512U);
+            // Evict by inserting larger dummy blocks into every shard, then verify reload.
+            const std::uint64_t churn_id = tight_cache.NewId();
+            for (std::uint64_t slot = 0; slot < 64; ++slot) {
+                std::array<std::byte, 16> raw_key{};
+                EncodeFixed64(std::span(raw_key).first<8>(), churn_id);
+                EncodeFixed64(std::span(raw_key).last<8>(), slot);
+                auto dummy = Block::CreateRaw(
+                    BlockContents::Owned(std::vector<std::byte>(512, std::byte{0x11})));
+                auto owned = std::make_unique<const Block>(std::move(dummy));
+                static_cast<void>(tight_cache.InsertFixed(BlockCache::FixedKey(raw_key),
+                                                          std::move(owned), 512));
+            }
+            const std::size_t charge_before = tight_cache.total_charge();
+            const auto reloaded_no_fill = Get(*table, "k105", 5, {.fill_cache = false});
+            ASSERT_TRUE(reloaded_no_fill.has_value());
+            EXPECT_EQ(AsStringView(reloaded_no_fill->value), "payload-5");
+            EXPECT_EQ(tight_cache.total_charge(), charge_before);
+            const auto reloaded_fill = Get(*table, "k105", 5, {.fill_cache = true});
+            ASSERT_TRUE(reloaded_fill.has_value());
+            EXPECT_EQ(AsStringView(reloaded_fill->value), "payload-5");
+        }
+    }
+
+    // Structural validation on cold reload after eviction rejects post-Open filter mutations
+    // even when CRC32C trailers are valid (defense against external mutation / CRC collision).
+    {
+        const FullFilterMetadata fm1{.regions = 2, .probes = 7, .probe = nullptr};
+        const FullFilterMetadata fm2{.regions = 3, .probes = 7, .probe = nullptr};
+        const FullFilterMetadata fm3{.regions = 2, .probes = 6, .probe = nullptr};
+        EXPECT_TRUE(fm1.SameLayout(fm1));
+        EXPECT_FALSE(fm1.SameLayout(fm2));
+        EXPECT_FALSE(fm1.SameLayout(fm3));
+        const FilterBlockMetadata lm1{
+            .policy = BloomFilterPolicy(10), .array_offset = 16, .filter_count = 2};
+        const FilterBlockMetadata lm2{
+            .policy = BloomFilterPolicy(10), .array_offset = 20, .filter_count = 2};
+        const FilterBlockMetadata lm3{
+            .policy = BloomFilterPolicy(10), .array_offset = 16, .filter_count = 3};
+        EXPECT_TRUE(lm1.SameLayout(lm1));
+        EXPECT_FALSE(lm1.SameLayout(lm2));
+        EXPECT_FALSE(lm1.SameLayout(lm3));
+
+        const auto rewrite_block_crc = [&](BlockHandle handle) {
+            const ByteView payload =
+                ByteView(state_->data).subspan(static_cast<std::size_t>(handle.offset),
+                                               static_cast<std::size_t>(handle.size));
+            const auto trailer = EncodeBlockTrailer(payload, BlockCompression::None);
+            std::copy(trailer.begin(), trailer.end(),
+                      state_->data.begin() +
+                          static_cast<std::ptrdiff_t>(handle.offset + handle.size));
+        };
+
+        // Full filter reload: invalid header vs mutated probes.
+        {
+            TableAssembler raw;
+            const BlockHandle data = raw.AddBlock(BlockOf({{Key("a", 1), AsBytes("v")}}));
+            FullFilterBuilder fb(BloomFilterPolicy(10));
+            ASSERT_TRUE(fb.AddKey(AsBytes("a")).has_value());
+            const BlockHandle filter = raw.AddBlock(fb.Finish());
+            const BlockHandle meta =
+                raw.AddBlock(BlockOf({{AsBytes(FullFilterMetaKey), HandleOf(filter)}}));
+            const BlockHandle index = raw.AddBlock(BlockOf({{Key("z", 1), HandleOf(data)}}));
+            BlockCache zero(0);
+            TableOptions topts = WithFilter();
+            topts.block_cache = &zero;
+            topts.cache_index_and_filter_blocks = true;
+            const auto table = Open(raw.Finish(meta, index), topts);
+            ASSERT_NE(table, nullptr);
+            // Mutate probes byte (valid full filter header, mismatched metadata).
+            state_->data[static_cast<std::size_t>(filter.offset) + 4] = std::byte{1};
+            rewrite_block_crc(filter);
+            ExpectError(TryGet(*table, "a", 5), ErrorCode::Corruption);
+            // Mutate magic byte (fails FullFilterReader::Create).
+            state_->data[static_cast<std::size_t>(filter.offset)] ^= std::byte{0xff};
+            rewrite_block_crc(filter);
+            ExpectError(TryGet(*table, "a", 5), ErrorCode::Corruption);
+        }
+
+        // Legacy filter reload: mismatched layout vs invalid header.
+        {
+            TableAssembler raw;
+            const BlockHandle data = raw.AddBlock(BlockOf({{Key("a", 1), AsBytes("v")}}));
+            FilterBlockBuilder fb(BloomFilterPolicy(10));
+            ASSERT_TRUE(fb.StartBlock(0).has_value());
+            ASSERT_TRUE(fb.AddKey(AsBytes("a")).has_value());
+            ASSERT_TRUE(fb.StartBlock(2048).has_value());
+            ASSERT_TRUE(fb.AddKey(AsBytes("b")).has_value());
+            const BlockHandle filter = raw.AddBlock(fb.Finish());
+            const BlockHandle meta = raw.AddBlock(
+                BlockOf({{AsBytes("filter.leveldb.BuiltinBloomFilter2"), HandleOf(filter)}}));
+            const BlockHandle index = raw.AddBlock(BlockOf({{Key("z", 1), HandleOf(data)}}));
+            BlockCache zero(0);
+            TableOptions topts = WithFilter();
+            topts.block_cache = &zero;
+            topts.cache_index_and_filter_blocks = true;
+            const auto table = Open(raw.Finish(meta, index), topts);
+            ASSERT_NE(table, nullptr);
+            // Rewrite into a valid 1-filter block (changed array_offset & filter_count)
+            // so FilterBlockReader::Create succeeds and SameLayout rejects the mutation.
+            const auto offsets_end = static_cast<std::uint32_t>(filter.size - 5);
+            const std::uint32_t new_array_offset = offsets_end - 4;
+            EncodeFixed32(
+                MutableByteView(state_->data)
+                    .subspan(static_cast<std::size_t>(filter.offset) + new_array_offset)
+                    .first<4>(),
+                0U);
+            EncodeFixed32(MutableByteView(state_->data)
+                              .subspan(static_cast<std::size_t>(filter.offset) + offsets_end)
+                              .first<4>(),
+                          new_array_offset);
+            rewrite_block_crc(filter);
+            ExpectError(TryGet(*table, "a", 5), ErrorCode::Corruption);
+            // Corrupt range shift byte (fails FilterBlockReader::Create).
+            state_->data[static_cast<std::size_t>(filter.offset + filter.size - 1)] = std::byte{9};
+            rewrite_block_crc(filter);
+            ExpectError(TryGet(*table, "a", 5), ErrorCode::Corruption);
+        }
+    }
+}
+
 }  // namespace
 }  // namespace modern_leveldb

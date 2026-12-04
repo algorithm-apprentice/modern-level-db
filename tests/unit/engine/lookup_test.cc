@@ -738,5 +738,254 @@ TEST(LookupTest, SearchesMoreThanSixteenOverlappingLevelZeroFilesNewestFirst) {
     EXPECT_EQ((**seek->file).number, 29U);
 }
 
+TEST(LookupTest, LookupValuesCoalescesPerTableAndPreservesSeekChargesAndErrors) {
+    const InternalKeyComparator comparator(BytewiseComparator());
+    DatabaseEngine database(BytewiseComparator());
+    MemTable mutable_mem(BytewiseComparator());
+    Fill(mutable_mem, {{"a_mem", 50, "from-mut"}, Deleted("b_del", 50)});
+    MemTable imm_mem(BytewiseComparator());
+    Fill(imm_mem, {{"a_imm", 40, "from-imm"}});
+
+    // Overlapping L0 files (6 newest, 5 older, 4 outside query range, 7 spanning gap),
+    // plus disjoint L1 files (10, 11, 12) and L2 file (20).
+    const Version version = database.MakeVersion({
+        {0, database.WriteTable(4, {{"00", 1, "out-low"}})},
+        {0, database.WriteTable(5, {{"c", 20, "c5"}, {"d", 20, "d5"}, {"m", 20, "m5"}})},
+        {0, database.WriteTable(6, {{"c", 30, "c6"}, Deleted("e", 30), {"k", 30, "k6"}})},
+        {0, database.WriteTable(7, {{"fa", 25, "fa7"}, {"fb", 25, "fb7"}})},
+        {1, database.WriteTable(10, {{"b_del", 10, "old-b"}, {"d", 10, "d10"}, {"e", 10, "e10"}})},
+        {1, database.WriteTable(11, {{"g", 10, "g11"}, {"h", 10, "h11"}, {"i", 10, "i11"}})},
+        {1, database.WriteTable(12, {{"n", 10, "n12"}, {"o", 10, "o12"}})},
+        {2, database.WriteTable(20, {{"d", 5, "d20"}, {"j", 5, "j20"}, {"p", 5, "p20"}})},
+    });
+    const std::array<const MemTable*, 1> immutables{&imm_mem};
+
+    // Empty batch is a no-op.
+    LookupValues(mutable_mem, immutables, version, database.lookup_cache(), comparator, {});
+
+    // All-in-memory batch exits immediately without touching tables.
+    {
+        const LookupKey k = LookupKey::CreateTrusted(AsBytes("a_mem"), 100);
+        std::vector<std::byte> val;
+        std::array<BatchLookupRequest, 1> reqs{{{.key = &k, .value = &val}}};
+        LookupValues(mutable_mem, immutables, version, database.lookup_cache(), comparator, reqs);
+        ASSERT_TRUE(reqs[0].result.has_value());
+        EXPECT_TRUE(*reqs[0].result);
+        EXPECT_EQ(AsStringView(val), "from-mut");
+        EXPECT_FALSE(reqs[0].seek.has_value());
+    }
+
+    // Sorted batch spanning memtables, L0, L1 gaps, L1 coalesced files, L2, and past-end keys.
+    const std::vector<std::string> keys{
+        "01_before", "a_imm", "a_mem", "b_del", "c",  "d",   "e",
+        "f_gap",     "g",     "h",     "i",     "j",  "j",   "m",
+        "n",         "p",     "z_after",
+    };
+    std::vector<LookupKey> lookup_keys;
+    lookup_keys.reserve(keys.size());
+    std::vector<std::vector<std::byte>> values(keys.size());
+    std::vector<BatchLookupRequest> requests(keys.size());
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        lookup_keys.push_back(LookupKey::CreateTrusted(AsBytes(keys[i]), 100));
+        requests[i].key = &lookup_keys.back();
+        requests[i].value = &values[i];
+    }
+
+    LookupValues(mutable_mem, immutables, version, database.lookup_cache(), comparator, requests);
+
+    // Every single result AND seek charge must match single-key LookupValue identically.
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        std::vector<std::byte> single_val;
+        std::optional<SeekCharge> single_seek;
+        const Result<bool> single =
+            LookupValue(mutable_mem, immutables, version, database.lookup_cache(), comparator,
+                        lookup_keys[i], single_val, single_seek);
+        ASSERT_EQ(requests[i].result.has_value(), single.has_value()) << keys[i];
+        ASSERT_TRUE(requests[i].result.has_value());
+        EXPECT_EQ(*requests[i].result, *single) << keys[i];
+        if (*single) {
+            EXPECT_EQ(values[i], single_val) << keys[i];
+        }
+        EXPECT_EQ(Charged(requests[i].seek), Charged(single_seek)) << keys[i];
+    }
+
+    // All-decided in L0 exits before L1..L6.
+    {
+        const LookupKey k = LookupKey::CreateTrusted(AsBytes("c"), 100);
+        std::vector<std::byte> val;
+        std::array<BatchLookupRequest, 1> reqs{{{.key = &k, .value = &val}}};
+        LookupValues(mutable_mem, immutables, version, database.lookup_cache(), comparator, reqs);
+        ASSERT_TRUE(reqs[0].result.has_value() && *reqs[0].result);
+        EXPECT_EQ(AsStringView(val), "c6");
+    }
+
+    // Missing table error marks affected keys while unaffected keys still succeed;
+    // per-key data-block read error marks only the failing key.
+    {
+        FileMetadata missing = database.WriteTable(42, {{"a", 1, "a42"}, {"b", 1, "b42"}});
+        missing.number = 99;
+        const Version err_version = database.MakeVersion({
+            {1, missing},
+            {1, database.WriteTable(43, {{"d", 1, "d43"}, {"e", 1, "e43"}})},
+        });
+        std::vector<LookupKey> ek;
+        ek.push_back(LookupKey::CreateTrusted(AsBytes("a"), 10));
+        ek.push_back(LookupKey::CreateTrusted(AsBytes("d"), 10));
+        ek.push_back(LookupKey::CreateTrusted(AsBytes("e"), 10));
+        std::vector<std::vector<std::byte>> ev(3);
+        std::vector<BatchLookupRequest> er{
+            {.key = &ek[0], .value = &ev[0]},
+            {.key = &ek[1], .value = &ev[1]},
+            {.key = &ek[2], .value = &ev[2]},
+        };
+        MemTable empty_mem(BytewiseComparator());
+        LookupValues(empty_mem, {}, err_version, database.lookup_cache(), comparator, er);
+        ASSERT_FALSE(er[0].result.has_value());
+        EXPECT_EQ(er[0].result.error().code(), ErrorCode::NotFound);
+        ASSERT_TRUE(er[1].result.has_value() && *er[1].result);
+        EXPECT_EQ(AsStringView(ev[1]), "d43");
+        ASSERT_TRUE(er[2].result.has_value() && *er[2].result);
+        EXPECT_EQ(AsStringView(ev[2]), "e43");
+
+        // Fail data-block read for "d" while "e" succeeds on reload (caching table 43).
+        TableCache caching(database.file_system(), database.directory(), comparator, {}, 16);
+        std::vector<std::byte> warm;
+        ASSERT_TRUE(caching.Get(43, err_version.files(1)[1]->file_size, ek[1], warm).has_value());
+        std::size_t reads = 0;
+        database.file_system().SetOperationHook([&](std::string_view op) -> Status {
+            if (op.starts_with("read ") && op.ends_with(".ldb") && ++reads == 1) {
+                return std::unexpected(Error::Io("data block failure"));
+            }
+            return {};
+        });
+        std::vector<BatchLookupRequest> er2{
+            {.key = &ek[1], .value = &ev[1]},
+            {.key = &ek[2], .value = &ev[2]},
+        };
+        LookupValues(empty_mem, {}, err_version, caching, comparator, er2);
+        database.file_system().SetOperationHook({});
+        ASSERT_FALSE(er2[0].result.has_value());
+        EXPECT_EQ(er2[0].result.error().code(), ErrorCode::Io);
+        ASSERT_TRUE(er2[1].result.has_value() && *er2[1].result);
+        EXPECT_EQ(AsStringView(ev[2]), "e43");
+    }
+
+    // Cancellation flag stops LookupValues before L0, during L0, and during L1+.
+    {
+        MemTable empty_mem(BytewiseComparator());
+        const LookupKey k1 = LookupKey::CreateTrusted(AsBytes("c"), 100);
+        const LookupKey k2 = LookupKey::CreateTrusted(AsBytes("g"), 100);
+        const LookupKey k3 = LookupKey::CreateTrusted(AsBytes("n"), 100);
+        std::vector<std::byte> v1;
+        std::vector<std::byte> v2;
+        std::vector<std::byte> v3;
+
+        // Already stopped before table search.
+        std::atomic<bool> stop{true};
+        std::array<BatchLookupRequest, 1> pre_stopped{{{.key = &k1, .value = &v1}}};
+        LookupValues(empty_mem, {}, version, database.lookup_cache(), comparator, pre_stopped, {},
+                     &stop);
+        ASSERT_TRUE(pre_stopped[0].result.has_value());
+        EXPECT_FALSE(*pre_stopped[0].result);
+
+        // Stop triggered after first L0 file read.
+        stop.store(false);
+        database.file_system().SetOperationHook([&](std::string_view op) -> Status {
+            if (op.starts_with("read ") && op.ends_with(".ldb")) {
+                stop.store(true, std::memory_order_release);
+            }
+            return {};
+        });
+        std::array<BatchLookupRequest, 2> mid_l0{
+            {{.key = &k1, .value = &v1}, {.key = &k2, .value = &v2}}};
+        LookupValues(empty_mem, {}, version, database.lookup_cache(), comparator, mid_l0, {}, &stop);
+        database.file_system().SetOperationHook({});
+
+        // Stop triggered during L1 sweep (version with no L0 files, 2 disjoint L1 files).
+        const Version l1_only = database.MakeVersion({
+            {1, database.WriteTable(51, {{"g", 10, "g51"}})},
+            {1, database.WriteTable(52, {{"n", 10, "n52"}})},
+        });
+        // Query strictly past every file in L1 hits partition_point == files.end().
+        {
+            const LookupKey past = LookupKey::CreateTrusted(AsBytes("zzz"), 100);
+            std::vector<std::byte> vp;
+            std::array<BatchLookupRequest, 1> past_req{{{.key = &past, .value = &vp}}};
+            LookupValues(empty_mem, {}, l1_only, database.lookup_cache(), comparator, past_req);
+            ASSERT_TRUE(past_req[0].result.has_value());
+            EXPECT_FALSE(*past_req[0].result);
+        }
+        stop.store(false);
+        std::size_t l1_reads = 0;
+        database.file_system().SetOperationHook([&](std::string_view op) -> Status {
+            if (op.starts_with("read ") && op.ends_with(".ldb") && ++l1_reads >= 3) {
+                stop.store(true, std::memory_order_release);
+            }
+            return {};
+        });
+        std::array<BatchLookupRequest, 2> mid_l1{
+            {{.key = &k2, .value = &v2}, {.key = &k3, .value = &v3}}};
+        LookupValues(empty_mem, {}, l1_only, database.lookup_cache(), comparator, mid_l1, {},
+                     &stop);
+        database.file_system().SetOperationHook({});
+    }
+
+    // Adjacent L1 files sharing a user key across sequence numbers and custom ReverseComparator.
+    {
+        const Version split = database.MakeVersion({
+            {1, database.WriteTable(60, {{"a", 9, "a9"}, {"k", 5, "k5"}})},
+            {1, database.WriteTable(61, {{"k", 3, "k3"}, {"p", 1, "p1"}})},
+        });
+        MemTable empty_mem(BytewiseComparator());
+        const LookupKey k_new = LookupKey::CreateTrusted(AsBytes("k"), 5);
+        const LookupKey k_old = LookupKey::CreateTrusted(AsBytes("k"), 4);
+        const LookupKey p_key = LookupKey::CreateTrusted(AsBytes("p"), 10);
+        std::vector<std::byte> v_new;
+        std::vector<std::byte> v_old;
+        std::vector<std::byte> v_p;
+        // InternalKeyComparator orders ("k", 5) < ("k", 4) < ("p", 10).
+        std::array<BatchLookupRequest, 3> split_reqs{{
+            {.key = &k_new, .value = &v_new},
+            {.key = &k_old, .value = &v_old},
+            {.key = &p_key, .value = &v_p},
+        }};
+        LookupValues(empty_mem, {}, split, database.lookup_cache(), comparator, split_reqs);
+        ASSERT_TRUE(split_reqs[0].result.has_value() && *split_reqs[0].result);
+        EXPECT_EQ(AsStringView(v_new), "k5");
+        ASSERT_TRUE(split_reqs[1].result.has_value() && *split_reqs[1].result);
+        EXPECT_EQ(AsStringView(v_old), "k3");
+        ASSERT_TRUE(split_reqs[2].result.has_value() && *split_reqs[2].result);
+        EXPECT_EQ(AsStringView(v_p), "p1");
+    }
+    {
+        const ReverseComparator reverse;
+        const InternalKeyComparator rev_cmp(reverse);
+        DatabaseEngine rev_db(reverse);
+        const Version rev_ver = rev_db.MakeVersion({
+            {0, rev_db.WriteTable(70, {{"z", 10, "z0"}, {"m", 10, "m0"}})},
+            {1, rev_db.WriteTable(71, {{"y", 5, "y1"}, {"n", 5, "n1"}})},
+            {1, rev_db.WriteTable(72, {{"c", 5, "c1"}, {"a", 5, "a1"}})},
+        });
+        MemTable rev_mem(reverse);
+        // Reverse order: "z" < "y" < "m" < "c" < "a".
+        const std::vector<std::string> rev_keys{"z", "y", "m", "c", "a"};
+        std::vector<LookupKey> rev_lks;
+        rev_lks.reserve(rev_keys.size());
+        std::vector<std::vector<std::byte>> rev_vals(rev_keys.size());
+        std::vector<BatchLookupRequest> rev_reqs(rev_keys.size());
+        for (std::size_t i = 0; i < rev_keys.size(); ++i) {
+            rev_lks.push_back(LookupKey::CreateTrusted(AsBytes(rev_keys[i]), 20));
+            rev_reqs[i].key = &rev_lks.back();
+            rev_reqs[i].value = &rev_vals[i];
+        }
+        LookupValues(rev_mem, {}, rev_ver, rev_db.lookup_cache(), rev_cmp, rev_reqs);
+        EXPECT_EQ(AsStringView(rev_vals[0]), "z0");
+        EXPECT_EQ(AsStringView(rev_vals[1]), "y1");
+        EXPECT_EQ(AsStringView(rev_vals[2]), "m0");
+        EXPECT_EQ(AsStringView(rev_vals[3]), "c1");
+        EXPECT_EQ(AsStringView(rev_vals[4]), "a1");
+    }
+}
+
 }  // namespace
 }  // namespace modern_leveldb
