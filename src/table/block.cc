@@ -229,6 +229,10 @@ Status Block::ValidateEntries(const EntryVisitor& visitor) const {
 }
 
 struct Block::Iterator::ReverseCache {
+    // Non-default count constructors let MSVC Debug _Container_proxy OOM propagate
+    // as std::bad_alloc instead of terminating inside noexcept default constructors.
+    ReverseCache() : entries(0), keys(0, '\0') {}
+
     struct Entry {
         std::size_t current;
         std::size_t next;

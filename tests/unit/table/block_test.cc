@@ -1533,8 +1533,17 @@ protected:
     }
 
     std::vector<std::byte> RandomKey() {
-        if (Below(8) == 0) {
+        const std::size_t bucket = Below(10);
+        if (bucket == 0) {
             std::vector<std::byte> key(200, std::byte{'p'});
+            const std::vector<std::byte> suffix = RandomBytes(Below(4), true);
+            key.insert(key.end(), suffix.begin(), suffix.end());
+            return key;
+        }
+        if (bucket <= 2) {
+            // Hammer the 64-byte inline/overflow key buffer cliff (62..66 bytes).
+            const std::size_t prefix_len = 60 + Below(5);
+            std::vector<std::byte> key(prefix_len, std::byte{'b'});
             const std::vector<std::byte> suffix = RandomBytes(Below(4), true);
             key.insert(key.end(), suffix.begin(), suffix.end());
             return key;
@@ -1649,6 +1658,58 @@ TEST_F(BlockModelTest, MatchesAnOrderedModel) {
             CheckBlock(restart_interval, BytewiseComparator());
             CheckBlock(restart_interval, reverse);
         }
+    }
+}
+
+TEST_F(BlockModelTest, ReusesIteratorAcrossDetachAndResetOfDestroyedBlocks) {
+    std::optional<Block::Iterator> iterator;
+    const std::array<std::uint32_t, 4> intervals = {1U, 2U, 4U, 16U};
+    for (int round = 0; round < 12; ++round) {
+        const std::uint32_t interval = intervals[static_cast<std::size_t>(round) % intervals.size()];
+        const std::vector<ModelEntry> entries = RandomEntries(BytewiseComparator());
+        BlockBuilder builder(interval);
+        for (const ModelEntry& entry : entries) {
+            builder.Add(entry.key, entry.value);
+        }
+        auto block = std::make_unique<Block>(MakeBlock(Materialize(builder.Finish())));
+        if (!iterator.has_value()) {
+            iterator.emplace(*block, BytewiseComparator());
+        } else {
+            iterator->Reset(*block);
+        }
+
+        for (int seek = 0; seek < 10; ++seek) {
+            const std::vector<std::byte> target = !entries.empty() && Below(2) == 0
+                                                      ? entries[Below(entries.size())].key
+                                                      : RandomKey();
+            const auto lower = std::ranges::lower_bound(
+                entries, ByteView(target),
+                [](ByteView left, ByteView right) {
+                    return BytewiseComparator().Compare(left, right) < 0;
+                },
+                [](const ModelEntry& entry) { return ByteView(entry.key); });
+            std::size_t index = static_cast<std::size_t>(lower - entries.begin());
+            ExpectOk(iterator->Seek(target));
+            ExpectAtEntry(*iterator, entries, index);
+            for (int step = 0; step < 6 && index < entries.size(); ++step) {
+                if (Below(2) == 0) {
+                    ExpectOk(iterator->Next());
+                    ++index;
+                } else if (index == 0) {
+                    ExpectOk(iterator->Prev());
+                    index = entries.size();
+                } else {
+                    ExpectOk(iterator->Prev());
+                    --index;
+                }
+                ExpectAtEntry(*iterator, entries, index);
+            }
+        }
+        // Detach and destroy the block before the next round's Reset() so ASan
+        // traps any dangling pointer left in layout_, current_key_, or reverse_cache_.
+        iterator->Detach();
+        EXPECT_FALSE(iterator->valid());
+        block.reset();
     }
 }
 
