@@ -82,8 +82,9 @@ Result<std::optional<FileMetadata>> BuildFlushedTable(
     FileSystem& file_system, const std::filesystem::path& directory,
     const InternalKeyComparator& comparator, const FlushOptions& options, TableCache& table_cache,
     const MemTable& memtable, std::uint64_t number) {
-    Result<std::optional<FileMetadata>> table = BuildTable(
-        file_system, directory, comparator, options.table_options, table_cache, memtable, number);
+    Result<std::optional<FileMetadata>> table =
+        BuildTable(file_system, directory, comparator, options.table_options, table_cache, memtable,
+                   number, options.rate_limiter, options.stop_token);
     if (!table.has_value()) {
         return std::unexpected(std::move(table).error());
     }

@@ -64,7 +64,8 @@ Result<std::optional<FileMetadata>> BuildTable(FileSystem& file_system,
                                                const InternalKeyComparator& comparator,
                                                const TableBuilderOptions& options,
                                                TableCache& table_cache, const MemTable& memtable,
-                                               std::uint64_t number) {
+                                               std::uint64_t number, RateLimiter* rate_limiter,
+                                               std::stop_token stop_token) {
     MemTable::Iterator entry(memtable);
     entry.SeekToFirst();
     if (!entry.valid()) {
@@ -75,10 +76,16 @@ Result<std::optional<FileMetadata>> BuildTable(FileSystem& file_system,
     if (!file.has_value()) {
         return std::unexpected(std::move(file).error());
     }
+    std::unique_ptr<WritableFile> writable = std::move(*file);
+    if (rate_limiter != nullptr) {
+        writable =
+            NewRateLimitedWritableFile(std::move(writable), *rate_limiter, std::move(stop_token));
+    }
 
     const ByteView smallest = entry.key();
     ByteView largest;
-    Result<std::uint64_t> size = WriteTable(std::move(*file), comparator, options, entry, largest);
+    Result<std::uint64_t> size =
+        WriteTable(std::move(writable), comparator, options, entry, largest);
     if (size.has_value()) {
         Status verified = VerifyWrittenTable(table_cache, number, *size);
         if (!verified.has_value()) {

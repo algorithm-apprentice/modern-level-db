@@ -4,7 +4,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <stop_token>
 
+#include "engine/rate_limiter.h"
 #include "engine/table_cache.h"
 #include "format/internal_key.h"
 #include "memory/memtable.h"
@@ -27,7 +29,8 @@ namespace modern_leveldb {
 [[nodiscard]] Result<std::optional<FileMetadata>> BuildTable(
     FileSystem& file_system, const std::filesystem::path& directory,
     const InternalKeyComparator& comparator, const TableBuilderOptions& options,
-    TableCache& table_cache, const MemTable& memtable, std::uint64_t number);
+    TableCache& table_cache, const MemTable& memtable, std::uint64_t number,
+    RateLimiter* rate_limiter = nullptr, std::stop_token stop_token = {});
 
 }  // namespace modern_leveldb
 

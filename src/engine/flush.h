@@ -4,7 +4,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <stop_token>
 
+#include "engine/rate_limiter.h"
 #include "engine/table_cache.h"
 #include "format/internal_key.h"
 #include "memory/memtable.h"
@@ -23,6 +25,9 @@ struct FlushOptions {
     // Target compaction output size, also used to cap the future overlap inherited
     // by a newly flushed table.
     std::uint64_t target_file_size = std::uint64_t{2} << 20U;
+    // Optional background write rate limiter (non-owning) and cancellation token.
+    RateLimiter* rate_limiter = nullptr;
+    std::stop_token stop_token{};
 };
 
 // Limit direct placement depth so new tables do not skip unlimited maintenance.

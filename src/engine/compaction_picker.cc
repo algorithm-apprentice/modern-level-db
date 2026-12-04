@@ -1,6 +1,7 @@
 #include "engine/compaction_picker.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -23,13 +24,15 @@ using Files = std::vector<Version::File>;
 constexpr std::uint64_t ExpandedCompactionFactor = 25;
 constexpr std::uint64_t GrandparentOverlapFactor = 10;
 
-// Geometric level capacity keeps each deeper level an order of magnitude larger.
-double MaxBytesForLevel(std::uint32_t level) {
-    double bytes = 10. * 1048576.0;
-    for (; level > 1; --level) {
-        bytes *= 10;
+double EffectiveLevelBaseBytes(const CompactionPolicy& policy) noexcept {
+    return static_cast<double>(std::max<std::uint64_t>(1, policy.max_bytes_for_level_base));
+}
+
+double EffectiveLevelMultiplier(const CompactionPolicy& policy) noexcept {
+    if (!std::isfinite(policy.max_bytes_for_level_multiplier)) {
+        return 10.0;
     }
-    return bytes;
+    return std::max(2.0, policy.max_bytes_for_level_multiplier);
 }
 
 std::uint64_t TotalFileSize(std::span<const Version::File> files) {
@@ -136,8 +139,8 @@ struct InitialCompaction {
 std::optional<InitialCompaction> SelectInitialCompaction(
     const Version& version, const InternalKeyComparator& comparator,
     std::span<const std::optional<InternalKey>, NumLevels> compact_pointers,
-    const std::optional<SeekCompaction>& seek_compaction) {
-    const CompactionScore score = ScoreCompaction(version);
+    const std::optional<SeekCompaction>& seek_compaction, const CompactionPolicy& policy) {
+    const CompactionScore score = ScoreCompaction(version, policy);
     if (score.score >= 1) {
         const std::span<const Version::File> files = version.files(score.level);
         const std::optional<InternalKey>& pointer = compact_pointers[score.level];
@@ -167,7 +170,7 @@ void CloseLevelZeroInputs(const Version& version, const InternalKeyComparator& c
 
 std::optional<InputExpansion> TryExpandInputs(const Version& version,
                                               const InternalKeyComparator& comparator,
-                                              std::uint32_t level,
+                                              std::uint32_t level, std::uint32_t output_level,
                                               std::span<const Version::File> inputs,
                                               std::span<const Version::File> next_inputs,
                                               const KeyRange& all, std::uint64_t target_file_size) {
@@ -182,8 +185,8 @@ std::optional<InputExpansion> TryExpandInputs(const Version& version,
     }
     const KeyRange expanded_range = RangeOf(comparator, expanded);
     Files expanded_next =
-        OverlappingFiles(version, level + 1, comparator.user_comparator(), expanded_range);
-    AddBoundaryInputs(comparator, version.files(level + 1), expanded_next);
+        OverlappingFiles(version, output_level, comparator.user_comparator(), expanded_range);
+    AddBoundaryInputs(comparator, version.files(output_level), expanded_next);
     if (expanded_next.size() != next_inputs.size()) {
         return std::nullopt;
     }
@@ -194,10 +197,11 @@ std::optional<InputExpansion> TryExpandInputs(const Version& version,
 }
 
 void ApplyExpandedInputs(const Version& version, const InternalKeyComparator& comparator,
-                         std::uint32_t level, std::uint64_t target_file_size, Files& inputs,
-                         Files& next_inputs, KeyRange& range, KeyRange& all) {
-    std::optional<InputExpansion> expansion =
-        TryExpandInputs(version, comparator, level, inputs, next_inputs, all, target_file_size);
+                         std::uint32_t level, std::uint32_t output_level,
+                         std::uint64_t target_file_size, Files& inputs, Files& next_inputs,
+                         KeyRange& range, KeyRange& all) {
+    std::optional<InputExpansion> expansion = TryExpandInputs(
+        version, comparator, level, output_level, inputs, next_inputs, all, target_file_size);
     if (!expansion.has_value()) {
         return;
     }
@@ -209,47 +213,96 @@ void ApplyExpandedInputs(const Version& version, const InternalKeyComparator& co
 }
 
 Files CollectGrandparents(const Version& version, const Comparator& user_comparator,
-                          std::uint32_t level, const KeyRange& range) {
-    if (level + 2 >= NumLevels) {
+                          std::uint32_t output_level, const KeyRange& range) {
+    if (output_level + 1 >= NumLevels) {
         return {};
     }
-    return OverlappingFiles(version, level + 2, user_comparator, range);
+    return OverlappingFiles(version, output_level + 1, user_comparator, range);
 }
 
 // Closes the input range over both levels, then records grandparents to bound
 // the overlap inherited by the output's next compaction.
 Compaction SetupInputs(std::shared_ptr<const Version> version,
-                       const InternalKeyComparator& comparator, std::uint32_t level, Files inputs,
-                       std::uint64_t target_file_size) {
+                       const InternalKeyComparator& comparator, std::uint32_t level,
+                       std::uint32_t output_level, Files inputs, std::uint64_t target_file_size) {
     const Comparator& user_comparator = comparator.user_comparator();
     AddBoundaryInputs(comparator, version->files(level), inputs);
     KeyRange range = RangeOf(comparator, inputs);
-    Files next_inputs = OverlappingFiles(*version, level + 1, user_comparator, range);
-    AddBoundaryInputs(comparator, version->files(level + 1), next_inputs);
+    Files next_inputs = OverlappingFiles(*version, output_level, user_comparator, range);
+    AddBoundaryInputs(comparator, version->files(output_level), next_inputs);
     KeyRange all = range;
     Widen(comparator, next_inputs, all);
 
-    ApplyExpandedInputs(*version, comparator, level, target_file_size, inputs, next_inputs, range,
-                        all);
-    Files grandparents = CollectGrandparents(*version, user_comparator, level, all);
+    ApplyExpandedInputs(*version, comparator, level, output_level, target_file_size, inputs,
+                        next_inputs, range, all);
+    Files grandparents = CollectGrandparents(*version, user_comparator, output_level, all);
     InternalKey compact_pointer = *range.largest;
     Compaction compaction{.level = level,
                           .version = std::move(version),
                           .inputs = {std::move(inputs), std::move(next_inputs)},
                           .grandparents = std::move(grandparents),
-                          .compact_pointer = std::move(compact_pointer)};
+                          .compact_pointer = std::move(compact_pointer),
+                          .output_level = output_level};
     return compaction;
 }
 
 }  // namespace
 
-CompactionScore ScoreCompaction(const Version& version) {
+LevelTargets ComputeLevelTargets(const Version& version, const CompactionPolicy& policy) {
+    LevelTargets targets;
+    const double base_bytes = EffectiveLevelBaseBytes(policy);
+    const double multiplier = EffectiveLevelMultiplier(policy);
+    if (!policy.dynamic_level_bytes) {
+        targets.base_level = 1;
+        double bytes = base_bytes;
+        for (std::uint32_t level = 1; level < NumLevels; ++level) {
+            targets.max_bytes[level] = bytes;
+            bytes *= multiplier;
+        }
+        return targets;
+    }
+
+    constexpr std::uint32_t LastLevel = NumLevels - 1;
+    std::uint32_t first_non_empty = LastLevel;
+    for (std::uint32_t level = 1; level < NumLevels; ++level) {
+        if (!version.files(level).empty()) {
+            first_non_empty = level;
+            break;
+        }
+    }
+
+    double cur_level_size =
+        std::max(static_cast<double>(TotalFileSize(version.files(LastLevel))), base_bytes);
+    targets.max_bytes[LastLevel] = cur_level_size;
+    std::uint32_t target_base = LastLevel;
+    while (target_base > 1 && cur_level_size > base_bytes) {
+        cur_level_size /= multiplier;
+        --target_base;
+        targets.max_bytes[target_base] = cur_level_size;
+    }
+    // Never jump L0 over an existing non-empty shallower level so newer L0
+    // versions cannot be shadowed by older entries left above base_level.
+    targets.base_level = std::min(target_base, first_non_empty);
+    return targets;
+}
+
+CompactionScore ScoreCompaction(const Version& version, const CompactionPolicy& policy) {
+    const LevelTargets targets = ComputeLevelTargets(version, policy);
+    const double base_bytes = EffectiveLevelBaseBytes(policy);
     CompactionScore best{.level = 0, .score = -1};
     for (std::uint32_t level = 0; level + 1 < NumLevels; ++level) {
-        const double score = level == 0 ? static_cast<double>(version.files(0).size()) /
-                                              static_cast<double>(Level0CompactionTrigger)
-                                        : static_cast<double>(TotalFileSize(version.files(level))) /
-                                              MaxBytesForLevel(level);
+        double score = 0.0;
+        if (level == 0) {
+            score = static_cast<double>(version.files(0).size()) /
+                    static_cast<double>(Level0CompactionTrigger);
+        } else {
+            const std::uint64_t bytes = TotalFileSize(version.files(level));
+            if (targets.max_bytes[level] > 0.0) {
+                score = static_cast<double>(bytes) / targets.max_bytes[level];
+            } else if (bytes > 0) {
+                score = 1.0 + static_cast<double>(bytes) / base_bytes;
+            }
+        }
         if (score > best.score) {
             best.level = level;
             best.score = score;
@@ -261,15 +314,18 @@ CompactionScore ScoreCompaction(const Version& version) {
 std::optional<Compaction> PickCompaction(
     std::shared_ptr<const Version> version, const InternalKeyComparator& comparator,
     std::span<const std::optional<InternalKey>, NumLevels> compact_pointers,
-    const std::optional<SeekCompaction>& seek_compaction, std::uint64_t target_file_size) {
+    const std::optional<SeekCompaction>& seek_compaction, std::uint64_t target_file_size,
+    const CompactionPolicy& policy) {
     std::optional<InitialCompaction> initial =
-        SelectInitialCompaction(*version, comparator, compact_pointers, seek_compaction);
+        SelectInitialCompaction(*version, comparator, compact_pointers, seek_compaction, policy);
     if (!initial.has_value()) {
         return std::nullopt;
     }
+    const std::uint32_t output_level =
+        initial->level == 0 ? ComputeLevelTargets(*version, policy).base_level : initial->level + 1;
     CloseLevelZeroInputs(*version, comparator, initial->level, initial->inputs);
-    return SetupInputs(std::move(version), comparator, initial->level, std::move(initial->inputs),
-                       target_file_size);
+    return SetupInputs(std::move(version), comparator, initial->level, output_level,
+                       std::move(initial->inputs), target_file_size);
 }
 
 std::optional<Compaction> PickRangeCompaction(std::shared_ptr<const Version> version,
@@ -277,7 +333,8 @@ std::optional<Compaction> PickRangeCompaction(std::shared_ptr<const Version> ver
                                               std::uint32_t level, std::optional<ByteView> begin,
                                               std::optional<ByteView> end,
                                               std::uint64_t target_file_size,
-                                              bool begin_exclusive) {
+                                              bool begin_exclusive,
+                                              const CompactionPolicy& policy) {
     if (level + 1 >= NumLevels) {
         return std::nullopt;
     }
@@ -310,8 +367,11 @@ std::optional<Compaction> PickRangeCompaction(std::shared_ptr<const Version> ver
         }
         inputs.resize(keep);
     }
+    const std::uint32_t output_level =
+        level == 0 ? ComputeLevelTargets(*version, policy).base_level : level + 1;
     CloseLevelZeroInputs(*version, comparator, level, inputs);
-    return SetupInputs(std::move(version), comparator, level, std::move(inputs), target_file_size);
+    return SetupInputs(std::move(version), comparator, level, output_level, std::move(inputs),
+                       target_file_size);
 }
 
 bool IsTrivialMove(const Compaction& compaction, std::uint64_t target_file_size) {
@@ -323,8 +383,9 @@ VersionEdit CompactionEdit(const Compaction& compaction) {
     VersionEdit edit;
     static_cast<void>(edit.AddCompactPointer(compaction.level, compaction.compact_pointer));
     for (std::uint32_t which = 0; which < compaction.inputs.size(); ++which) {
+        const std::uint32_t input_level = which == 0 ? compaction.level : compaction.output_level;
         for (const Version::File& file : compaction.inputs[which]) {
-            static_cast<void>(edit.RemoveFile(compaction.level + which, file->number));
+            static_cast<void>(edit.RemoveFile(input_level, file->number));
         }
     }
     return edit;

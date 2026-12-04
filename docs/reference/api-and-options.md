@@ -105,11 +105,17 @@ does not relax checked batch framing or replay sequence ordering.
 | `cache_index_and_filter_blocks` | `false` | Store heap-allocated SSTable index and filter blocks inside `block_cache` (subject to eviction) rather than pinning them inline per open `Table` |
 | `max_subcompactions` | `1` | Maximum parallel subcompaction workers per rewrite compaction; clipped to 1 through 16 |
 | `prefix_extractor` | null | Optional `PrefixExtractor` (`NewFixedPrefixExtractor` / `NewCappedPrefixExtractor` or custom) for SSTable prefix Bloom filters and `ReadOptions::prefix_same_as_start` scans |
+| `level_compaction_dynamic_level_bytes` | `false` | Dynamically scales L1..L(n-1) targets backward from L6 and compacts L0 directly into the active base level |
+| `max_bytes_for_level_base` | 10 MiB | Base non-zero level byte budget; clipped to 1 MiB through 10 GiB |
+| `max_bytes_for_level_multiplier` | `10.0` | Geometric byte-budget multiplier between levels; clipped to 2.0 through 100.0 (non-finite falls back to 10.0) |
+| `background_write_rate_bytes_per_sec` | `0` | Aggregate background SSTable write ceiling (bytes/sec) paced via `clock`; 0 disables rate limiting (WAL writes are never throttled) |
 
 The engine clips `max_open_files` to 74 through 50,000,
 `write_buffer_size` to 64 KiB through 1 GiB, `max_file_size` to 1 MiB through
 1 GiB, `block_size` to 1 KiB through 4 MiB, `max_write_buffer_number` to 2
-through 64, and `max_subcompactions` to 1 through 16. Unsupported compression
+through 64, `max_subcompactions` to 1 through 16, `max_bytes_for_level_base` to
+1 MiB through 10 GiB, and `max_bytes_for_level_multiplier` to 2.0 through 100.0
+(non-finite values fall back to 10.0). Unsupported compression
 values, invalid Zstd levels, and invalid table/filter settings return explicit
 errors. See [`options.h`](../../include/modern_leveldb/options.h) for public
 types and defaults.

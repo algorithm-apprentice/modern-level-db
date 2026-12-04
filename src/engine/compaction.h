@@ -8,10 +8,12 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <vector>
 
 #include "engine/compaction_picker.h"
 #include "engine/internal_iterator.h"
+#include "engine/rate_limiter.h"
 #include "engine/table_cache.h"
 #include "format/internal_key.h"
 #include "metadata/version_edit.h"
@@ -30,6 +32,8 @@ struct CompactionOptions {
     std::uint64_t target_file_size = std::uint64_t{2} << 20U;
     // Maximum parallel subcompaction workers for RunParallelCompaction.
     std::size_t max_subcompactions = 1;
+    // Optional background write rate limiter (non-owning).
+    RateLimiter* rate_limiter = nullptr;
 };
 
 // The engine's steps within a compaction, which may take the database mutex.
@@ -44,6 +48,8 @@ struct CompactionHooks {
     std::function<Status()> before_entry;
     // Optional fast lock-free stop flag checked before each input entry.
     const std::atomic<bool>* stop_flag = nullptr;
+    // Optional cancellation token interrupting rate-limited output writes.
+    std::stop_token stop_token{};
 };
 
 // Half-open user-key partition [lower, upper) assigned to one subcompaction
@@ -82,7 +88,7 @@ std::unique_ptr<InternalIterator> NewCompactionIterator(
     std::optional<ByteView> lower_bound = std::nullopt,
     std::optional<ByteView> upper_bound = std::nullopt) = delete;
 
-// Rewrites sorted history into level + 1 and returns the edit, not its installation.
+// Rewrites sorted history into output_level and returns the edit, not its installation.
 // Drops a shadowed entry of either kind once a newer entry is visible to every
 // active snapshot. An otherwise unshadowed tombstone must itself be visible to
 // every snapshot and have no deeper value to hide. Other entries remain in order.

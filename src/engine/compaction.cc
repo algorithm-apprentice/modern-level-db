@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -72,11 +73,11 @@ private:
 // Monotonic user keys let each disjoint level be scanned once.
 class BaseLevel {
 public:
-    BaseLevel(const Version& version, std::uint32_t level,
+    BaseLevel(const Version& version, std::uint32_t output_level,
               const Comparator& user_comparator) noexcept
-        : version_(version), first_level_(level + 2), user_comparator_(user_comparator) {}
+        : version_(version), first_level_(output_level + 1), user_comparator_(user_comparator) {}
 
-    // Returns whether no file in the levels below the next one holds the key.
+    // Returns whether no file in the levels below output_level holds the key.
     bool IsBaseLevelForKey(ByteView user_key) noexcept {
         for (std::uint32_t level = first_level_; level < NumLevels; ++level) {
             if (LevelContains(level, user_key)) {
@@ -111,13 +112,15 @@ class Outputs {
 public:
     Outputs(FileSystem& file_system, const std::filesystem::path& directory,
             const InternalKeyComparator& comparator, const CompactionOptions& options,
-            TableCache& table_cache, const CompactionHooks& hooks) noexcept
+            TableCache& table_cache, const CompactionHooks& hooks,
+            std::stop_token stop_token) noexcept
         : file_system_(file_system),
           directory_(directory),
           comparator_(comparator),
           options_(options),
           table_cache_(table_cache),
-          hooks_(hooks) {}
+          hooks_(hooks),
+          stop_token_(std::move(stop_token)) {}
 
     [[nodiscard]] bool open() const noexcept { return builder_.has_value(); }
     [[nodiscard]] std::vector<FileMetadata> TakeFinished() noexcept { return std::move(finished_); }
@@ -165,7 +168,12 @@ private:
         if (!file.has_value()) {
             return std::unexpected(std::move(file).error());
         }
-        builder_.emplace(std::move(*file), comparator_, options_.table_options);
+        std::unique_ptr<WritableFile> writable = std::move(*file);
+        if (options_.rate_limiter != nullptr) {
+            writable = NewRateLimitedWritableFile(std::move(writable), *options_.rate_limiter,
+                                                  stop_token_);
+        }
+        builder_.emplace(std::move(writable), comparator_, options_.table_options);
         smallest_.assign(key.begin(), key.end());
         return {};
     }
@@ -201,6 +209,7 @@ private:
     const CompactionOptions& options_;
     TableCache& table_cache_;
     const CompactionHooks& hooks_;
+    std::stop_token stop_token_;
     std::optional<TableBuilder> builder_;
     std::uint64_t number_ = 0;
     std::vector<std::byte> smallest_;
@@ -290,7 +299,8 @@ void AppendCompactionInputs(const Compaction& compaction, TableCache& table_cach
     TableReadOptions options;
     options.fill_cache = false;
     for (std::uint32_t which = 0; which < compaction.inputs.size(); ++which) {
-        AppendLevelIterators(compaction.version, compaction.level + which, compaction.inputs[which],
+        const std::uint32_t input_level = which == 0 ? compaction.level : compaction.output_level;
+        AppendLevelIterators(compaction.version, input_level, compaction.inputs[which],
                              table_cache, comparator, options, children, lower_bound, upper_bound);
     }
 }
@@ -335,14 +345,15 @@ Result<std::vector<FileMetadata>> RunSubcompactionStream(
     FileSystem& file_system, const std::filesystem::path& directory,
     const InternalKeyComparator& comparator, const CompactionOptions& options,
     TableCache& table_cache, const Compaction& compaction, InternalIterator& input,
-    SequenceNumber smallest_snapshot, const CompactionHooks& hooks,
+    SequenceNumber smallest_snapshot, const CompactionHooks& hooks, std::stop_token stop_token,
     const std::atomic<bool>* local_stop, bool* sibling_cancelled,
     std::optional<ByteView> lower_bound, std::optional<ByteView> upper_bound) {
     const Comparator& user_comparator = comparator.user_comparator();
     GrandparentOverlap grandparents(comparator, compaction.grandparents,
                                     GrandparentOverlapFactor * options.target_file_size);
-    BaseLevel base_level(*compaction.version, compaction.level, user_comparator);
-    Outputs outputs(file_system, directory, comparator, options, table_cache, hooks);
+    BaseLevel base_level(*compaction.version, compaction.output_level, user_comparator);
+    Outputs outputs(file_system, directory, comparator, options, table_cache, hooks,
+                    std::move(stop_token));
     VisibleHistory history(user_comparator);
 
     Status processed =
@@ -373,7 +384,7 @@ Result<VersionEdit> BuildCompactionEdit(FileSystem& file_system,
         return std::unexpected(synced.error());
     }
     for (const FileMetadata& output : finished) {
-        static_cast<void>(edit.AddFile(compaction.level + 1, output));
+        static_cast<void>(edit.AddFile(compaction.output_level, output));
     }
     return edit;
 }
@@ -483,8 +494,8 @@ Result<VersionEdit> RunCompaction(FileSystem& file_system, const std::filesystem
                                   SequenceNumber smallest_snapshot, const CompactionHooks& hooks) {
     Result<std::vector<FileMetadata>> finished =
         RunSubcompactionStream(file_system, directory, comparator, options, table_cache, compaction,
-                               input, smallest_snapshot, hooks, nullptr, nullptr, std::nullopt,
-                               std::nullopt);
+                               input, smallest_snapshot, hooks, hooks.stop_token, nullptr, nullptr,
+                               std::nullopt, std::nullopt);
     if (!finished.has_value()) {
         return std::unexpected(std::move(finished).error());
     }
@@ -512,6 +523,9 @@ Result<VersionEdit> RunParallelCompaction(FileSystem& file_system,
     std::vector<Status> worker_status(count);
     std::vector<std::exception_ptr> worker_exceptions(count);
     std::atomic<bool> local_stop{false};
+    std::stop_source worker_stop;
+    const std::stop_callback forward_stop(
+        hooks.stop_token, [&worker_stop] { worker_stop.request_stop(); });
 
     const auto run_worker = [&](std::size_t slot) noexcept {
         try {
@@ -520,13 +534,19 @@ Result<VersionEdit> RunParallelCompaction(FileSystem& file_system,
                 compaction, table_cache, comparator, ranges[slot].lower, ranges[slot].upper);
             Result<std::vector<FileMetadata>> produced = RunSubcompactionStream(
                 file_system, directory, comparator, options, table_cache, compaction, *input,
-                smallest_snapshot, hooks, &local_stop, &sibling_cancelled, ranges[slot].lower,
-                ranges[slot].upper);
+                smallest_snapshot, hooks, worker_stop.get_token(), &local_stop, &sibling_cancelled,
+                ranges[slot].lower, ranges[slot].upper);
             if (!produced.has_value()) {
                 // GCOVR_EXCL_START: sibling cancellation timing depends on thread scheduling
-                if (!sibling_cancelled) {
+                const bool cancelled_by_sibling =
+                    sibling_cancelled ||
+                    (local_stop.load(std::memory_order_acquire) &&
+                     !hooks.stop_token.stop_requested() &&
+                     produced.error().code() == ErrorCode::Aborted);
+                if (!cancelled_by_sibling) {
                     worker_status[slot] = std::unexpected(std::move(produced).error());
                     local_stop.store(true, std::memory_order_release);
+                    worker_stop.request_stop();
                 }
                 // GCOVR_EXCL_STOP
                 return;
@@ -535,17 +555,20 @@ Result<VersionEdit> RunParallelCompaction(FileSystem& file_system,
         } catch (...) {
             worker_exceptions[slot] = std::current_exception();
             local_stop.store(true, std::memory_order_release);
+            worker_stop.request_stop();
         }
     };
 
     struct HelperJoiner {
         std::vector<std::jthread>& workers;
         std::atomic<bool>& stop;
+        std::stop_source& stop_source;
         bool active = true;
         // GCOVR_EXCL_START: active==true only on OS thread creation failure unwind
         ~HelperJoiner() {
             if (active) {
                 stop.store(true, std::memory_order_release);
+                stop_source.request_stop();
                 workers.clear();
             }
         }
@@ -555,7 +578,7 @@ Result<VersionEdit> RunParallelCompaction(FileSystem& file_system,
     std::vector<std::jthread> helpers;
     helpers.reserve(count - 1);
     {
-        HelperJoiner joiner{helpers, local_stop};
+        HelperJoiner joiner{helpers, local_stop, worker_stop};
         for (std::size_t slot = 1; slot < count; ++slot) {
             helpers.emplace_back([&, slot] { run_worker(slot); });
         }
@@ -570,10 +593,17 @@ Result<VersionEdit> RunParallelCompaction(FileSystem& file_system,
         }
     }
 
+    std::optional<std::size_t> aborted_slot;
     for (std::size_t slot = 0; slot < count; ++slot) {
         if (!worker_status[slot].has_value()) {
-            return std::unexpected(std::move(worker_status[slot]).error());
+            if (worker_status[slot].error().code() != ErrorCode::Aborted) {
+                return std::unexpected(std::move(worker_status[slot]).error());
+            }
+            aborted_slot = slot;
         }
+    }
+    if (aborted_slot.has_value()) {
+        return std::unexpected(std::move(worker_status[*aborted_slot]).error());
     }
 
     std::vector<FileMetadata> all_outputs;

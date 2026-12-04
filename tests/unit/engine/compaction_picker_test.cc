@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <set>
@@ -453,6 +454,173 @@ TEST(CompactionPickerReverseTest, OrdersKeysWithTheVersionsComparator) {
     ASSERT_TRUE(compaction.has_value());
     EXPECT_EQ(Numbers(compaction->inputs[0]), (Numbered{1, 2, 3}));
     EXPECT_EQ(comparator.Compare(compaction->compact_pointer, Key("a", 1)), 0);
+}
+
+TEST_F(CompactionPickerTest, DynamicLevelBytesScalesTargetsBackwardPreventsJumpOverAndDrainsUpperLevels) {
+    CompactionPolicy dynamic;
+    dynamic.dynamic_level_bytes = true;
+    dynamic.max_bytes_for_level_base = 10 * MiB;
+    dynamic.max_bytes_for_level_multiplier = 10.0;
+
+    // 1. Empty DB: L0 compacts directly to L6 (base_level == 6), and L6 target is base_bytes.
+    {
+        const auto empty = Make({});
+        const LevelTargets targets = ComputeLevelTargets(*empty, dynamic);
+        EXPECT_EQ(targets.base_level, 6U);
+        EXPECT_DOUBLE_EQ(targets.max_bytes[6], static_cast<double>(10 * MiB));
+        for (std::uint32_t lvl = 1; lvl < 6; ++lvl) {
+            EXPECT_DOUBLE_EQ(targets.max_bytes[lvl], 0.0);
+        }
+
+        const auto four_l0 =
+            Make({{0, File(1, "a", "b")}, {0, File(2, "c", "d")}, {0, File(3, "e", "f")},
+                  {0, File(4, "g", "h")}});
+        const auto picked =
+            PickCompaction(four_l0, comparator_, pointers_, std::nullopt, TargetFileSize, dynamic);
+        ASSERT_TRUE(picked.has_value());
+        EXPECT_EQ(picked->level, 0U);
+        EXPECT_EQ(picked->output_level, 6U);
+        EXPECT_TRUE(picked->grandparents.empty());
+        EXPECT_TRUE(IsTrivialMove(*picked, TargetFileSize));
+
+        // Manual PickRangeCompaction from L0 also targets L6 directly in dynamic mode.
+        const auto manual = PickRangeCompaction(four_l0, comparator_, 0, std::nullopt,
+                                                std::nullopt, TargetFileSize, false, dynamic);
+        ASSERT_TRUE(manual.has_value());
+        EXPECT_EQ(manual->output_level, 6U);
+    }
+
+    // 2. L6 = 50 MiB -> base_level = L5 with target 5 MiB (10% of L6); L6 = 500 MiB -> base_level = L4.
+    {
+        const auto medium = Make({{0, File(1, "a", "c")},
+                                  {0, File(2, "d", "e")},
+                                  {0, File(3, "f", "g")},
+                                  {0, File(4, "h", "i")},
+                                  {5, File(50, "a", "b", 2 * MiB)},
+                                  {6, File(60, "a", "z", 50 * MiB)}});
+        const LevelTargets targets = ComputeLevelTargets(*medium, dynamic);
+        EXPECT_EQ(targets.base_level, 5U);
+        EXPECT_DOUBLE_EQ(targets.max_bytes[6], static_cast<double>(50 * MiB));
+        EXPECT_DOUBLE_EQ(targets.max_bytes[5], static_cast<double>(5 * MiB));
+        EXPECT_DOUBLE_EQ(targets.max_bytes[4], 0.0);
+
+        const auto picked =
+            PickCompaction(medium, comparator_, pointers_, std::nullopt, TargetFileSize, dynamic);
+        ASSERT_TRUE(picked.has_value());
+        EXPECT_EQ(picked->level, 0U);
+        EXPECT_EQ(picked->output_level, 5U);
+        EXPECT_EQ(Numbers(picked->inputs[1]), (Numbered{50}));
+        EXPECT_EQ(Numbers(picked->grandparents), (Numbered{60}));
+
+        // CompactionEdit deletes inputs[0] from level 0 and inputs[1] from output_level (5).
+        const VersionEdit edit = CompactionEdit(*picked);
+        EXPECT_EQ(edit.deleted_files(),
+                  (std::set<DeletedFile>{{.level = 0, .number = 1}, {.level = 5, .number = 50}}));
+    }
+    {
+        const auto large = Make({{6, File(60, "a", "z", 500 * MiB)}});
+        const LevelTargets targets = ComputeLevelTargets(*large, dynamic);
+        EXPECT_EQ(targets.base_level, 4U);
+        EXPECT_DOUBLE_EQ(targets.max_bytes[6], static_cast<double>(500 * MiB));
+        EXPECT_DOUBLE_EQ(targets.max_bytes[5], static_cast<double>(50 * MiB));
+        EXPECT_DOUBLE_EQ(targets.max_bytes[4], static_cast<double>(5 * MiB));
+    }
+    // Huge L6 (> base * mult^5) pushes target_base all the way up to L1 (loop stops at target_base == 1).
+    {
+        CompactionPolicy small_mult = dynamic;
+        small_mult.max_bytes_for_level_base = 1 * MiB;
+        small_mult.max_bytes_for_level_multiplier = 2.0;
+        const auto huge = Make({{6, File(60, "a", "z", 128 * MiB)}});
+        const LevelTargets targets = ComputeLevelTargets(*huge, small_mult);
+        EXPECT_EQ(targets.base_level, 1U);
+        EXPECT_DOUBLE_EQ(targets.max_bytes[1], static_cast<double>(4 * MiB));
+        EXPECT_DOUBLE_EQ(targets.max_bytes[6], static_cast<double>(128 * MiB));
+    }
+
+    // 3. Existing non-empty shallower level prevents L0 from jumping over it (both when the
+    //    shallower level wins score to drain down AND when L0 wins score or seek compaction).
+    {
+        const auto legacy = Make({{0, File(1, "a", "b")},
+                                  {0, File(2, "c", "d")},
+                                  {0, File(3, "e", "f")},
+                                  {0, File(4, "g", "h")},
+                                  {1, File(10, "a", "z", 20 * MiB)}});
+        const LevelTargets targets = ComputeLevelTargets(*legacy, dynamic);
+        EXPECT_EQ(targets.base_level, 1U);
+        EXPECT_DOUBLE_EQ(targets.max_bytes[1], 0.0);
+
+        const CompactionScore score = ScoreCompaction(*legacy, dynamic);
+        EXPECT_EQ(score.level, 1U);
+        EXPECT_DOUBLE_EQ(score.score, 3.0);
+
+        const auto picked =
+            PickCompaction(legacy, comparator_, pointers_, std::nullopt, TargetFileSize, dynamic);
+        ASSERT_TRUE(picked.has_value());
+        EXPECT_EQ(picked->level, 1U);
+        EXPECT_EQ(picked->output_level, 2U);
+    }
+    // L0 wins score (8 files -> score 2.0 > L2 drain score 1.1) with L1 empty, L2 non-empty,
+    // L6 = 50 MiB (target_base = 5): L0 MUST compact into L2 (base_level == 2), never L5!
+    {
+        const auto l0_wins = Make({{0, File(1, "a", "b")},
+                                   {0, File(2, "c", "d")},
+                                   {0, File(3, "e", "f")},
+                                   {0, File(4, "g", "h")},
+                                   {0, File(5, "i", "j")},
+                                   {0, File(6, "k", "l")},
+                                   {0, File(7, "m", "n")},
+                                   {0, File(8, "o", "p")},
+                                   {2, File(20, "a", "c", 1 * MiB)},
+                                   {6, File(60, "a", "z", 50 * MiB)}});
+        const auto picked =
+            PickCompaction(l0_wins, comparator_, pointers_, std::nullopt, TargetFileSize, dynamic);
+        ASSERT_TRUE(picked.has_value());
+        EXPECT_EQ(picked->level, 0U);
+        EXPECT_EQ(picked->output_level, 2U);
+        EXPECT_EQ(Numbers(picked->inputs[1]), (Numbered{20}));
+        // Also verify L0 seek compaction in dynamic mode targets base_level (6 when L1..L5 empty).
+        const auto seek_v = Make({{0, File(1, "a", "b")}, {6, File(60, "a", "c")}});
+        const auto seek_picked =
+            PickCompaction(seek_v, comparator_, pointers_,
+                           SeekCompaction{.level = 0, .file = seek_v->files(0)[0]}, TargetFileSize,
+                           dynamic);
+        ASSERT_TRUE(seek_picked.has_value());
+        EXPECT_EQ(seek_picked->level, 0U);
+        EXPECT_EQ(seek_picked->output_level, 6U);
+        EXPECT_EQ(Numbers(seek_picked->inputs[1]), (Numbered{60}));
+    }
+    // Dataset shrink: L6 shrinks below base_bytes while L4 still holds data -> L4 drains.
+    {
+        const auto shrunk = Make({{4, File(40, "a", "b", 2 * MiB)}, {6, File(60, "c", "d", 1 * MiB)}});
+        const CompactionScore score = ScoreCompaction(*shrunk, dynamic);
+        EXPECT_EQ(score.level, 4U);
+        EXPECT_GT(score.score, 1.0);
+    }
+
+    // 4. Static custom policy and defensive handling of non-finite (±Inf/NaN) / negative multipliers.
+    {
+        CompactionPolicy custom;
+        custom.dynamic_level_bytes = false;
+        custom.max_bytes_for_level_base = 2 * MiB;
+        custom.max_bytes_for_level_multiplier = 4.0;
+        const auto empty = Make({});
+        const LevelTargets targets = ComputeLevelTargets(*empty, custom);
+        EXPECT_EQ(targets.base_level, 1U);
+        EXPECT_DOUBLE_EQ(targets.max_bytes[1], static_cast<double>(2 * MiB));
+        EXPECT_DOUBLE_EQ(targets.max_bytes[2], static_cast<double>(8 * MiB));
+
+        for (const double bad_mult : {std::numeric_limits<double>::quiet_NaN(),
+                                      std::numeric_limits<double>::infinity(),
+                                      -std::numeric_limits<double>::infinity(), -5.0}) {
+            CompactionPolicy malformed;
+            malformed.dynamic_level_bytes = true;
+            malformed.max_bytes_for_level_base = 0;
+            malformed.max_bytes_for_level_multiplier = bad_mult;
+            const LevelTargets safe = ComputeLevelTargets(*empty, malformed);
+            EXPECT_EQ(safe.base_level, 6U);
+            EXPECT_DOUBLE_EQ(safe.max_bytes[6], 1.0);
+        }
+    }
 }
 
 }  // namespace

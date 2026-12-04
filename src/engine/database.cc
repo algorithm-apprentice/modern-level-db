@@ -1,6 +1,7 @@
 #include "engine/database.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -78,6 +79,11 @@ void DatabaseEngineOptions::Sanitize() noexcept {
     constexpr std::size_t MaxWriteBufferNumber = 64;
     constexpr std::size_t MinSubcompactions = 1;
     constexpr std::size_t MaxSubcompactions = 16;
+    constexpr std::uint64_t MinLevelBaseBytes = std::uint64_t{1} << 20U;
+    constexpr std::uint64_t MaxLevelBaseBytes = std::uint64_t{10} << 30U;
+    constexpr double MinLevelMultiplier = 2.0;
+    constexpr double MaxLevelMultiplier = 100.0;
+    constexpr double DefaultLevelMultiplier = 10.0;
 
     max_open_files = std::clamp(max_open_files, MinOpenFiles, MaxOpenFiles);
     memtable_size_threshold =
@@ -88,6 +94,13 @@ void DatabaseEngineOptions::Sanitize() noexcept {
     max_write_buffer_number =
         std::clamp(max_write_buffer_number, MinWriteBufferNumber, MaxWriteBufferNumber);
     max_subcompactions = std::clamp(max_subcompactions, MinSubcompactions, MaxSubcompactions);
+    compaction_policy.max_bytes_for_level_base = std::clamp(
+        compaction_policy.max_bytes_for_level_base, MinLevelBaseBytes, MaxLevelBaseBytes);
+    if (!std::isfinite(compaction_policy.max_bytes_for_level_multiplier)) {
+        compaction_policy.max_bytes_for_level_multiplier = DefaultLevelMultiplier;
+    }
+    compaction_policy.max_bytes_for_level_multiplier = std::clamp(
+        compaction_policy.max_bytes_for_level_multiplier, MinLevelMultiplier, MaxLevelMultiplier);
 }
 
 Result<std::unique_ptr<DatabaseEngine>> DatabaseEngine::Open(DatabaseEngineOptions options,
@@ -115,11 +128,16 @@ DatabaseEngine::DatabaseEngine(PrivateTag, const DatabaseEngineOptions& options,
     : file_system_(std::move(file_system)),
       block_cache_(PrepareBlockCache(options)),
       clock_(PrepareClock(options)),
+      rate_limiter_(options.background_write_rate_bytes_per_sec > 0
+                        ? std::make_unique<RateLimiter>(
+                              *clock_.get(), options.background_write_rate_bytes_per_sec)
+                        : nullptr),
       policy_{.memtable_size_threshold = options.memtable_size_threshold,
               .max_file_size = options.max_file_size,
               .max_manifest_file_size = options.max_manifest_file_size,
               .sync_wal_creation = options.sync_wal_creation,
               .max_subcompactions = options.max_subcompactions,
+              .compaction_policy = options.compaction_policy,
               .table_options = options.table_options},  // GCOVR_EXCL_LINE: GCC constructor clone
       shared_executor_(options.executor != nullptr),
       directory_(std::move(directory)),
@@ -145,6 +163,7 @@ Status DatabaseEngine::Close() {
     std::unique_lock lock(mutex_);
     closing_ = true;
     stop_compaction_.store(true, std::memory_order_release);
+    background_stop_.request_stop();
     background_finished_.notify_all();
     Status close_status;
     if (!log_closed_ && write_buffers_.has_log()) {

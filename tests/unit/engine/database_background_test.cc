@@ -1792,5 +1792,291 @@ TEST_F(DatabaseTest, RunsParallelSubcompactionsAcrossOverlappingFlushesAndManual
     }
 }
 
+TEST_F(DatabaseTest, DynamicLevelBytesAndClockDrivenRateLimiterSanitizePaceAndInterruptCleanly) {
+    // 1. Sanitize() clamps max_bytes_for_level_base to [1 MiB, 10 GiB] and
+    //    max_bytes_for_level_multiplier to [2.0, 100.0] (non-finite -> 10.0).
+    {
+        DatabaseEngineOptions low = options_;
+        low.compaction_policy.max_bytes_for_level_base = 123;
+        low.compaction_policy.max_bytes_for_level_multiplier = 0.5;
+        low.Sanitize();
+        EXPECT_EQ(low.compaction_policy.max_bytes_for_level_base, std::uint64_t{1} << 20U);
+        EXPECT_DOUBLE_EQ(low.compaction_policy.max_bytes_for_level_multiplier, 2.0);
+
+        DatabaseEngineOptions high = options_;
+        high.compaction_policy.max_bytes_for_level_base = std::uint64_t{100} << 30U;
+        high.compaction_policy.max_bytes_for_level_multiplier = 500.0;
+        high.Sanitize();
+        EXPECT_EQ(high.compaction_policy.max_bytes_for_level_base, std::uint64_t{10} << 30U);
+        EXPECT_DOUBLE_EQ(high.compaction_policy.max_bytes_for_level_multiplier, 100.0);
+
+        DatabaseEngineOptions nan_opt = options_;
+        nan_opt.compaction_policy.max_bytes_for_level_multiplier =
+            std::numeric_limits<double>::quiet_NaN();
+        nan_opt.Sanitize();
+        EXPECT_DOUBLE_EQ(nan_opt.compaction_policy.max_bytes_for_level_multiplier, 10.0);
+    }
+
+    // 2. End-to-end dynamic level bytes + Clock-driven background write rate limiter:
+    //    - Foreground WAL Put() does not trigger rate-limiter sleeps.
+    //    - Flushes stay in L0 (never skipping into L1/L2 above base_level).
+    //    - Background compaction and CompactRange move L0 directly into L6 (base_level == 6)
+    //      while pacing SSTable writes via ManualClock.
+    {
+        ManualClock rate_clock;
+        DatabaseEngineOptions opts = options_;
+        opts.executor = nullptr;
+        opts.clock = &rate_clock;
+        opts.compaction_policy.dynamic_level_bytes = true;
+        opts.background_write_rate_bytes_per_sec = 4096;  // 4 KiB/s -> ~409 B burst
+
+        auto opened = DatabaseEngine::Open(opts, directory_ / "dynamic-rate");
+        ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+        auto database = std::move(*opened);
+
+        // Foreground WAL writes never consult the background rate limiter.
+        const std::string payload(512, 'v');
+        ASSERT_TRUE(Put(*database, "k1", payload).has_value());
+        ASSERT_TRUE(Put(*database, "k2", payload).has_value());
+        EXPECT_TRUE(rate_clock.sleeps().empty());
+
+        // Flush stays at L0 in dynamic mode and paces SSTable writes through rate_clock.
+        ASSERT_TRUE(database->FlushMemTable().has_value());
+        const auto after_flush = database->GetState();
+        ASSERT_TRUE(after_flush.has_value());
+        EXPECT_EQ(after_flush->levels[0].file_count, 1U);
+        for (std::size_t lvl = 1; lvl < after_flush->levels.size(); ++lvl) {
+            EXPECT_EQ(after_flush->levels[lvl].file_count, 0U);
+        }
+        EXPECT_FALSE(rate_clock.sleeps().empty());
+        const std::size_t sleeps_after_first_flush = rate_clock.sleeps().size();
+
+        // Write 3 more overlapping L0 tables -> triggers L0 rewrite compaction straight into L6!
+        for (int round = 0; round < 3; ++round) {
+            ASSERT_TRUE(Put(*database, "k1", payload).has_value());
+            ASSERT_TRUE(Put(*database, "k" + std::to_string(round + 3), payload).has_value());
+            ASSERT_TRUE(database->FlushMemTable().has_value());
+        }
+        ASSERT_TRUE(database->WaitForBackgroundWork().has_value());
+        const auto after_bg = database->GetState();
+        ASSERT_TRUE(after_bg.has_value());
+        EXPECT_EQ(after_bg->levels[0].file_count, 0U);
+        for (std::size_t lvl = 1; lvl < 6; ++lvl) {
+            EXPECT_EQ(after_bg->levels[lvl].file_count, 0U);
+        }
+        EXPECT_GE(after_bg->levels[6].file_count, 1U);
+        EXPECT_GT(rate_clock.sleeps().size(), sleeps_after_first_flush);
+
+        // Manual CompactRange with a new L0 write merges directly into L6 cleanly.
+        ASSERT_TRUE(Put(*database, "k9", payload).has_value());
+        ASSERT_TRUE(database->CompactRange(std::nullopt, std::nullopt).has_value());
+        EXPECT_EQ(Get(*database, "k1"), payload);
+        EXPECT_EQ(Get(*database, "k9"), payload);
+        ASSERT_TRUE(database->Close().has_value());
+    }
+
+    // 3. Close() cancels an in-flight rate-limited flush sleep via background_stop_ without
+    //    recording a false sticky error, while a non-Aborted flush I/O error during Close()
+    //    still surfaces as a sticky error.
+    {
+        class BlockingClock final : public Clock {
+        public:
+            [[nodiscard]] TimePoint Now() const noexcept override { return now_; }
+            [[nodiscard]] bool SleepFor(Duration, std::stop_token stop_token) override {
+                std::unique_lock lock(mutex_);
+                entered_ = true;
+                cv_.notify_all();
+                cv_.wait(lock, stop_token, [] { return false; });
+                return false;
+            }
+            void WaitUntilSleeping() {
+                std::unique_lock lock(mutex_);
+                cv_.wait(lock, [this] { return entered_; });
+            }
+
+        private:
+            TimePoint now_{};
+            std::mutex mutex_;
+            std::condition_variable_any cv_;
+            bool entered_ = false;
+        };
+
+        BlockingClock blocking_clock;
+        DatabaseEngineOptions opts = options_;
+        opts.executor = nullptr;
+        opts.clock = &blocking_clock;
+        opts.background_write_rate_bytes_per_sec = 100;  // 10 B burst -> blocks on first table block
+        auto opened = DatabaseEngine::Open(opts, directory_ / "close-cancel-flush");
+        ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+        auto database = std::move(*opened);
+
+        ASSERT_TRUE(Put(*database, "k", std::string(200, 'x')).has_value());
+        std::future<Status> flushing =
+            std::async(std::launch::async, [&] { return database->FlushMemTable(); });
+        blocking_clock.WaitUntilSleeping();
+        // Close() cancels background_stop_, waking BlockingClock immediately with Aborted -> clean close.
+        EXPECT_TRUE(database->Close().has_value());
+        const Status flush_status = flushing.get();
+        ASSERT_FALSE(flush_status.has_value());
+        EXPECT_EQ(flush_status.error().code(), ErrorCode::Aborted);
+    }
+    // Fatal sticky error (e.g., WAL write failure) wakes a sleeping rate-limited flush promptly.
+    {
+        class WakeableClock final : public Clock {
+        public:
+            [[nodiscard]] TimePoint Now() const noexcept override { return now_; }
+            [[nodiscard]] bool SleepFor(Duration, std::stop_token stop_token) override {
+                std::unique_lock lock(mutex_);
+                entered_ = true;
+                cv_.notify_all();
+                cv_.wait(lock, stop_token, [] { return false; });
+                return false;
+            }
+            void WaitUntilSleeping() {
+                std::unique_lock lock(mutex_);
+                cv_.wait(lock, [this] { return entered_; });
+            }
+
+        private:
+            TimePoint now_{};
+            std::mutex mutex_;
+            std::condition_variable_any cv_;
+            bool entered_ = false;
+        };
+
+        WakeableClock wake_clock;
+        DatabaseEngineOptions opts = options_;
+        opts.executor = nullptr;
+        opts.clock = &wake_clock;
+        opts.background_write_rate_bytes_per_sec = 100;
+        auto opened = DatabaseEngine::Open(opts, directory_ / "sticky-wakes-limiter");
+        ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+        auto database = std::move(*opened);
+
+        ASSERT_TRUE(Put(*database, "k", std::string(200, 'x')).has_value());
+        std::future<Status> flushing =
+            std::async(std::launch::async, [&] { return database->FlushMemTable(); });
+        wake_clock.WaitUntilSleeping();
+
+        file_system_.SetOperationHook([](std::string_view op) -> Status {
+            if (op.starts_with("append ") && op.ends_with(".log")) {
+                return std::unexpected(Error::Io("fatal wal write error"));
+            }
+            return {};
+        });
+        const Status wal_failed = Put(*database, "k2", "v2");
+        file_system_.SetOperationHook({});
+        ASSERT_FALSE(wal_failed.has_value());
+        EXPECT_EQ(wal_failed.error().code(), ErrorCode::Io);
+
+        // RecordStickyError cancelled background_stop_, so FlushMemTable and WaitForBackgroundWork
+        // unblock immediately instead of waiting on WakeableClock.
+        const Status flushed = flushing.get();
+        ASSERT_FALSE(flushed.has_value());
+        EXPECT_EQ(flushed.error().code(), ErrorCode::Io);
+    }
+    // Non-Aborted flush I/O error during Close() still surfaces as a sticky error.
+    {
+        Gate flush_open_gate;
+        std::atomic<bool> hold_first = true;
+        std::atomic<bool> arm_close_log = false;
+        std::mutex log_close_mutex;
+        std::condition_variable log_close_cv;
+        bool log_closed = false;
+        struct HookReset {
+            MemoryFileSystem& fs;
+            Gate& g;
+            ~HookReset() {
+                g.Open();
+                fs.SetOperationHook({});
+            }
+        } reset{file_system_, flush_open_gate};
+        flush_open_gate.Close([](std::string_view) { return true; });
+        file_system_.SetOperationHook([&](std::string_view op) -> Status {
+            if (arm_close_log.load(std::memory_order_acquire) && op.starts_with("close ") &&
+                op.ends_with(".log")) {
+                {
+                    const std::lock_guard lock(log_close_mutex);
+                    log_closed = true;
+                }
+                log_close_cv.notify_all();
+                return {};
+            }
+            if (OpensATable(op) && hold_first.exchange(false, std::memory_order_acq_rel)) {
+                static_cast<void>(flush_open_gate(op));
+                return std::unexpected(Error::Io("flush io failure during close"));
+            }
+            return {};
+        });
+
+        DatabaseEngineOptions opts = options_;
+        opts.executor = nullptr;
+        auto opened = DatabaseEngine::Open(opts, directory_ / "close-io-flush");
+        ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+        auto database = std::move(*opened);
+        ASSERT_TRUE(Put(*database, "k", "v").has_value());
+        std::future<Status> flushing =
+            std::async(std::launch::async, [&] { return database->FlushMemTable(); });
+        flush_open_gate.WaitUntilReached();
+
+        arm_close_log.store(true, std::memory_order_release);
+        std::future<Status> closing =
+            std::async(std::launch::async, [&] { return database->Close(); });
+        {
+            std::unique_lock lock(log_close_mutex);
+            log_close_cv.wait(lock, [&] { return log_closed; });
+        }
+        flush_open_gate.Open();
+        const Status close_status = closing.get();
+        static_cast<void>(flushing.get());
+        ASSERT_FALSE(close_status.has_value());
+        EXPECT_EQ(close_status.error().code(), ErrorCode::Io);
+    }
+
+    // 4. Legacy static-mode DB (files in L1/L2, empty L6) reopened in dynamic mode preserves
+    //    MVCC visibility across L0 overwrites and drains into L6, and recovery WAL replay is
+    //    exempt from background_write_rate_bytes_per_sec.
+    {
+        const std::filesystem::path legacy_dir = directory_ / "legacy-to-dynamic";
+        {
+            DatabaseEngineOptions static_opts = options_;
+            static_opts.executor = nullptr;
+            auto opened = DatabaseEngine::Open(static_opts, legacy_dir);
+            ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+            auto db = std::move(*opened);
+            ASSERT_TRUE(Put(*db, "k1", "old-from-static").has_value());
+            ASSERT_TRUE(db->FlushMemTable().has_value());
+            // Leave an unflushed WAL entry to exercise recovery WAL replay exemption.
+            ASSERT_TRUE(Put(*db, "wal_key", std::string(512, 'w')).has_value());
+        }
+
+        ManualClock reopen_clock;
+        DatabaseEngineOptions dyn_opts = options_;
+        dyn_opts.executor = nullptr;
+        dyn_opts.create_if_missing = false;
+        dyn_opts.clock = &reopen_clock;
+        dyn_opts.compaction_policy.dynamic_level_bytes = true;
+        dyn_opts.background_write_rate_bytes_per_sec = 512;
+        auto reopened = DatabaseEngine::Open(dyn_opts, legacy_dir);
+        ASSERT_TRUE(reopened.has_value()) << reopened.error().ToString();
+        auto db = std::move(*reopened);
+        // Recovery WAL replay never consults the background write rate limiter.
+        EXPECT_TRUE(reopen_clock.sleeps().empty());
+        EXPECT_EQ(Get(*db, "k1"), "old-from-static");
+        EXPECT_EQ(Get(*db, "wal_key"), std::string(512, 'w'));
+
+        // Overwrite k1 in L0 and trigger L0 compaction: MVCC must still return "new-value".
+        for (int round = 0; round < 4; ++round) {
+            ASSERT_TRUE(Put(*db, "k1", "new-value-" + std::to_string(round)).has_value());
+            ASSERT_TRUE(db->FlushMemTable().has_value());
+        }
+        ASSERT_TRUE(db->WaitForBackgroundWork().has_value());
+        EXPECT_EQ(Get(*db, "k1"), "new-value-3");
+        ASSERT_TRUE(db->CompactRange(std::nullopt, std::nullopt).has_value());
+        EXPECT_EQ(Get(*db, "k1"), "new-value-3");
+        ASSERT_TRUE(db->Close().has_value());
+    }
+}
+
 }  // namespace database_test
 }  // namespace modern_leveldb

@@ -15,13 +15,16 @@
 #include <set>
 #include <source_location>
 #include <span>
+#include <stop_token>
 #include <string_view>
 #include <vector>
 
 #include "base/result_internal.h"
+#include "engine/compaction_picker.h"
 #include "engine/db_iterator.h"
 #include "engine/dependency.h"
 #include "engine/engine_stats.h"
+#include "engine/rate_limiter.h"
 #include "engine/read_worker_pool.h"
 #include "engine/seek_statistics.h"
 #include "engine/snapshot_registry.h"
@@ -89,11 +92,17 @@ struct DatabaseEngineOptions {
     bool cache_index_and_filter_blocks = false;
     // Maximum parallel subcompaction workers for a single rewrite compaction.
     std::size_t max_subcompactions = 1;
+    // Level target byte policy (static geometric or dynamic backward-scaled).
+    CompactionPolicy compaction_policy{};
+    // Aggregate background SSTable write rate limit in bytes/sec (0 disables).
+    std::uint64_t background_write_rate_bytes_per_sec = 0;
 
     // Clips resource policy to supported ranges: max_open_files to 74
     // through 50,000, memtable_size_threshold to 64 KiB through 1 GiB, max_file_size to
     // 1 MiB through 1 GiB, the block size to 1 KiB through 4 MiB,
-    // max_write_buffer_number to 2 through 64, and max_subcompactions to 1 through 16.
+    // max_write_buffer_number to 2 through 64, max_subcompactions to 1 through 16,
+    // max_bytes_for_level_base to 1 MiB through 10 GiB, and
+    // max_bytes_for_level_multiplier to 2.0 through 100.0 (non-finite -> 10.0).
     void Sanitize() noexcept;
 };
 
@@ -141,6 +150,7 @@ class DatabaseEngine final {
         std::uint64_t max_manifest_file_size;
         bool sync_wal_creation;
         std::size_t max_subcompactions;
+        CompactionPolicy compaction_policy;
         TableBuilderOptions table_options;
     };
 
@@ -300,6 +310,7 @@ private:
     Dependency<FileSystem> file_system_;
     Dependency<BlockCache> block_cache_;
     Dependency<Clock> clock_;
+    std::unique_ptr<RateLimiter> rate_limiter_;
     std::unique_ptr<FileLock> lock_;
 
     const EnginePolicy policy_;
@@ -333,6 +344,7 @@ private:
     // Mirror state that a compaction checks without the mutex.
     std::atomic<bool> closing_ = false;
     std::atomic<bool> stop_compaction_ = false;
+    std::stop_source background_stop_;
 
     // Destroyed first, so that workers stop before anything that their tasks use.
     ReadWorkerPool read_pool_;
