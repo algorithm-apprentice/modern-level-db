@@ -8,6 +8,7 @@
 
 #include "modern_leveldb/base/bytes.h"
 #include "modern_leveldb/base/comparator.h"
+#include "modern_leveldb/base/prefix_extractor.h"
 
 namespace modern_leveldb {
 
@@ -86,6 +87,10 @@ struct Options {
     // 1 runs sequentially on the compaction thread; values outside [1, 16] are
     // clamped during Open.
     std::size_t max_subcompactions = 1;
+    // Optional prefix extractor for SSTable prefix Bloom filters and
+    // ReadOptions::prefix_same_as_start scans. Retained by the database and
+    // child handles. Null disables prefix extraction and prefix filters.
+    std::shared_ptr<const PrefixExtractor> prefix_extractor{};
 };
 
 struct ReadOptions {
@@ -99,6 +104,11 @@ struct ReadOptions {
     // only outlive that call; ignored by Get and MultiGet.
     std::optional<ByteView> iterate_lower_bound{};
     std::optional<ByteView> iterate_upper_bound{};
+    // Restricts Database::NewIterator Seek() and subsequent stepping to keys
+    // sharing the seek target's prefix via Options::prefix_extractor, enabling
+    // prefix Bloom pruning across SSTables. Requires Options::prefix_extractor
+    // to be set; ignored by Get and MultiGet.
+    bool prefix_same_as_start = false;
 };
 
 struct MultiGetOptions {

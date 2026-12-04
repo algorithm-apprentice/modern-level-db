@@ -44,6 +44,14 @@ bool IsFullFilterBlockSize(std::uint64_t size) noexcept {
            (size - HeaderBytes) % RegionBytes == 0;
 }
 
+std::string PrefixFilterMetaKey(std::string_view extractor_name) {
+    std::string key;
+    key.reserve(PrefixFilterMetaKeyPrefix.size() + extractor_name.size());
+    key.append(PrefixFilterMetaKeyPrefix);
+    key.append(extractor_name);
+    return key;
+}
+
 FullFilterBuilder::FullFilterBuilder(BloomFilterPolicy policy) noexcept
     : policy_(policy), maximum_keys_(MaximumKeyCount(policy.bits_per_key())) {}
 

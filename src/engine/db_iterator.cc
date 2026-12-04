@@ -1,5 +1,6 @@
 #include "engine/db_iterator.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -30,12 +31,14 @@ void Assign(std::string& destination, ByteView source) { destination.assign(AsSt
 DbIterator::DbIterator(std::unique_ptr<InternalIterator> internal,
                        const Comparator& user_comparator, SequenceNumber sequence,
                        ReadSampling sampling, std::optional<std::vector<std::byte>> lower_bound,
-                       std::optional<std::vector<std::byte>> upper_bound) noexcept
+                       std::optional<std::vector<std::byte>> upper_bound,
+                       const PrefixExtractor* prefix_extractor) noexcept
     : internal_(std::move(internal)),
       user_comparator_(&user_comparator),
       sequence_(sequence),
       lower_bound_(std::move(lower_bound)),
       upper_bound_(std::move(upper_bound)),
+      prefix_extractor_(prefix_extractor),
       sampling_(std::move(sampling)) {
     if (lower_bound_.has_value() && upper_bound_.has_value() &&
         user_comparator_->Compare(*lower_bound_, *upper_bound_) >= 0) {
@@ -49,6 +52,14 @@ bool DbIterator::BeforeLower(ByteView user_key) const noexcept {
 
 bool DbIterator::AtOrPastUpper(ByteView user_key) const noexcept {
     return upper_bound_.has_value() && user_comparator_->Compare(user_key, *upper_bound_) >= 0;
+}
+
+bool DbIterator::MatchesActivePrefix(ByteView user_key) const noexcept {
+    if (!has_active_prefix_) {
+        return true;
+    }
+    return prefix_extractor_->InDomain(user_key) &&
+           std::ranges::equal(prefix_extractor_->Transform(user_key), active_prefix_);
 }
 
 void DbIterator::CountRead(ByteView key, ByteView value) {
@@ -81,18 +92,16 @@ ByteView DbIterator::value() const noexcept {
 }
 
 Status DbIterator::SeekToFirst() {
-    if (empty_range_) {
-        valid_ = false;
-        forward_ = true;
-        saved_value_.clear();
-        return {};
-    }
-    if (lower_bound_.has_value()) {
-        return Seek(*lower_bound_);
-    }
     valid_ = false;
     forward_ = true;
     saved_value_.clear();
+    has_active_prefix_ = false;
+    if (empty_range_) {
+        return {};
+    }
+    if (lower_bound_.has_value()) {
+        return SeekInternal(*lower_bound_, false);
+    }
     const Status moved = internal_->SeekToFirst();
     if (!moved.has_value()) {
         return Fail(moved.error());
@@ -104,6 +113,7 @@ Status DbIterator::SeekToLast() {
     valid_ = false;
     forward_ = false;
     saved_value_.clear();
+    has_active_prefix_ = false;
     if (empty_range_) {
         forward_ = true;
         return {};
@@ -133,24 +143,42 @@ Status DbIterator::SeekToLast() {
     return FindPrevUserEntry();
 }
 
-Status DbIterator::Seek(const ByteView& user_key) {
-    valid_ = false;
-    forward_ = true;
-    saved_value_.clear();
-    if (empty_range_ || AtOrPastUpper(user_key)) {
-        return {};
-    }
-    const ByteView target = BeforeLower(user_key) ? ByteView(*lower_bound_) : user_key;
+Status DbIterator::SeekInternal(ByteView target, bool use_active_prefix) {
     // The newest entry of the user key that the sequence sees sorts first.
     Assign(saved_key_, target);
     std::array<std::byte, InternalKeyTrailerSize> trailer;
     EncodeFixedTrusted(std::span(trailer), PackInternalKeyTrailer(sequence_, SeekValueKind));
     saved_key_.append(AsStringView(trailer));
-    const Status moved = internal_->Seek(AsBytes(saved_key_));
+    const Status moved = use_active_prefix
+                             ? internal_->SeekPrefix(AsBytes(saved_key_), active_prefix_)
+                             : internal_->Seek(AsBytes(saved_key_));
     if (!moved.has_value()) {
         return Fail(moved.error());
     }
     return FindNextUserEntry(false);
+}
+
+Status DbIterator::Seek(const ByteView& user_key) {
+    valid_ = false;
+    forward_ = true;
+    saved_value_.clear();
+    has_active_prefix_ = false;
+    if (empty_range_ || AtOrPastUpper(user_key)) {
+        return {};
+    }
+    const bool before_lower = BeforeLower(user_key);
+    if (prefix_extractor_ != nullptr && prefix_extractor_->InDomain(user_key)) {
+        const ByteView prefix = prefix_extractor_->Transform(user_key);
+        if (before_lower &&
+            (!prefix_extractor_->InDomain(*lower_bound_) ||
+             !std::ranges::equal(prefix_extractor_->Transform(*lower_bound_), prefix))) {
+            return {};
+        }
+        active_prefix_.assign(prefix.begin(), prefix.end());
+        has_active_prefix_ = true;
+    }
+    const ByteView target = before_lower ? ByteView(*lower_bound_) : user_key;
+    return SeekInternal(target, has_active_prefix_);
 }
 
 Status DbIterator::Next() {
@@ -231,7 +259,7 @@ Status DbIterator::FindNextUserEntry(bool skipping) {
         if (!parsed.has_value()) {
             return Fail(parsed.error());
         }
-        if (AtOrPastUpper(parsed->user_key)) {
+        if (AtOrPastUpper(parsed->user_key) || !MatchesActivePrefix(parsed->user_key)) {
             break;
         }
         CountRead(internal_->key(), internal_->value());
@@ -272,7 +300,7 @@ Status DbIterator::FindPrevUserEntry() {
         if (!parsed.has_value()) {
             return Fail(parsed.error());
         }
-        if (BeforeLower(parsed->user_key)) {
+        if (BeforeLower(parsed->user_key) || !MatchesActivePrefix(parsed->user_key)) {
             break;
         }
         CountRead(internal_->key(), internal_->value());

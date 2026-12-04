@@ -29,6 +29,7 @@
 #include "metadata/version_edit.h"
 #include "modern_leveldb/base/bytes.h"
 #include "modern_leveldb/base/comparator.h"
+#include "modern_leveldb/base/prefix_extractor.h"
 #include "modern_leveldb/base/result.h"
 #include "support/memory_file_system.h"
 #include "support/scripted_iterator.h"
@@ -1054,6 +1055,155 @@ TEST_F(InternalIteratorTest, RangeBoundsPruneNonOverlappingL0AndSortedLevelFiles
                                 version, cache_, comparator_, {}, ByteView{}, AsBytes("b"));
         EXPECT_EQ(ScanForward(*empty_lower),
                   (std::vector<std::string>{"a@1=a", "a@1=a", "b@1=b", "c@1=c"}));
+    }
+}
+
+TEST_F(InternalIteratorTest, SeekPrefixPrunesNonMatchingTablesWithoutReadingBlocksAndPropagatesErrors) {
+    const auto fixed4 = NewFixedPrefixExtractor(4);
+    TableBuilderOptions builder_options;
+    builder_options.filter_policy = BloomFilterPolicy(10);
+    builder_options.filter_layout = FilterLayout::FullTable;
+    builder_options.prefix_extractor = fixed4.get();
+
+    const auto write_prefixed = [&](std::uint64_t number,
+                                    std::initializer_list<std::pair<std::string_view, SequenceNumber>>
+                                        entries) {
+        MemTable memtable(BytewiseComparator());
+        for (const auto& [user_key, seq] : entries) {
+            memtable.Add(seq, ValueKind::Value, AsBytes(user_key), AsBytes(user_key));
+        }
+        TableCache build_cache(file_system_, directory_, comparator_,
+                               {.filter_policy = BloomFilterPolicy(10),
+                                .prefix_extractor = fixed4.get()},
+                               16);
+        auto built = BuildTable(file_system_, directory_, comparator_, builder_options, build_cache,
+                                memtable, number);
+        EXPECT_TRUE(built.has_value());
+        EXPECT_TRUE(built->has_value());
+        return std::move(**built);
+    };
+
+    // L0#30 has p001 + p009 (spans p005 but does NOT contain p005!).
+    // L1#31 has p001 + p009 (also spans p005 without containing p005!).
+    // L1#32 has p020 + p021.
+    const auto version = MakeVersion({
+        {0, write_prefixed(30, {{"p001_a", 5}, {"p009_a", 5}})},
+        {1, write_prefixed(31, {{"p001_b", 2}, {"p009_b", 2}})},
+        {1, write_prefixed(32, {{"p020_a", 2}, {"p021_a", 2}})},
+    });
+
+    BlockCache block_cache(1 << 20);
+    TableOptions read_options;
+    read_options.filter_policy = BloomFilterPolicy(10);
+    read_options.block_cache = &block_cache;
+    read_options.cache_index_and_filter_blocks = true;
+    read_options.prefix_extractor = fixed4.get();
+    TableCache prefix_cache(file_system_, directory_, comparator_, read_options, 16);
+
+    // Pre-open tables so Table::Open reads are excluded from the SeekPrefix measurement.
+    ASSERT_TRUE(prefix_cache.Find(30, version->files(0)[0]->file_size).has_value());
+    ASSERT_TRUE(prefix_cache.Find(31, version->files(1)[0]->file_size).has_value());
+    ASSERT_TRUE(prefix_cache.Find(32, version->files(1)[1]->file_size).has_value());
+
+    auto mem = std::make_shared<MemTable>(BytewiseComparator());
+    mem->Add(10, ValueKind::Value, AsBytes("p001_m"), AsBytes("mem"));
+    const auto merged = NewInternalIterator(mem, nullptr, version, prefix_cache, comparator_, {});
+
+    // 1. SeekPrefix for absent "p005" prunes BOTH L0#30 and L1#31 with ZERO file I/O
+    //    (index and data blocks are never read!).
+    {
+        const std::size_t ops_before = Now();
+        ASSERT_TRUE(merged->SeekPrefix(Key("p005_a", MaxSequenceNumber), AsBytes("p005")).has_value());
+        EXPECT_FALSE(merged->valid());
+        EXPECT_EQ(Now(), ops_before);
+    }
+
+    // 2. SeekPrefix past all files in LevelIterator closes cleanly.
+    {
+        const auto l1 = NewLevelIterator(version, version->files(1), prefix_cache, comparator_, {});
+        ASSERT_TRUE(l1->SeekPrefix(Key("p999_a", MaxSequenceNumber), AsBytes("p999")).has_value());
+        EXPECT_FALSE(l1->valid());
+    }
+
+    // 3. SeekPrefix for present "p001" finds memtable + L0#30 + L1#31 entries.
+    {
+        ASSERT_TRUE(merged->SeekPrefix(Key("p001_a", MaxSequenceNumber), AsBytes("p001")).has_value());
+        ASSERT_TRUE(merged->valid());
+        EXPECT_EQ(AsStringView(merged->key().first(6)), "p001_a");
+    }
+
+    // 4. Evicted index + evicted prefix filter (BlockCache(0)): SeekPrefix performs ONLY
+    //    one prefix-filter read per candidate table and ZERO index-block or data-block reads,
+    //    and propagates PrefixMayMatch reload failures cleanly.
+    {
+        FileMetadata missing = *version->files(1)[0];
+        missing.number = 99;
+        const auto bad_version = MakeVersion({{1, missing}});
+        const auto l1 =
+            NewLevelIterator(bad_version, bad_version->files(1), prefix_cache, comparator_, {});
+        const Status failed = l1->SeekPrefix(Key("p001_a", MaxSequenceNumber), AsBytes("p001"));
+        ASSERT_FALSE(failed.has_value());
+        EXPECT_EQ(failed.error().code(), ErrorCode::NotFound);
+    }
+    {
+        BlockCache zero_cache(0);
+        TableOptions zero_opts = read_options;
+        zero_opts.block_cache = &zero_cache;
+        TableCache cold_cache(file_system_, directory_, comparator_, zero_opts, 16);
+        ASSERT_TRUE(cold_cache.Find(30, version->files(0)[0]->file_size).has_value());
+        ASSERT_TRUE(cold_cache.Find(31, version->files(1)[0]->file_size).has_value());
+        const auto cold_merged =
+            NewInternalIterator(mem, nullptr, version, cold_cache, comparator_, {});
+
+        const std::size_t ops_before = Now();
+        ASSERT_TRUE(
+            cold_merged->SeekPrefix(Key("p005_a", MaxSequenceNumber), AsBytes("p005")).has_value());
+        EXPECT_FALSE(cold_merged->valid());
+        const std::vector<std::string> performed(
+            file_system_.operations().begin() + static_cast<std::ptrdiff_t>(ops_before),
+            file_system_.operations().end());
+        EXPECT_EQ(performed, (std::vector<std::string>{"read 000030.ldb", "read 000031.ldb"}));
+
+        // Inject I/O failure on the evicted prefix filter read of L0#30 inside PrefixMayMatch.
+        file_system_.FailOperation(Now(), Error::Io("prefix filter reload failed"));
+        const Status failed =
+            cold_merged->SeekPrefix(Key("p005_a", MaxSequenceNumber), AsBytes("p005"));
+        ASSERT_FALSE(failed.has_value());
+        EXPECT_EQ(failed.error().message(), "prefix filter reload failed");
+        EXPECT_FALSE(cold_merged->valid());
+        EXPECT_EQ(file_system_.operations().back(), "read 000030.ldb");
+    }
+
+    // 5. Multi-SSTable SeekPrefix -> Next (crossing L1 file boundary) -> Prev (reviving a
+    //    pruned L0 SSTable via TurnBackward) -> Next (TurnForward with total-order Seek).
+    {
+        const auto span_version = MakeVersion({
+            {0, write_prefixed(40, {{"p001_a", 5}, {"p009_a", 5}})},
+            {1, write_prefixed(41, {{"p001_b", 2}, {"p002_a", 2}})},
+            {1, write_prefixed(42, {{"p002_b", 2}, {"p009_b", 2}})},
+        });
+        auto empty_mem = std::make_shared<MemTable>(BytewiseComparator());
+        DbIterator db_it(
+            NewInternalIterator(empty_mem, nullptr, span_version, prefix_cache, comparator_, {}),
+            BytewiseComparator(), MaxSequenceNumber, ReadSampling{}, std::nullopt, std::nullopt,
+            fixed4.get());
+        ASSERT_TRUE(db_it.Seek(AsBytes("p002_a")).has_value());
+        ASSERT_TRUE(db_it.valid());
+        EXPECT_EQ(AsStringView(db_it.key()), "p002_a");
+        ASSERT_TRUE(db_it.Next().has_value());
+        ASSERT_TRUE(db_it.valid());
+        EXPECT_EQ(AsStringView(db_it.key()), "p002_b");
+        ASSERT_TRUE(db_it.Prev().has_value());
+        ASSERT_TRUE(db_it.valid());
+        EXPECT_EQ(AsStringView(db_it.key()), "p002_a");
+        ASSERT_TRUE(db_it.Next().has_value());
+        ASSERT_TRUE(db_it.valid());
+        EXPECT_EQ(AsStringView(db_it.key()), "p002_b");
+        ASSERT_TRUE(db_it.Next().has_value());
+        EXPECT_FALSE(db_it.valid());
+        ASSERT_TRUE(db_it.Seek(AsBytes("p002_a")).has_value());
+        ASSERT_TRUE(db_it.Prev().has_value());
+        EXPECT_FALSE(db_it.valid());
     }
 }
 

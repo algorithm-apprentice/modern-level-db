@@ -147,6 +147,7 @@ DatabaseEngineOptions EngineOptions(const Options& options, BlockCompression com
     engine.table_options.zstd_compression_level = options.zstd_compression_level;
     engine.table_options.filter_policy = filter.policy;
     engine.table_options.filter_layout = filter.layout;
+    engine.table_options.prefix_extractor = options.prefix_extractor.get();
     return engine;
 }
 
@@ -154,6 +155,9 @@ Result<DatabaseEngineOptions> PrepareEngineOptions(const Options& options) {
     if (options.block_restart_interval == 0) {
         return std::unexpected(
             Error::InvalidArgument("block_restart_interval must be at least one"));
+    }
+    if (options.prefix_extractor != nullptr && options.prefix_extractor->Name().empty()) {
+        return std::unexpected(Error::InvalidArgument("prefix extractor name must not be empty"));
     }
     Result<BlockCompression> compression = EngineCompression(options.compression);
     if (!compression.has_value()) {
@@ -300,6 +304,11 @@ Result<Iterator> Database::NewIterator(const ReadOptions& options) {
     if (!prepared.has_value()) {
         return std::unexpected(prepared.error());
     }
+    if (options.prefix_same_as_start && state->engine().prefix_extractor() == nullptr) {
+        return std::unexpected(
+            Error::InvalidArgument("prefix_same_as_start requires Options::prefix_extractor"));
+    }
+    prepared->prefix_same_as_start = options.prefix_same_as_start;
     std::unique_ptr<DbIterator> iterator = state->engine().NewIterator(
         *prepared, options.iterate_lower_bound, options.iterate_upper_bound);
     auto impl = std::make_unique<Iterator::Impl>(state, std::move(snapshot), std::move(iterator));

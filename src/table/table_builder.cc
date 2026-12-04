@@ -38,6 +38,10 @@ TableBuilder::TableBuilder(std::unique_ptr<WritableFile> file,
         Record(std::unexpected(Error::InvalidArgument("table filter layout is invalid")));
         return;
     }
+    if (options.prefix_extractor != nullptr && options.prefix_extractor->Name().empty()) {
+        Record(std::unexpected(Error::InvalidArgument("prefix extractor name must not be empty")));
+        return;
+    }
     if (options.filter_policy.has_value()) {
         if (options.filter_layout == FilterLayout::FullTable) {
             full_filter_.emplace(*options.filter_policy);
@@ -47,6 +51,11 @@ TableBuilder::TableBuilder(std::unique_ptr<WritableFile> file,
             static_cast<void>(filter_block_->StartBlock(0));
             filter_key_.assign("filter.");
             filter_key_.append(options.filter_policy->Name());
+        }
+        if (options.prefix_extractor != nullptr) {
+            prefix_extractor_ = options.prefix_extractor;
+            prefix_filter_.emplace(*options.filter_policy);
+            prefix_filter_key_ = PrefixFilterMetaKey(prefix_extractor_->Name());
         }
     }
 }
@@ -93,21 +102,37 @@ Status TableBuilder::AddValid(ByteView key, ByteView value) {
 }
 
 bool TableBuilder::AddFilterKey(ByteView key) {
-    const ByteView user_key = key.first(key.size() - InternalKeyTrailerSize);
-    if (full_filter_.has_value()) {
-        if (entry_count_ > 0) {
-            const ByteView previous_user_key =
-                ByteView(last_key_).first(last_key_.size() - InternalKeyTrailerSize);
-            if (std::ranges::equal(user_key, previous_user_key)) {
-                return true;
-            }
-        }
-        return Record(full_filter_->AddKey(user_key));
-    }
-    if (!filter_block_.has_value()) {
+    if (!full_filter_.has_value() && !filter_block_.has_value()) {
         return true;
     }
-    return Record(filter_block_->AddKey(user_key));
+    const ByteView user_key = key.first(key.size() - InternalKeyTrailerSize);
+    bool same_user_key = false;
+    if (entry_count_ > 0 && (full_filter_.has_value() || prefix_filter_.has_value())) {
+        const ByteView previous_user_key =
+            ByteView(last_key_).first(last_key_.size() - InternalKeyTrailerSize);
+        same_user_key = std::ranges::equal(user_key, previous_user_key);
+    }
+    if (full_filter_.has_value()) {
+        // Separate statements keep each Status temporary unconditional; see ADR-0019.
+        if (!same_user_key) {
+            if (!Record(full_filter_->AddKey(user_key))) {
+                return false;
+            }
+        }
+    } else if (!Record(filter_block_->AddKey(user_key))) {
+        return false;
+    }
+    if (prefix_filter_.has_value() && !same_user_key && prefix_extractor_->InDomain(user_key)) {
+        const ByteView prefix = prefix_extractor_->Transform(user_key);
+        if (!has_last_prefix_ || !std::ranges::equal(prefix, last_prefix_)) {
+            if (!Record(prefix_filter_->AddKey(prefix))) {
+                return false;
+            }
+            last_prefix_.assign(prefix.begin(), prefix.end());
+            has_last_prefix_ = true;
+        }
+    }
+    return true;
 }
 
 void TableBuilder::FinishPendingIndexEntry(ByteView next_key) {
@@ -211,6 +236,15 @@ void TableBuilder::AddFilterIndexEntry(BlockBuilder& metaindex) {
         std::vector<std::byte> handle;
         AppendBlockHandle(handle, filter_handle);
         metaindex.Add(AsBytes(filter_key_), handle);
+    }
+    // PrefixFilterMetaKeyPrefix ("filter.modern_leveldb.PrefixBloom1.") sorts
+    // strictly after both BuiltinBloomFilter2 and FullBloom1 bytewise.
+    if (!first_error_.has_value() && prefix_filter_.has_value()) {
+        BlockHandle prefix_handle{};
+        WriteRawBlock(prefix_filter_->Finish(), BlockCompression::None, prefix_handle);
+        std::vector<std::byte> handle;
+        AppendBlockHandle(handle, prefix_handle);
+        metaindex.Add(AsBytes(prefix_filter_key_), handle);
     }
 }
 

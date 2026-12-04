@@ -57,7 +57,8 @@ TableOptions ReadTableOptions(const DatabaseEngineOptions& options, BlockCache* 
     TableOptions table_options{
         .filter_policy = options.table_options.filter_policy,
         .block_cache = block_cache,
-        .cache_index_and_filter_blocks = options.cache_index_and_filter_blocks};
+        .cache_index_and_filter_blocks = options.cache_index_and_filter_blocks,
+        .prefix_extractor = options.table_options.prefix_extractor};
     return table_options;
 }
 
@@ -91,6 +92,10 @@ void DatabaseEngineOptions::Sanitize() noexcept {
 
 Result<std::unique_ptr<DatabaseEngine>> DatabaseEngine::Open(DatabaseEngineOptions options,
                                                              std::filesystem::path directory) {
+    if (options.table_options.prefix_extractor != nullptr &&
+        options.table_options.prefix_extractor->Name().empty()) {
+        return std::unexpected(Error::InvalidArgument("prefix extractor name must not be empty"));
+    }
     return PrepareFileSystem(options, directory)
         .and_then(
             [&](Dependency<FileSystem> file_system) -> Result<std::unique_ptr<DatabaseEngine>> {

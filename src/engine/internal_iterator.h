@@ -27,6 +27,14 @@ public:
     [[nodiscard]] virtual Status SeekToFirst() = 0;
     [[nodiscard]] virtual Status SeekToLast() = 0;
     [[nodiscard]] virtual Status Seek(const ByteView& target) = 0;
+    // Like Seek, but allows table-backed iterators to skip tables whose prefix
+    // Bloom filter proves no key has `prefix`. Precondition: target's user key
+    // is in the database PrefixExtractor's domain and transforms to `prefix`,
+    // and callers only observe entries sharing `prefix`. Defaults to Seek(target).
+    [[nodiscard]] virtual Status SeekPrefix(const ByteView& target, const ByteView& prefix) {
+        static_cast<void>(prefix);
+        return Seek(target);
+    }
     [[nodiscard]] virtual Status Next() = 0;
     [[nodiscard]] virtual Status Prev() = 0;
 

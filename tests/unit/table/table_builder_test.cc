@@ -19,6 +19,7 @@
 #include "format/internal_key.h"
 #include "modern_leveldb/base/bytes.h"
 #include "modern_leveldb/base/comparator.h"
+#include "modern_leveldb/base/prefix_extractor.h"
 #include "modern_leveldb/base/result.h"
 #include "platform/file_system.h"
 #include "table/block.h"
@@ -166,6 +167,9 @@ struct TableContents {
     std::optional<BlockHandle> filter_handle;
     std::optional<FilterBlockReader> filter;
     std::optional<FullFilterReader> full_filter;
+    std::string prefix_filter_key;
+    std::optional<BlockHandle> prefix_filter_handle;
+    std::optional<FullFilterReader> prefix_filter;
 };
 
 BlockCompression StoredCompression(ByteView file, BlockHandle handle) {
@@ -192,20 +196,31 @@ void ReadTable(ByteView file, const Comparator& comparator, TableContents& table
     ASSERT_TRUE(meta.SeekToFirst().has_value());
     while (meta.valid()) {
         const auto name = AsStringView(meta.key());
-        ASSERT_TRUE(name == "filter.leveldb.BuiltinBloomFilter2" || name == FullFilterMetaKey);
+        const bool is_prefix = name.starts_with(PrefixFilterMetaKeyPrefix);
+        ASSERT_TRUE(name == "filter.leveldb.BuiltinBloomFilter2" || name == FullFilterMetaKey ||
+                    is_prefix);
         ByteView value = meta.value();
         const auto handle = ConsumeBlockHandle(value);
         ASSERT_TRUE(handle.has_value());
-        table.filter_handle = *handle;
-        if (name == FullFilterMetaKey) {
+        ASSERT_TRUE(value.empty());
+        if (is_prefix) {
+            table.prefix_filter_key = std::string(name);
+            table.prefix_filter_handle = *handle;
             auto filter = FullFilterReader::Create(StoredContents(file, *handle));
             ASSERT_TRUE(filter.has_value());
-            table.full_filter.emplace(std::move(*filter));
+            table.prefix_filter.emplace(std::move(*filter));
         } else {
-            auto filter =
-                FilterBlockReader::Create(StoredContents(file, *handle), BloomFilterPolicy(10));
-            ASSERT_TRUE(filter.has_value());
-            table.filter.emplace(std::move(*filter));
+            table.filter_handle = *handle;
+            if (name == FullFilterMetaKey) {
+                auto filter = FullFilterReader::Create(StoredContents(file, *handle));
+                ASSERT_TRUE(filter.has_value());
+                table.full_filter.emplace(std::move(*filter));
+            } else {
+                auto filter =
+                    FilterBlockReader::Create(StoredContents(file, *handle), BloomFilterPolicy(10));
+                ASSERT_TRUE(filter.has_value());
+                table.filter.emplace(std::move(*filter));
+            }
         }
         ASSERT_TRUE(meta.Next().has_value());
     }
@@ -845,6 +860,115 @@ TEST_F(TableBuilderTest, DeduplicatesAdjacentUserKeysInFullTableFilter) {
     ASSERT_TRUE(table.full_filter.has_value());
     EXPECT_TRUE(table.full_filter->KeyMayMatch(AsBytes("dup")));
     EXPECT_TRUE(table.full_filter->KeyMayMatch(AsBytes("other")));
+}
+
+TEST_F(TableBuilderTest, BuildsPrefixFilterWithDeduplicationOutOfDomainAndValidation) {
+    class EmptyNameExtractor final : public PrefixExtractor {
+    public:
+        [[nodiscard]] std::string_view Name() const noexcept override { return ""; }
+        [[nodiscard]] bool InDomain(const ByteView&) const noexcept override { return true; }
+        [[nodiscard]] ByteView Transform(const ByteView& key) const noexcept override {
+            return key;
+        }
+    };
+
+    // Empty extractor name is rejected before any writes.
+    {
+        const EmptyNameExtractor empty_name;
+        TableBuilderOptions options;
+        options.filter_policy = BloomFilterPolicy(10);
+        options.prefix_extractor = &empty_name;
+        auto builder = MakeBuilder(options);
+        const Status added = builder->Add(Key("aaaa1", 1), AsBytes("v"));
+        ASSERT_FALSE(added.has_value());
+        EXPECT_EQ(added.error().code(), ErrorCode::InvalidArgument);
+        EXPECT_FALSE(builder->Finish().has_value());
+    }
+
+    // Both FullTable and BlockBased layouts emit PrefixBloom1 alongside the whole-key filter,
+    // deduplicating repeated user keys and consecutive identical prefixes while skipping
+    // out-of-domain keys.
+    const auto fixed4 = NewFixedPrefixExtractor(4);
+    for (const FilterLayout layout : {FilterLayout::FullTable, FilterLayout::BlockBased}) {
+        state_ = std::make_shared<WritableState>();
+        TableBuilderOptions options;
+        options.filter_policy = BloomFilterPolicy(10);
+        options.filter_layout = layout;
+        options.prefix_extractor = fixed4.get();
+        auto builder = MakeBuilder(options);
+        ASSERT_TRUE(builder->Add(Key("aa", 1), AsBytes("short")).has_value());
+        ASSERT_TRUE(builder->Add(Key("p001_a", 2), AsBytes("v1")).has_value());
+        ASSERT_TRUE(builder->Add(Key("p001_a", 1), AsBytes("v0")).has_value());
+        ASSERT_TRUE(builder->Add(Key("p001_b", 1), AsBytes("v2")).has_value());
+        ASSERT_TRUE(builder->Add(Key("p002_a", 1), AsBytes("v3")).has_value());
+        ASSERT_TRUE(builder->Finish().has_value());
+
+        TableContents table;
+        ASSERT_NO_FATAL_FAILURE(ReadTable(state_->data, comparator_, table));
+        EXPECT_EQ(table.prefix_filter_key, PrefixFilterMetaKey(fixed4->Name()));
+        ASSERT_TRUE(table.prefix_filter_handle.has_value());
+        // 2 distinct prefixes fit in 1 region (16 + 64 = 80 bytes).
+        EXPECT_EQ(table.prefix_filter_handle->size, 80U);
+        ASSERT_TRUE(table.prefix_filter.has_value());
+        EXPECT_TRUE(table.prefix_filter->KeyMayMatch(AsBytes("p001")));
+        EXPECT_TRUE(table.prefix_filter->KeyMayMatch(AsBytes("p002")));
+        EXPECT_FALSE(table.prefix_filter->KeyMayMatch(AsBytes("p999")));
+    }
+
+    // Prefix filter size overflow is surfaced when FilterBlockBuilder still admits the 9th key
+    // (3817748688 bits/key fits 9 keys in legacy FilterBlockBuilder but caps FullFilterBuilder at 8).
+    {
+        state_ = std::make_shared<WritableState>();
+        TableBuilderOptions options;
+        options.filter_policy = BloomFilterPolicy(3817748688U);
+        options.filter_layout = FilterLayout::BlockBased;
+        options.prefix_extractor = fixed4.get();
+        auto builder = MakeBuilder(options);
+        for (int i = 0; i < 8; ++i) {
+            ASSERT_TRUE(
+                builder->Add(Key("p00" + std::to_string(i) + "_k", 1), AsBytes("v")).has_value());
+        }
+        const Status overflowed = builder->Add(Key("p008_k", 1), AsBytes("v"));
+        ASSERT_FALSE(overflowed.has_value());
+        EXPECT_EQ(overflowed.error().code(), ErrorCode::InvalidArgument);
+        EXPECT_FALSE(builder->Finish().has_value());
+    }
+
+    // 0-length prefix (FixedPrefix(0)) deduplicates to the empty prefix cleanly.
+    {
+        const auto fixed0 = NewFixedPrefixExtractor(0);
+        state_ = std::make_shared<WritableState>();
+        TableBuilderOptions options;
+        options.filter_policy = BloomFilterPolicy(10);
+        options.filter_layout = FilterLayout::FullTable;
+        options.prefix_extractor = fixed0.get();
+        auto builder = MakeBuilder(options);
+        ASSERT_TRUE(builder->Add(Key("a", 1), AsBytes("v1")).has_value());
+        ASSERT_TRUE(builder->Add(Key("b", 1), AsBytes("v2")).has_value());
+        ASSERT_TRUE(builder->Finish().has_value());
+
+        TableContents table;
+        ASSERT_NO_FATAL_FAILURE(ReadTable(state_->data, comparator_, table));
+        EXPECT_EQ(table.prefix_filter_key, PrefixFilterMetaKey(fixed0->Name()));
+        ASSERT_TRUE(table.prefix_filter.has_value());
+        EXPECT_TRUE(table.prefix_filter->KeyMayMatch(AsBytes("")));
+    }
+
+    // Whole-key filter write failure in Finish skips building/writing the prefix filter.
+    {
+        state_ = std::make_shared<WritableState>();
+        TableBuilderOptions options;
+        options.filter_policy = BloomFilterPolicy(10);
+        options.filter_layout = FilterLayout::FullTable;
+        options.prefix_extractor = fixed4.get();
+        auto builder = MakeBuilder(options);
+        ASSERT_TRUE(builder->Add(Key("p001_a", 1), AsBytes("v1")).has_value());
+        // Calls 1 & 2 write the data block + trailer; call 3 writes the whole-key filter.
+        state_->fail_append_call = 3;
+        const Status finished = builder->Finish();
+        ASSERT_FALSE(finished.has_value());
+        EXPECT_EQ(finished.error().code(), ErrorCode::Io);
+    }
 }
 
 }  // namespace

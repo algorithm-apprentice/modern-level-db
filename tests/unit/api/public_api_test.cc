@@ -71,15 +71,38 @@ TEST(PublicOptionsTest, ReaderReuseHasAnExplicitCopyableControl) {
     EXPECT_EQ(options.max_write_buffer_number, 2U);
     EXPECT_FALSE(options.cache_index_and_filter_blocks);
     EXPECT_EQ(options.max_subcompactions, 1U);
+    EXPECT_EQ(options.prefix_extractor, nullptr);
+    const ReadOptions read_defaults;
+    EXPECT_FALSE(read_defaults.prefix_same_as_start);
     options.reuse_table_readers = true;
     options.max_write_buffer_number = 4U;
     options.cache_index_and_filter_blocks = true;
     options.max_subcompactions = 4U;
+    options.prefix_extractor = NewFixedPrefixExtractor(4);
     const Options copied = options;
     EXPECT_TRUE(copied.reuse_table_readers);
     EXPECT_EQ(copied.max_write_buffer_number, 4U);
     EXPECT_TRUE(copied.cache_index_and_filter_blocks);
     EXPECT_EQ(copied.max_subcompactions, 4U);
+    EXPECT_EQ(copied.prefix_extractor, options.prefix_extractor);
+}
+
+TEST(PublicOptionsTest, RejectsEmptyPrefixExtractorNameBeforeBackendOpening) {
+    class EmptyNameExtractor final : public PrefixExtractor {
+    public:
+        [[nodiscard]] std::string_view Name() const noexcept override { return ""; }
+        [[nodiscard]] bool InDomain(const ByteView&) const noexcept override { return true; }
+        [[nodiscard]] ByteView Transform(const ByteView& key) const noexcept override {
+            return key;
+        }
+    };
+
+    Options options;
+    options.prefix_extractor = std::make_shared<EmptyNameExtractor>();
+    const auto opened = Database::Open(options, {});
+    ASSERT_FALSE(opened.has_value());
+    EXPECT_EQ(opened.error().code(), ErrorCode::InvalidArgument);
+    EXPECT_EQ(opened.error().message(), "prefix extractor name must not be empty");
 }
 
 TEST(PublicOptionsTest, InvalidFilterLayoutIsRejectedEvenWhenFiltersAreDisabled) {

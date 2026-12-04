@@ -27,6 +27,7 @@ add_executable(
   unit/base/comparator_test.cc
   unit/base/crc32c_test.cc
   unit/base/hash_test.cc
+  unit/base/prefix_extractor_test.cc
   unit/base/result_test.cc
   unit/cache/sharded_lru_cache_test.cc
   unit/diagnostics/dump_command_test.cc
