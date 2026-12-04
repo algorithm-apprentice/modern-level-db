@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <limits>
 #include <memory>
@@ -23,8 +24,8 @@ namespace {
 constexpr std::size_t Fixed32Size = sizeof(std::uint32_t);
 constexpr std::size_t MinimumReverseCachePayloadBudget = std::size_t{4} << 10U;
 
-const std::byte* DecodeVarint32Fallback(const std::byte* input, const std::byte* limit,
-                                        std::uint32_t& value) noexcept {
+inline const std::byte* DecodeVarint32Fallback(const std::byte* input, const std::byte* limit,
+                                               std::uint32_t& value) noexcept {
     value = 0;
     for (unsigned int index = 0; index < 5; ++index) {
         if (input == limit) {
@@ -39,8 +40,8 @@ const std::byte* DecodeVarint32Fallback(const std::byte* input, const std::byte*
     return nullptr;
 }
 
-const std::byte* DecodeVarint32(const std::byte* input, const std::byte* limit,
-                                std::uint32_t& value) noexcept {
+inline const std::byte* DecodeVarint32(const std::byte* input, const std::byte* limit,
+                                       std::uint32_t& value) noexcept {
     if (input != limit && std::to_integer<unsigned int>(*input) < 128U) {
         value = std::to_integer<unsigned int>(*input);
         return input + 1;
@@ -48,8 +49,9 @@ const std::byte* DecodeVarint32(const std::byte* input, const std::byte* limit,
     return DecodeVarint32Fallback(input, limit, value);
 }
 
-bool DecodeEntryHeader(const std::byte*& input, const std::byte* limit, std::uint32_t& shared,
-                       std::uint32_t& non_shared, std::uint32_t& value_size) noexcept {
+inline bool DecodeEntryHeader(const std::byte*& input, const std::byte* limit,
+                              std::uint32_t& shared, std::uint32_t& non_shared,
+                              std::uint32_t& value_size) noexcept {
     if ((shared | non_shared | value_size) < 128U) {
         input += 3;
         return true;
@@ -66,10 +68,29 @@ bool DecodeEntryHeader(const std::byte*& input, const std::byte* limit, std::uin
     return input != nullptr;
 }
 
-bool HasEntryPayload(const std::byte* input, const std::byte* limit, std::uint32_t non_shared,
-                     std::uint32_t value_size) noexcept {
+inline bool HasEntryPayload(const std::byte* input, const std::byte* limit,
+                            std::uint32_t non_shared, std::uint32_t value_size) noexcept {
     const std::size_t remaining = static_cast<std::size_t>(limit - input);
     return std::uint64_t{non_shared} + value_size <= remaining;
+}
+
+inline const std::byte* DecodeEntryInline(const std::byte* input, const std::byte* limit,
+                                          std::uint32_t& shared, std::uint32_t& non_shared,
+                                          std::uint32_t& value_size) noexcept {
+    if (static_cast<std::size_t>(limit - input) < 3) {
+        return nullptr;
+    }
+
+    shared = std::to_integer<unsigned int>(input[0]);
+    non_shared = std::to_integer<unsigned int>(input[1]);
+    value_size = std::to_integer<unsigned int>(input[2]);
+    if (!DecodeEntryHeader(input, limit, shared, non_shared, value_size)) {
+        return nullptr;
+    }
+    if (!HasEntryPayload(input, limit, non_shared, value_size)) {
+        return nullptr;
+    }
+    return input;
 }
 
 Result<std::size_t> ReadRestartCount(
@@ -93,20 +114,7 @@ ByteView StringBytes(const std::string& value) noexcept {
 const std::byte* Block::DecodeEntry(const std::byte* input, const std::byte* limit,
                                     std::uint32_t& shared, std::uint32_t& non_shared,
                                     std::uint32_t& value_size) noexcept {
-    if (static_cast<std::size_t>(limit - input) < 3) {
-        return nullptr;
-    }
-
-    shared = std::to_integer<unsigned int>(input[0]);
-    non_shared = std::to_integer<unsigned int>(input[1]);
-    value_size = std::to_integer<unsigned int>(input[2]);
-    if (!DecodeEntryHeader(input, limit, shared, non_shared, value_size)) {
-        return nullptr;
-    }
-    if (!HasEntryPayload(input, limit, non_shared, value_size)) {
-        return nullptr;
-    }
-    return input;
+    return DecodeEntryInline(input, limit, shared, non_shared, value_size);
 }
 
 std::optional<Block::DecodedEntry> Block::ReadEntry(const Layout& layout, std::size_t offset,
@@ -240,7 +248,7 @@ struct Block::Iterator::ReverseCache {
 
     bool Append(const Iterator& iterator, std::size_t budget) {
         const ByteView key = iterator.key();
-        const bool copied = iterator.borrowed_key_.data() == nullptr;
+        const bool copied = !iterator.borrowed_from_block_;
         const std::size_t key_bytes = copied ? key.size() : 0;
         const std::size_t remaining = budget - charged_bytes;
         if (remaining < sizeof(Entry) || key_bytes > remaining - sizeof(Entry)) {
@@ -255,7 +263,7 @@ struct Block::Iterator::ReverseCache {
             .current = iterator.current_,
             .next = iterator.next_,
             .restart_index = iterator.restart_index_,
-            .key_data = iterator.borrowed_key_.data(),
+            .key_data = copied ? nullptr : key.data(),
             .key_offset = key_offset,
             .key_size = key.size(),
             .value = iterator.value_,
@@ -289,7 +297,9 @@ struct Block::Iterator::ReverseCache {
         iterator.current_ = entry.current;
         iterator.next_ = entry.next;
         iterator.restart_index_ = entry.restart_index;
-        iterator.borrowed_key_ = ByteView(key, entry.key_size);
+        iterator.RefreshNextRestartOffset();
+        iterator.current_key_ = ByteView(key, entry.key_size);
+        iterator.borrowed_from_block_ = entry.key_data != nullptr;
         iterator.value_ = entry.value;
     }
 
@@ -307,16 +317,43 @@ Block::Iterator::Iterator(const Block& block, const Comparator& comparator,
       format_(format),
       current_(layout_.entries_end),
       next_(layout_.entries_end),
-      restart_index_(layout_.restart_count) {}
+      restart_index_(layout_.restart_count),
+      next_restart_offset_(layout_.entries_end) {}
 
 Block::Iterator::~Iterator() = default;
 // GCOVR_EXCL_STOP
 
-ByteView Block::Iterator::key() const noexcept {
-    return borrowed_key_.data() != nullptr ? borrowed_key_ : StringBytes(key_);
+void Block::Iterator::Reset(const Block& block) noexcept {
+    layout_ = block.layout_;
+    current_ = layout_.entries_end;
+    next_ = layout_.entries_end;
+    restart_index_ = layout_.restart_count;
+    next_restart_offset_ = layout_.entries_end;
+    current_key_ = {};
+    value_ = {};
+    borrowed_from_block_ = false;
+    reverse_cache_active_ = false;
+    corrupted_ = false;
+    if (reverse_cache_ != nullptr) {
+        reverse_cache_->Reset();
+    }
 }
 
-ByteView Block::Iterator::value() const noexcept { return value_; }
+void Block::Iterator::Detach() noexcept {
+    layout_ = {};
+    current_ = 0;
+    next_ = 0;
+    restart_index_ = 0;
+    next_restart_offset_ = 0;
+    current_key_ = {};
+    value_ = {};
+    borrowed_from_block_ = false;
+    reverse_cache_active_ = false;
+    corrupted_ = false;
+    if (reverse_cache_ != nullptr) {
+        reverse_cache_->Reset();
+    }
+}
 
 Status Block::Iterator::SeekToFirst() {
     BeginPositioning();
@@ -502,12 +539,18 @@ bool Block::Iterator::RestartKey(std::size_t index, ByteView& key) noexcept {
     std::uint32_t shared = 0;
     std::uint32_t non_shared = 0;
     std::uint32_t value_size = 0;
-    const std::byte* decoded = DecodeEntry(begin, limit, shared, non_shared, value_size);
+    const std::byte* decoded = DecodeEntryInline(begin, limit, shared, non_shared, value_size);
     if (decoded == nullptr || shared != 0 || !AcceptsKeySize(non_shared)) {
         return Corruption();
     }
     key = ByteView(decoded, non_shared);
     return true;
+}
+
+void Block::Iterator::RefreshNextRestartOffset() noexcept {
+    next_restart_offset_ = restart_index_ + 1 < layout_.restart_count
+                               ? layout_.RestartPoint(restart_index_ + 1)
+                               : layout_.entries_end;
 }
 
 bool Block::Iterator::SeekToRestartPoint(std::size_t index) noexcept {
@@ -517,9 +560,10 @@ bool Block::Iterator::SeekToRestartPoint(std::size_t index) noexcept {
     }
     current_ = layout_.entries_end;
     restart_index_ = index;
+    RefreshNextRestartOffset();
     next_ = offset;
-    key_.clear();
-    borrowed_key_ = {};
+    current_key_ = {};
+    borrowed_from_block_ = false;
     value_ = {};
     return true;
 }
@@ -535,8 +579,8 @@ bool Block::Iterator::ParseNextEntry() {
     std::uint32_t shared = 0;
     std::uint32_t non_shared = 0;
     std::uint32_t value_size = 0;
-    const std::byte* key = DecodeEntry(begin, limit, shared, non_shared, value_size);
-    if (key == nullptr || shared > this->key().size()) {
+    const std::byte* key = DecodeEntryInline(begin, limit, shared, non_shared, value_size);
+    if (key == nullptr || shared > current_key_.size()) {
         return Corruption();
     }
     const std::size_t key_size = std::size_t{shared} + non_shared;
@@ -549,21 +593,41 @@ bool Block::Iterator::ParseNextEntry() {
 bool Block::Iterator::CommitEntry(const std::byte* key, std::uint32_t shared,
                                   std::uint32_t non_shared, std::uint32_t value_size) {
     if (shared == 0) {
-        borrowed_key_ = ByteView(key, non_shared);
+        current_key_ = ByteView(key, non_shared);
+        borrowed_from_block_ = true;
     } else {
-        key_.reserve(std::size_t{shared} + non_shared);
-        if (borrowed_key_.data() != nullptr) {
-            key_.assign(reinterpret_cast<const char*>(borrowed_key_.data()), shared);
+        const std::size_t total = std::size_t{shared} + non_shared;
+        if (total <= InlineKeyCapacity) {
+            if (current_key_.data() != inline_key_.data()) {
+                std::memcpy(inline_key_.data(), current_key_.data(), shared);
+            }
+            if (non_shared != 0) {
+                std::memcpy(inline_key_.data() + shared, key, non_shared);
+            }
+            current_key_ = ByteView(inline_key_.data(), total);
         } else {
-            key_.resize(shared);
+            const bool in_overflow =
+                current_key_.data() == reinterpret_cast<const std::byte*>(overflow_key_.data());
+            // Reserve before mutating overflow_key_ so bad_alloc preserves current_key_.
+            overflow_key_.reserve(total);
+            if (in_overflow) {
+                overflow_key_.resize(shared);
+            } else {
+                overflow_key_.assign(reinterpret_cast<const char*>(current_key_.data()), shared);
+            }
+            overflow_key_.append(reinterpret_cast<const char*>(key), non_shared);
+            current_key_ =
+                ByteView(reinterpret_cast<const std::byte*>(overflow_key_.data()), total);
         }
-        key_.append(reinterpret_cast<const char*>(key), non_shared);
-        borrowed_key_ = {};
+        borrowed_from_block_ = false;
     }
     current_ = next_;
     value_ = ByteView(key + non_shared, value_size);
     next_ = static_cast<std::size_t>(value_.data() + value_.size() - layout_.contents.data());
-    return AdvanceRestartIndex();
+    if (next_restart_offset_ < current_ || next_restart_offset_ > layout_.entries_end) {
+        return AdvanceRestartIndex();
+    }
+    return true;
 }
 
 bool Block::Iterator::AdvanceRestartIndex() noexcept {
@@ -573,10 +637,12 @@ bool Block::Iterator::AdvanceRestartIndex() noexcept {
             return Corruption();
         }
         if (restart >= current_) {
-            break;
+            next_restart_offset_ = restart;
+            return true;
         }
         ++restart_index_;
     }
+    next_restart_offset_ = layout_.entries_end;
     return true;
 }
 
@@ -593,20 +659,13 @@ Status Block::Iterator::CurrentStatus() const {
     return {};
 }
 
-bool Block::Iterator::AcceptsKeySize(std::size_t size) const noexcept {
-    return format_ != BlockKeyFormat::Internal || size >= InternalKeyTrailerSize;
-}
-
-int Block::Iterator::Compare(const ByteView& left, const ByteView& right) const noexcept {
-    return comparator_->Compare(left, right);
-}
-
 void Block::Iterator::Invalidate() noexcept {
     current_ = layout_.entries_end;
     next_ = layout_.entries_end;
     restart_index_ = layout_.restart_count;
-    key_.clear();
-    borrowed_key_ = {};
+    next_restart_offset_ = layout_.entries_end;
+    current_key_ = {};
+    borrowed_from_block_ = false;
     value_ = {};
     reverse_cache_active_ = false;
 }

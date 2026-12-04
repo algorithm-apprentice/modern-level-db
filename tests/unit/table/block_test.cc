@@ -1364,6 +1364,157 @@ TEST(BlockIteratorTest, UsesTheBlockComparator) {
     EXPECT_FALSE(iterator.valid());
 }
 
+TEST(BlockIteratorTest, TransitionsCleanlyBetweenBorrowedInlineAndOverflowKeyStorage) {
+    BlockBuilder builder(16);
+    const std::string long_prefix(70, 'a');
+    const std::vector<std::pair<std::string, std::string>> entries = {
+        {"a_0", "v0"},                    // restart (borrowed)
+        {"a_1", "v1"},                    // borrowed -> inline
+        {"a_2", "v2"},                    // inline -> inline
+        {long_prefix + "_1", "v3"},       // inline -> overflow
+        {long_prefix + "_2", "v4"},       // overflow -> overflow
+        {"b_short", "v5"},                // shared=0 -> borrowed
+        {"b_short_more", "v6"},           // borrowed -> inline
+    };
+    // Build a second block with explicit shared-prefix transitions across 64B boundary:
+    // borrowed (>64B) -> overflow -> inline (<=64B, shared > 0) -> overflow -> inline.
+    const std::string p50(50, 'k');
+    const std::vector<std::pair<std::string, std::string>> boundary_entries = {
+        {p50 + std::string(20, '0'), "b0"},  // restart (70B, borrowed)
+        {p50 + std::string(20, '1'), "b1"},  // borrowed -> overflow (70B, shared=50)
+        {p50 + std::string(20, '2'), "b2"},  // overflow -> overflow (70B, shared=50)
+        {p50 + "3", "b3"},                   // overflow -> inline (51B, shared=50)
+        {p50 + "4", "b4"},                   // inline -> inline (51B, shared=50)
+        {p50 + std::string(25, '5'), "b5"},  // inline -> overflow (75B, shared=50)
+        {p50 + "6", "b6"},                   // overflow -> inline (51B, shared=50)
+    };
+    for (const auto& [k, v] : entries) {
+        builder.Add(AsBytes(k), AsBytes(v));
+    }
+    const Block block1 = MakeBlock(Materialize(builder.Finish()));
+    Block::Iterator it1(block1, BytewiseComparator());
+    ExpectOk(it1.SeekToFirst());
+    for (const auto& [k, v] : entries) {
+        ExpectAt(it1, k, v);
+        ExpectOk(it1.Next());
+    }
+    EXPECT_FALSE(it1.valid());
+
+    BlockBuilder builder2(16);
+    for (const auto& [k, v] : boundary_entries) {
+        builder2.Add(AsBytes(k), AsBytes(v));
+    }
+    const Block block2 = MakeBlock(Materialize(builder2.Finish()));
+    Block::Iterator it2(block2, BytewiseComparator());
+    ExpectOk(it2.SeekToFirst());
+    for (const auto& [k, v] : boundary_entries) {
+        ExpectAt(it2, k, v);
+        ExpectOk(it2.Next());
+    }
+    EXPECT_FALSE(it2.valid());
+
+    // Reverse traversal exercises ReverseCache across borrowed, inline, and overflow keys.
+    ExpectOk(it2.SeekToLast());
+    for (std::size_t i = boundary_entries.size(); i-- > 0;) {
+        ExpectAt(it2, boundary_entries[i].first, boundary_entries[i].second);
+        ExpectOk(it2.Prev());
+    }
+    EXPECT_FALSE(it2.valid());
+
+    // Forward Next() immediately after cached Prev() transitions from reverse_cache_ storage
+    // into both overflow (>64B) and inline (<=64B) buffers.
+    ExpectOk(it2.SeekToLast());
+    ExpectOk(it2.Prev());  // boundary_entries[5] (75B, cached in reverse_cache_)
+    ExpectAt(it2, boundary_entries[5].first, boundary_entries[5].second);
+    ExpectOk(it2.Next());  // boundary_entries[6] (51B, inline)
+    ExpectAt(it2, boundary_entries[6].first, boundary_entries[6].second);
+
+    ExpectOk(it2.Seek(AsBytes(boundary_entries[3].first)));
+    ExpectOk(it2.Prev());  // boundary_entries[2] (70B, cached in reverse_cache_)
+    ExpectOk(it2.Prev());  // boundary_entries[1] (70B, cached in reverse_cache_)
+    ExpectAt(it2, boundary_entries[1].first, boundary_entries[1].second);
+    ExpectOk(it2.Next());  // boundary_entries[2] (70B, overflow)
+    ExpectAt(it2, boundary_entries[2].first, boundary_entries[2].second);
+
+    // Exact 64-byte / 65-byte boundary including shared == 64 && non_shared == 0.
+    const std::string key64(64, 'x');
+    const std::string key65 = key64 + 'y';
+    const Block exact64 = MakeBlock(WithRestarts(
+        Concat({EntryBytes(0, key65, "v0"), EntryBytes(64, "", "v1"), EntryBytes(64, "z", "v2")}),
+        {0}));
+    Block::Iterator it64(exact64, BytewiseComparator());
+    ExpectOk(it64.SeekToFirst());
+    ExpectAt(it64, key65, "v0");
+    ExpectOk(it64.Next());
+    ExpectAt(it64, key64, "v1");
+    ExpectOk(it64.Next());
+    ExpectAt(it64, key64 + "z", "v2");
+    ExpectOk(it64.Next());
+    EXPECT_FALSE(it64.valid());
+}
+
+TEST(BlockIteratorTest, ResetAndDetachRebindBlocksAndRecoverFromCorruption) {
+    BlockBuilder builder_b(2);
+    builder_b.Add(AsBytes("k1"), AsBytes("vb1"));
+    builder_b.Add(AsBytes("k2"), AsBytes("vb2"));
+    builder_b.Add(AsBytes("k3"), AsBytes("vb3"));
+    const Block block_b = MakeBlock(Materialize(builder_b.Finish()));
+
+    const Block corrupt =
+        MakeBlock(WithRestarts(Concat({EntryBytes(0, "a", "1"), Bytes({0x80})}), {0}));
+
+    // Exercise Detach() and Reset() both before and after populating reverse_cache_,
+    // destroying block_a in an inner scope to verify no dangling pointers remain.
+    std::optional<Block::Iterator> iterator;
+    {
+        BlockBuilder builder_a(4);
+        const std::string long_a(80, 'a');
+        builder_a.Add(AsBytes(long_a + "1"), AsBytes("va1"));
+        builder_a.Add(AsBytes(long_a + "2"), AsBytes("va2"));
+        builder_a.Add(AsBytes(long_a + "3"), AsBytes("va3"));
+        const Block block_a = MakeBlock(Materialize(builder_a.Finish()));
+
+        iterator.emplace(block_a, BytewiseComparator());
+        ExpectOk(iterator->SeekToFirst());
+        ExpectAt(*iterator, long_a + "1", "va1");
+        ExpectOk(iterator->Next());
+        ExpectAt(*iterator, long_a + "2", "va2");
+
+        // Detach before reverse_cache_ is allocated.
+        iterator->Detach();
+        EXPECT_FALSE(iterator->valid());
+        EXPECT_TRUE(iterator->key().empty());
+        EXPECT_TRUE(iterator->value().empty());
+
+        // Reset before reverse_cache_ is allocated, then populate reverse_cache_ via Prev().
+        iterator->Reset(block_a);
+        ExpectOk(iterator->SeekToLast());
+        ExpectOk(iterator->Prev());
+        ExpectAt(*iterator, long_a + "2", "va2");
+
+        // Detach after reverse_cache_ is populated before block_a goes out of scope.
+        iterator->Detach();
+        EXPECT_FALSE(iterator->valid());
+    }
+
+    // Reset after reverse_cache_ is allocated onto corrupt then valid blocks.
+    iterator->Reset(corrupt);
+    ExpectOk(iterator->SeekToFirst());
+    ExpectCorruption(iterator->Next());
+    EXPECT_FALSE(iterator->valid());
+
+    iterator->Reset(block_b);
+    EXPECT_FALSE(iterator->valid());
+    ExpectOk(iterator->Seek(AsBytes("k2")));
+    ExpectAt(*iterator, "k2", "vb2");
+    ExpectOk(iterator->Prev());
+    ExpectAt(*iterator, "k1", "vb1");
+    ExpectOk(iterator->SeekToLast());
+    ExpectAt(*iterator, "k3", "vb3");
+    ExpectOk(iterator->Prev());
+    ExpectAt(*iterator, "k2", "vb2");
+}
+
 struct ModelEntry {
     std::vector<std::byte> key;
     std::vector<std::byte> value;
