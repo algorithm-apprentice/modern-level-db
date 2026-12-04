@@ -72,6 +72,10 @@ TEST(PublicOptionsTest, ReaderReuseHasAnExplicitCopyableControl) {
     EXPECT_FALSE(options.cache_index_and_filter_blocks);
     EXPECT_EQ(options.max_subcompactions, 1U);
     EXPECT_EQ(options.prefix_extractor, nullptr);
+    EXPECT_FALSE(options.level_compaction_dynamic_level_bytes);
+    EXPECT_EQ(options.max_bytes_for_level_base, std::uint64_t{10} << 20U);
+    EXPECT_DOUBLE_EQ(options.max_bytes_for_level_multiplier, 10.0);
+    EXPECT_EQ(options.background_write_rate_bytes_per_sec, 0U);
     const ReadOptions read_defaults;
     EXPECT_FALSE(read_defaults.prefix_same_as_start);
     options.reuse_table_readers = true;
@@ -79,12 +83,20 @@ TEST(PublicOptionsTest, ReaderReuseHasAnExplicitCopyableControl) {
     options.cache_index_and_filter_blocks = true;
     options.max_subcompactions = 4U;
     options.prefix_extractor = NewFixedPrefixExtractor(4);
+    options.level_compaction_dynamic_level_bytes = true;
+    options.max_bytes_for_level_base = std::uint64_t{32} << 20U;
+    options.max_bytes_for_level_multiplier = 8.0;
+    options.background_write_rate_bytes_per_sec = std::uint64_t{16} << 20U;
     const Options copied = options;
     EXPECT_TRUE(copied.reuse_table_readers);
     EXPECT_EQ(copied.max_write_buffer_number, 4U);
     EXPECT_TRUE(copied.cache_index_and_filter_blocks);
     EXPECT_EQ(copied.max_subcompactions, 4U);
     EXPECT_EQ(copied.prefix_extractor, options.prefix_extractor);
+    EXPECT_TRUE(copied.level_compaction_dynamic_level_bytes);
+    EXPECT_EQ(copied.max_bytes_for_level_base, std::uint64_t{32} << 20U);
+    EXPECT_DOUBLE_EQ(copied.max_bytes_for_level_multiplier, 8.0);
+    EXPECT_EQ(copied.background_write_rate_bytes_per_sec, std::uint64_t{16} << 20U);
 }
 
 TEST(PublicOptionsTest, RejectsEmptyPrefixExtractorNameBeforeBackendOpening) {

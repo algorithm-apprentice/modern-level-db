@@ -141,7 +141,8 @@ Status DatabaseEngine::CompactRange(std::optional<ByteView> begin, std::optional
             const std::shared_ptr<const Version> current = versions_->current();
             const std::optional<Compaction> compaction =
                 PickRangeCompaction(current, comparator_, level, current_begin, end,
-                                    policy_.max_file_size, begin_exclusive);
+                                    policy_.max_file_size, begin_exclusive,
+                                    policy_.compaction_policy);
             if (!compaction.has_value()) {
                 active_guard.Release();
                 MaybeScheduleBackgroundWork();
@@ -195,7 +196,7 @@ Status DatabaseEngine::CompactRange(std::optional<ByteView> begin, std::optional
 
 bool DatabaseEngine::NeedsCompaction() const {
     const Version& current = *versions_->current_raw();
-    if (ScoreCompaction(current).score >= 1) {
+    if (ScoreCompaction(current, policy_.compaction_policy).score >= 1) {
         return true;
     }
     return seek_statistics_.HasFileToCompact(current);
@@ -349,6 +350,8 @@ void DatabaseEngine::FlushImmutable(std::unique_lock<std::mutex>& lock) {
     FlushOptions options;
     options.table_options = policy_.table_options;
     options.target_file_size = policy_.max_file_size;
+    options.rate_limiter = rate_limiter_.get();
+    options.stop_token = background_stop_.get_token();
     Result<std::optional<FileMetadata>> built;
     try {
         built = BuildFlushedTable(*file_system_.get(), directory_, comparator_, options, table_cache_,
@@ -358,14 +361,17 @@ void DatabaseEngine::FlushImmutable(std::unique_lock<std::mutex>& lock) {
         throw;
     }
     lock.lock();
+    if (closing_) {
+        if (!built.has_value() && built.error().code() != ErrorCode::Aborted) {
+            RecordStickyError(built.error());
+        }
+        pending_outputs_.erase(number);
+        return;
+    }
     if (!built.has_value()) {
         // Recorded first, so that no cleanup removes a table that an edit may
         // still reference.
         RecordStickyError(built.error());
-        pending_outputs_.erase(number);
-        return;
-    }
-    if (closing_) {
         pending_outputs_.erase(number);
         return;
     }
@@ -380,9 +386,9 @@ void DatabaseEngine::FlushImmutable(std::unique_lock<std::mutex>& lock) {
         FileMetadata file = std::move(*built).value();
         flush_bytes = file.file_size;
         std::uint32_t level = 0;
-        // Place flushed tables into Level 0 while any compaction is active so
-        // concurrent L1+ compaction outputs cannot overlap a flush placement.
-        if (!HasActiveCompaction()) {
+        // Place flushed tables into Level 0 in dynamic-level mode (so flushes do
+        // not pollute levels above base_level) or while any compaction is active.
+        if (!policy_.compaction_policy.dynamic_level_bytes && !HasActiveCompaction()) {
             level = PickLevelForMemTableOutput(*versions_->current_raw(),
                                                comparator_.user_comparator(),
                                                file.smallest.user_key(), file.largest.user_key(),
@@ -458,7 +464,8 @@ bool DatabaseEngine::Compact(std::unique_lock<std::mutex>& lock,
     const std::shared_ptr<const Version> current = versions_->current();
     const std::optional<Compaction> compaction =
         PickCompaction(current, comparator_, versions_->compact_pointers(),
-                       seek_statistics_.FileToCompact(*current), policy_.max_file_size);
+                       seek_statistics_.FileToCompact(*current), policy_.max_file_size,
+                       policy_.compaction_policy);
     if (!compaction.has_value()) {
         return false;
     }
@@ -480,6 +487,7 @@ CompactionHooks DatabaseEngine::MakeCompactionHooks(std::vector<std::uint64_t>& 
         return number;
     };
     hooks.stop_flag = &stop_compaction_;
+    hooks.stop_token = background_stop_.get_token();
     return hooks;
 }
 
@@ -491,6 +499,7 @@ void DatabaseEngine::RewriteCompaction(const Compaction& compaction,
     options.table_options = policy_.table_options;
     options.target_file_size = policy_.max_file_size;
     options.max_subcompactions = policy_.max_subcompactions;
+    options.rate_limiter = rate_limiter_.get();
     CompactionHooks hooks = MakeCompactionHooks(outputs);
     lock.unlock();
     Result<VersionEdit> edit;
@@ -533,8 +542,8 @@ void DatabaseEngine::RewriteCompaction(const Compaction& compaction,
 void DatabaseEngine::InstallTrivialCompaction(const Compaction& compaction,
                                               std::unique_lock<std::mutex>& lock) {
     VersionEdit edit = CompactionEdit(compaction);
-    // The file is valid at the next level, which nothing there overlaps.
-    static_cast<void>(edit.AddFile(compaction.level + 1, *compaction.inputs[0].front()));
+    // The file is valid at compaction.output_level, which nothing there overlaps.
+    static_cast<void>(edit.AddFile(compaction.output_level, *compaction.inputs[0].front()));
     auto next_sv = AllocateSuperVersion();
     FinishCompaction(versions_->LogAndApply(std::move(edit), lock), std::move(next_sv), 0, 0,
                      /*trivial=*/true);
@@ -622,6 +631,7 @@ std::vector<std::filesystem::path> DatabaseEngine::CollectObsoleteFiles(
 void DatabaseEngine::RecordStickyError(const Error& error) noexcept {
     sticky_error_.Record(error);
     stop_compaction_.store(true, std::memory_order_release);
+    background_stop_.request_stop();
     background_finished_.notify_all();
 }
 
@@ -629,6 +639,7 @@ void DatabaseEngine::RecordException(std::string_view context,
                                      std::source_location location) noexcept {
     sticky_error_.RecordException(context, location);
     stop_compaction_.store(true, std::memory_order_release);
+    background_stop_.request_stop();
     background_finished_.notify_all();
 }
 

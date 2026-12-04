@@ -356,7 +356,14 @@ writers while a compaction is active (placing concurrent flush outputs in Level
 also rotates MANIFEST files at 64 MiB). When `Options::max_subcompactions > 1`,
 `RunParallelCompaction` partitions rewrite compactions into disjoint half-open
 user-key ranges across parallel workers and installs all outputs in one atomic
-`VersionEdit` ([ADR-0098](adr/0098-parallel-subcompactions.md)). When a caller
+`VersionEdit` ([ADR-0098](adr/0098-parallel-subcompactions.md)). When
+`Options::level_compaction_dynamic_level_bytes` is enabled, `ComputeLevelTargets`
+scales level budgets backward from the bottommost level and compacts Level-0
+directly into the shallowest active `base_level` without jumping over non-empty
+shallower levels; when `Options::background_write_rate_bytes_per_sec > 0`, a
+shared `Clock`-driven `RateLimiter` paces background flush and compaction
+SSTable writes (interruptible on `Close()`, never throttling foreground WAL
+writes) ([ADR-0100](adr/0100-dynamic-level-bytes-and-background-rate-limiter.md)). When a caller
 injects a single `BackgroundExecutor`, a shared dispatcher runs both work
 classes with flush priority.
 

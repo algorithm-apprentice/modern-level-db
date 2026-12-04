@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -15,6 +16,7 @@
 #include <set>
 #include <span>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -25,6 +27,7 @@
 #include "engine/build_table.h"
 #include "engine/compaction_picker.h"
 #include "engine/internal_iterator.h"
+#include "engine/rate_limiter.h"
 #include "engine/table_cache.h"
 #include "format/internal_key.h"
 #include "memory/memtable.h"
@@ -34,6 +37,7 @@
 #include "modern_leveldb/base/bytes.h"
 #include "modern_leveldb/base/comparator.h"
 #include "modern_leveldb/base/result.h"
+#include "support/manual_clock.h"
 #include "support/memory_file_system.h"
 #include "support/scripted_iterator.h"
 #include "support/table_file.h"
@@ -176,7 +180,8 @@ public:
                           .version = std::move(version),
                           .inputs = {std::move(level_inputs), std::move(next_level_inputs)},
                           .grandparents = std::move(grandparents),
-                          .compact_pointer = std::move(pointer)};
+                          .compact_pointer = std::move(pointer),
+                          .output_level = level + 1};
     }
 
     Result<VersionEdit> Run(const Compaction& compaction, InternalIterator& input,
@@ -1018,6 +1023,134 @@ TEST(CompactionTest, RunParallelCompactionMatchesSequentialAndHandlesErrorsExcep
                          harness.file_system, harness.directory, harness.comparator,
                          harness.options, harness.cache, compaction, 20, hooks)),
                      std::runtime_error);
+    }
+}
+
+TEST(CompactionTest, SupportsDynamicOutputLevelAndRateLimitedSubcompactionsWithStopToken) {
+    Harness harness;
+    test_support::ManualClock clock;
+    RateLimiter limiter(clock, 1000, std::chrono::milliseconds(10));
+
+    // L0 files + L6 file (L1..L5 empty) compact directly to output_level = 6, dropping
+    // tombstones immediately because no deeper level exists below L6.
+    const auto version = harness.MakeVersion({
+        {0, harness.WriteTable(
+                10, {Entry{"a", 10, Put, "a10"}, Entry{"b", 10, Deleted, ""},
+                     Entry{"d", 10, Put, "d10"}})},
+        {0, harness.WriteTable(11, {Entry{"c", 11, Put, "c11"}, Entry{"e", 11, Put, "e11"}})},
+        {6, harness.WriteTable(
+                20, {Entry{"a", 1, Put, "old_a"}, Entry{"b", 1, Put, "old_b"},
+                     Entry{"f", 1, Put, "f1"}})},
+    });
+    Compaction dynamic_compaction{
+        .level = 0,
+        .version = version,
+        .inputs = {{{version->files(0)[0], version->files(0)[1]}, {version->files(6)[0]}}},
+        .grandparents = {},
+        .compact_pointer = version->files(0)[1]->largest,
+        .output_level = 6,
+    };
+
+    harness.options.max_subcompactions = 4;
+    harness.options.rate_limiter = &limiter;
+    std::atomic<std::uint64_t> next_num{300};
+    CompactionHooks hooks;
+    hooks.new_file_number = [&] { return next_num.fetch_add(1); };
+
+    const auto edit = RunParallelCompaction(harness.file_system, harness.directory,
+                                            harness.comparator, harness.options, harness.cache,
+                                            dynamic_compaction, MaxSequenceNumber, hooks);
+    ASSERT_TRUE(edit.has_value()) << edit.error().ToString();
+    EXPECT_FALSE(clock.sleeps().empty());
+    EXPECT_EQ(edit->deleted_files(), (std::set<DeletedFile>{{.level = 0, .number = 10},
+                                                            {.level = 0, .number = 11},
+                                                            {.level = 6, .number = 20}}));
+    ASSERT_FALSE(edit->new_files().empty());
+    for (const NewFile& added : edit->new_files()) {
+        EXPECT_EQ(added.level, 6U);
+    }
+    std::vector<std::string> emitted;
+    for (const auto& table_entries : harness.Contents(*edit)) {
+        emitted.insert(emitted.end(), table_entries.begin(), table_entries.end());
+    }
+    // "b" deletion was dropped because output_level == 6 is the bottommost level.
+    EXPECT_EQ(emitted, (std::vector<std::string>{"a@10=a10", "c@11=c11", "d@10=d10", "e@11=e11",
+                                                 "f@1=f1"}));
+
+    // Pre-stopped hooks.stop_token cancels rate-limited parallel compaction cleanly with Aborted.
+    std::stop_source stopped;
+    stopped.request_stop();
+    hooks.stop_token = stopped.get_token();
+    const auto cancelled = RunParallelCompaction(harness.file_system, harness.directory,
+                                                 harness.comparator, harness.options, harness.cache,
+                                                 dynamic_compaction, MaxSequenceNumber, hooks);
+    ASSERT_FALSE(cancelled.has_value());
+    EXPECT_EQ(cancelled.error().code(), ErrorCode::Aborted);
+
+    // Intermediate dynamic output_level = 5 preserves tombstones whose user keys exist in L6
+    // (proving BaseLevel starts at output_level + 1 = 6) while dropping tombstones absent from L6.
+    {
+        const auto v5 = harness.MakeVersion({
+            {0, harness.WriteTable(30, {Entry{"b", 10, Deleted, ""}, Entry{"d", 10, Deleted, ""},
+                                        Entry{"e", 10, Put, "e10"}})},
+            {5, harness.WriteTable(31, {Entry{"a", 5, Put, "a5"}})},
+            {6, harness.WriteTable(32, {Entry{"b", 1, Put, "old_b"}})},
+        });
+        Compaction to_l5{
+            .level = 0,
+            .version = v5,
+            .inputs = {{{v5->files(0)[0]}, {v5->files(5)[0]}}},
+            .grandparents = {v5->files(6)[0]},
+            .compact_pointer = v5->files(0)[0]->largest,
+            .output_level = 5,
+        };
+        CompactionOptions opts;
+        opts.table_options.block_size = 1;
+        CompactionHooks l5_hooks;
+        l5_hooks.new_file_number = [&] { return next_num.fetch_add(1); };
+        const auto edit5 =
+            RunParallelCompaction(harness.file_system, harness.directory, harness.comparator, opts,
+                                  harness.cache, to_l5, MaxSequenceNumber, l5_hooks);
+        ASSERT_TRUE(edit5.has_value()) << edit5.error().ToString();
+        std::vector<std::string> out5;
+        for (const auto& table_entries : harness.Contents(*edit5)) {
+            out5.insert(out5.end(), table_entries.begin(), table_entries.end());
+        }
+        EXPECT_EQ(out5, (std::vector<std::string>{"a@5=a5", "b@10 deleted", "e@10=e10"}));
+    }
+
+    // Non-Aborted worker error in a later slot takes precedence over an earlier slot's Aborted
+    // even when hooks.stop_token is simultaneously requested (e.g., Close() racing with Io).
+    {
+        for (const std::uint64_t num : {10U, 11U, 20U}) {
+            harness.cache.Evict(num);
+        }
+        std::stop_source concurrent_close;
+        CompactionHooks race_hooks;
+        race_hooks.new_file_number = [&] { return next_num.fetch_add(1); };
+        race_hooks.stop_token = concurrent_close.get_token();
+        CompactionOptions race_opts = harness.options;
+        race_opts.rate_limiter = &limiter;
+        std::atomic<bool> failed_slot{false};
+        harness.file_system.SetOperationHook([&](std::string_view op) -> Status {
+            if (op == "open_random_access 000011.ldb") {
+                concurrent_close.request_stop();
+                failed_slot.store(true, std::memory_order_release);
+                return std::unexpected(Error::Io("real io error racing close"));
+            }
+            if (op == "open_random_access 000010.ldb") {
+                while (!failed_slot.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+            }
+            return {};
+        });
+        const auto raced = RunParallelCompaction(harness.file_system, harness.directory,
+                                                 harness.comparator, race_opts, harness.cache,
+                                                 dynamic_compaction, MaxSequenceNumber, race_hooks);
+        harness.file_system.SetOperationHook({});
+        ASSERT_FALSE(raced.has_value());
+        EXPECT_EQ(raced.error().code(), ErrorCode::Io);
     }
 }
 

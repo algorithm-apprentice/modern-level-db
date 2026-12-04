@@ -137,6 +137,11 @@ DatabaseEngineOptions EngineOptions(const Options& options, BlockCompression com
     engine.max_write_buffer_number = options.max_write_buffer_number;
     engine.cache_index_and_filter_blocks = options.cache_index_and_filter_blocks;
     engine.max_subcompactions = options.max_subcompactions;
+    engine.compaction_policy.dynamic_level_bytes = options.level_compaction_dynamic_level_bytes;
+    engine.compaction_policy.max_bytes_for_level_base = options.max_bytes_for_level_base;
+    engine.compaction_policy.max_bytes_for_level_multiplier =
+        options.max_bytes_for_level_multiplier;
+    engine.background_write_rate_bytes_per_sec = options.background_write_rate_bytes_per_sec;
     engine.file_system = options.file_system.get();
     engine.block_cache = options.block_cache.get();
     engine.clock = options.clock.get();

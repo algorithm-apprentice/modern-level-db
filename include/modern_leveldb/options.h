@@ -91,6 +91,20 @@ struct Options {
     // ReadOptions::prefix_same_as_start scans. Retained by the database and
     // child handles. Null disables prefix extraction and prefix filters.
     std::shared_ptr<const PrefixExtractor> prefix_extractor{};
+    // Dynamically sizes L1..L(n-1) targets backward from the bottommost level
+    // and compacts L0 directly into the shallowest active base level, reducing
+    // steady-state space amplification. False keeps static geometric targets.
+    bool level_compaction_dynamic_level_bytes = false;
+    // Target byte budget of the base non-zero level (L1 in static mode, or the
+    // shallowest active base level in dynamic mode). Clipped to [1 MiB, 10 GiB].
+    std::uint64_t max_bytes_for_level_base = std::uint64_t{10} << 20U;
+    // Geometric byte-budget multiplier between consecutive levels. Clipped to
+    // [2.0, 100.0]; non-finite values fall back to 10.0.
+    double max_bytes_for_level_multiplier = 10.0;
+    // Maximum aggregate background SSTable write rate (flushes and compactions)
+    // in bytes per second, paced via Options::clock. 0 disables rate limiting.
+    // Foreground WAL writes are never throttled.
+    std::uint64_t background_write_rate_bytes_per_sec = 0;
 };
 
 struct ReadOptions {

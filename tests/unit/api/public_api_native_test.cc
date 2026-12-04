@@ -9,7 +9,9 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -21,6 +23,7 @@
 #include "modern_leveldb/base/comparator.h"
 #include "modern_leveldb/base/result.h"
 #include "modern_leveldb/block_cache.h"
+#include "modern_leveldb/clock.h"
 #include "modern_leveldb/db.h"
 
 namespace modern_leveldb {
@@ -1231,6 +1234,64 @@ TEST(PublicDatabaseTest, SupportsPrefixBloomFiltersPrefixSameAsStartAndExtractor
         EXPECT_EQ(Text(it->key()), "p004_a");
         ASSERT_TRUE(database.Close().has_value());
     }
+}
+
+TEST(PublicDatabaseTest, SupportsDynamicLevelBytesAndClockDrivenBackgroundRateLimiting) {
+    class CountingClock final : public Clock {
+    public:
+        [[nodiscard]] TimePoint Now() const noexcept override {
+            const std::lock_guard lock(mutex_);
+            return now_;
+        }
+        [[nodiscard]] bool SleepFor(Duration duration, std::stop_token) override {
+            const std::lock_guard lock(mutex_);
+            ++sleep_count_;
+            now_ += duration;
+            return true;
+        }
+        [[nodiscard]] int sleep_count() const {
+            const std::lock_guard lock(mutex_);
+            return sleep_count_;
+        }
+
+    private:
+        mutable std::mutex mutex_;
+        TimePoint now_{};
+        int sleep_count_ = 0;
+    };
+
+    TemporaryDatabaseDirectory directory;
+    auto clock = std::make_shared<CountingClock>();
+    Options options = CreatingOptions();
+    options.clock = clock;
+    options.compression = Compression::None;
+    options.level_compaction_dynamic_level_bytes = true;
+    options.max_bytes_for_level_base = std::uint64_t{4} << 20U;
+    options.max_bytes_for_level_multiplier = 8.0;
+    options.background_write_rate_bytes_per_sec = 4096;
+
+    auto opened = Database::Open(options, directory.path());
+    ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+    Database database = std::move(*opened);
+
+    const std::string value(512, 'r');
+    ASSERT_TRUE(database.Put(AsBytes("k1"), AsBytes(value)).has_value());
+    ASSERT_TRUE(database.Put(AsBytes("k2"), AsBytes(value)).has_value());
+    EXPECT_EQ(clock->sleep_count(), 0);
+
+    ASSERT_TRUE(database.Flush().has_value());
+    EXPECT_GT(clock->sleep_count(), 0);
+    ASSERT_TRUE(database.CompactRange().has_value());
+
+    const auto state = database.GetState();
+    ASSERT_TRUE(state.has_value());
+    EXPECT_EQ(state->levels[0].file_count, 0U);
+    EXPECT_GE(state->levels[DatabaseLevelCount - 1].file_count, 1U);
+
+    const auto got = database.Get(AsBytes("k1"));
+    ASSERT_TRUE(got.has_value() && got->has_value());
+    EXPECT_EQ(Text(**got), value);
+    ASSERT_TRUE(database.Close().has_value());
 }
 
 }  // namespace
