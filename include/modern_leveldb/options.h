@@ -82,6 +82,10 @@ struct Options {
     // (subject to its byte budget and eviction policy) rather than pinning them
     // inline per open Table. Zero-copy mmap-borrowed blocks remain inline.
     bool cache_index_and_filter_blocks = false;
+    // Maximum parallel subcompaction workers for a single rewrite compaction.
+    // 1 runs sequentially on the compaction thread; values outside [1, 16] are
+    // clamped during Open.
+    std::size_t max_subcompactions = 1;
 };
 
 struct ReadOptions {
