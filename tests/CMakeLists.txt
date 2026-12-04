@@ -32,6 +32,7 @@ add_executable(
   unit/cache/sharded_lru_cache_test.cc
   unit/diagnostics/dump_command_test.cc
   unit/diagnostics/dump_file_test.cc
+  unit/diagnostics/summary_database_test.cc
   unit/engine/build_table_test.cc
   unit/engine/compaction_test.cc
   unit/engine/compaction_picker_test.cc
@@ -193,7 +194,7 @@ gtest_discover_tests(
   modern_leveldb_cache_allocation_tests
   DISCOVERY_TIMEOUT "${modern_leveldb_gtest_discovery_timeout}"
   PROPERTIES
-    LABELS unit
+    LABELS "unit;alloc_hook"
     TIMEOUT 10
 )
 
@@ -215,7 +216,7 @@ modern_leveldb_set_project_warnings(modern_leveldb_write_failure_tests PRIVATE)
 gtest_discover_tests(
   modern_leveldb_write_failure_tests
   DISCOVERY_TIMEOUT "${modern_leveldb_gtest_discovery_timeout}"
-  PROPERTIES LABELS unit TIMEOUT 10
+  PROPERTIES LABELS "unit;alloc_hook" TIMEOUT 10
 )
 
 add_executable(
@@ -283,7 +284,7 @@ modern_leveldb_set_project_warnings(modern_leveldb_compression_failure_tests PRI
 gtest_discover_tests(
   modern_leveldb_compression_failure_tests
   DISCOVERY_TIMEOUT "${modern_leveldb_gtest_discovery_timeout}"
-  PROPERTIES LABELS unit TIMEOUT 10
+  PROPERTIES LABELS "unit;codec_unit" TIMEOUT 10
 )
 
 add_executable(
@@ -308,20 +309,20 @@ modern_leveldb_set_project_warnings(modern_leveldb_block_checksum_tests PRIVATE)
 gtest_discover_tests(
   modern_leveldb_block_checksum_tests
   DISCOVERY_TIMEOUT "${modern_leveldb_gtest_discovery_timeout}"
-  PROPERTIES LABELS unit TIMEOUT 10
+  PROPERTIES LABELS "unit;codec_unit" TIMEOUT 10
 )
 
 add_test(
   NAME stress.crash_runner_contracts
   COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/tools/crash_stress_test.py"
 )
-set_tests_properties(stress.crash_runner_contracts PROPERTIES LABELS unit TIMEOUT 30)
+set_tests_properties(stress.crash_runner_contracts PROPERTIES LABELS "unit;script" TIMEOUT 30)
 
 add_test(
   NAME stress.campaign_runner_contracts
   COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/tools/local_stress_campaign_test.py"
 )
-set_tests_properties(stress.campaign_runner_contracts PROPERTIES LABELS unit TIMEOUT 30)
+set_tests_properties(stress.campaign_runner_contracts PROPERTIES LABELS "unit;script" TIMEOUT 30)
 
 set(consumer_scenarios
   module_shadow default_tests tests_disabled gtest_options dependency_targets

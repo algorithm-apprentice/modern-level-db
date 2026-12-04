@@ -217,7 +217,12 @@
     },
     {
       "name": "tsan",
-      "configurePreset": "tsan"
+      "configurePreset": "tsan",
+      "targets": [
+        "modern_leveldb_unit_tests",
+        "modern_leveldb_public_api_tests",
+        "modern_leveldb_model_tests"
+      ]
     },
     {
       "name": "benchmarks",
@@ -347,6 +352,9 @@
       "filter": {
         "include": {
           "label": "unit|model"
+        },
+        "exclude": {
+          "label": "alloc_hook|codec_unit|script|tool|cmake"
         }
       }
     },

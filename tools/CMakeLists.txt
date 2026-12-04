@@ -15,9 +15,9 @@ if(MODERN_LEVELDB_BUILD_TESTS AND BUILD_TESTING)
       --tool "$<TARGET_FILE:modern_leveldb_tool>"
       --fixture "$<TARGET_FILE:modern_leveldb_diagnostic_fixture>"
   )
-  set_tests_properties(tool.native_contracts PROPERTIES LABELS unit TIMEOUT 120)
+  set_tests_properties(tool.native_contracts PROPERTIES LABELS "unit;tool" TIMEOUT 120)
   add_test(NAME tool.help COMMAND modern_leveldb_tool --help)
-  set_tests_properties(tool.help PROPERTIES LABELS unit TIMEOUT 10)
+  set_tests_properties(tool.help PROPERTIES LABELS "unit;tool" TIMEOUT 10)
   add_test(NAME tool.usage COMMAND modern_leveldb_tool)
-  set_tests_properties(tool.usage PROPERTIES LABELS unit TIMEOUT 10 WILL_FAIL TRUE)
+  set_tests_properties(tool.usage PROPERTIES LABELS "unit;tool" TIMEOUT 10 WILL_FAIL TRUE)
 endif()

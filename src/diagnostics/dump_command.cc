@@ -7,6 +7,7 @@
 #include <string_view>
 
 #include "diagnostics/dump_file.h"
+#include "diagnostics/summary_database.h"
 #include "modern_leveldb/base/bytes.h"
 #include "modern_leveldb/base/result.h"
 #include "platform/file_system.h"
@@ -14,7 +15,7 @@
 namespace modern_leveldb {
 namespace {
 
-constexpr std::string_view Usage = "Usage: modern_leveldb_tool dump FILE...";
+constexpr std::string_view Usage = "Usage: modern_leveldb_tool <dump FILE... | summary DIR...>";
 
 class TrackingOutput final : public WritableFile {
 public:
@@ -69,6 +70,7 @@ enum class CommandKind {
     Help,
     Invalid,
     Dump,
+    Summary,
 };
 
 template <typename Argument>
@@ -86,13 +88,21 @@ CommandKind ClassifyCommand(std::span<const Argument> arguments) {
     if (arguments.size() == 1 && Matches(arguments.front(), "--help")) {
         return CommandKind::Help;
     }
-    if (arguments.size() < 2 || !Matches(arguments.front(), "dump")) {
+    if (arguments.size() < 2) {
+        return CommandKind::Invalid;
+    }
+    CommandKind kind = CommandKind::Invalid;
+    if (Matches(arguments.front(), "dump")) {
+        kind = CommandKind::Dump;
+    } else if (Matches(arguments.front(), "summary")) {
+        kind = CommandKind::Summary;
+    } else {
         return CommandKind::Invalid;
     }
     if (ContainsOptions(arguments.subspan(1))) {
         return CommandKind::Invalid;
     }
-    return CommandKind::Dump;
+    return kind;
 }
 
 enum class FileOutcome {
@@ -101,13 +111,16 @@ enum class FileOutcome {
     OutputError,
 };
 
-FileOutcome DumpCommandFile(const std::filesystem::path& path, FileSystem& file_system,
-                            TrackingOutput& output, WritableFile& errors) {
-    const Status dumped = DumpFile(file_system, path, output);
-    if (dumped.has_value()) {
+FileOutcome RunCommandTarget(CommandKind kind, const std::filesystem::path& path,
+                             FileSystem& file_system, TrackingOutput& output,
+                             WritableFile& errors) {
+    const Status completed = kind == CommandKind::Summary
+                                 ? SummarizeDatabase(file_system, path, output)
+                                 : DumpFile(file_system, path, output);
+    if (completed.has_value()) {
         return FileOutcome::Clean;
     }
-    const Status reported = ReportError(errors, path, dumped.error());
+    const Status reported = ReportError(errors, path, completed.error());
     if (!reported.has_value()) {
         return FileOutcome::OutputError;
     }
@@ -118,13 +131,13 @@ FileOutcome DumpCommandFile(const std::filesystem::path& path, FileSystem& file_
 }
 
 template <typename Argument>
-int DumpFiles(std::span<const Argument> files, FileSystem& file_system, WritableFile& output,
-              WritableFile& errors) {
+int RunTargets(CommandKind kind, std::span<const Argument> targets, FileSystem& file_system,
+               WritableFile& output, WritableFile& errors) {
     TrackingOutput tracked(output);
     bool failed = false;
-    for (const auto& argument : files) {
+    for (const auto& argument : targets) {
         const std::filesystem::path path(argument);
-        const FileOutcome outcome = DumpCommandFile(path, file_system, tracked, errors);
+        const FileOutcome outcome = RunCommandTarget(kind, path, file_system, tracked, errors);
         if (outcome == FileOutcome::OutputError) {
             return 1;
         }
@@ -145,7 +158,7 @@ int RunCommand(std::span<const Argument> arguments, FileSystem& file_system, Wri
     if (kind == CommandKind::Invalid) {
         return WriteUsage(errors).has_value() ? 2 : 1;
     }
-    return DumpFiles(arguments.subspan(1), file_system, output, errors);
+    return RunTargets(kind, arguments.subspan(1), file_system, output, errors);
 }
 
 }  // namespace

@@ -29,7 +29,7 @@ def main():
     assert run([tool, "--help"]).returncode == 0
     usage = run([tool])
     assert usage.returncode == 2 and not usage.stdout
-    assert usage.stderr == b"Usage: modern_leveldb_tool dump FILE...\n"
+    assert usage.stderr == b"Usage: modern_leveldb_tool <dump FILE... | summary DIR...>\n"
     with tempfile.TemporaryDirectory(prefix="modern-diagnostic-cli-") as root:
         directory = Path(root) / "\u6570\u636e-\U0001f4be space"
         created = run([fixture, str(directory)])
@@ -78,6 +78,34 @@ def main():
             process.communicate(timeout=5)
             raise
         assert process.returncode == 1 and errors
+        summarized = run([tool, "summary", str(directory)])
+        assert summarized.returncode == 0 and not summarized.stderr, summarized.stderr
+        assert b"\r" not in summarized.stdout
+        assert b"summary version=1 directory='" in summarized.stdout
+        assert b"\\xe6\\x95\\xb0\\xe6\\x8d\\xae" in summarized.stdout
+        assert b"level=0 " in summarized.stdout
+        assert b"totals live_files=" in summarized.stdout
+        if os.name == "nt":
+            ext_summary = run([tool, "summary", "\\\\?\\" + str(directory.resolve())])
+            assert ext_summary.returncode == 0 and not ext_summary.stderr, ext_summary.stderr
+            assert b"summary version=1 directory='" in ext_summary.stdout
+        mixed_summary = run([tool, "summary", str(directory / "missing"), str(directory)])
+        assert mixed_summary.returncode == 1 and b"not_found:" in mixed_summary.stderr
+        assert b"summary version=1 directory='" in mixed_summary.stdout
+        s_reader, s_writer = os.pipe()
+        os.close(s_reader)
+        try:
+            s_proc = subprocess.Popen([tool, "summary", str(directory)], stdout=s_writer,
+                                      stderr=subprocess.PIPE)
+        finally:
+            os.close(s_writer)
+        try:
+            _, s_errors = s_proc.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            s_proc.kill()
+            s_proc.communicate(timeout=5)
+            raise
+        assert s_proc.returncode == 1 and s_errors
         assert inventory(directory) == before
 
 
