@@ -10,18 +10,32 @@ typed errors, testable durability boundaries, and an acyclic architecture.
 
 ## What is implemented
 
-- Ordered binary `Put`, `Get`, and `Delete`.
-- Atomic write batches, snapshots, and bidirectional iteration.
-- LevelDB-compatible recovery, WAL/MANIFEST metadata, and SSTables.
-- Bloom filters plus None, Snappy, and Zstd block compression.
-- Mutable/immutable memtables, grouped writes, background flush, leveled and
-  seek-triggered compaction, and bounded table/block caches.
-- Typed owning database-state inspection and an offline storage diagnostic
-  command.
+- Ordered binary `Put`, `Get`, `Delete`, atomic `Write`/`WriteExclusive`
+  batches, and bounded one-sequence `MultiGet` with SSTable/data-block
+  coalescing.
+- Snapshots and lock-free `SuperVersion`-backed reads and bidirectional
+  iterators with optional `[iterate_lower_bound, iterate_upper_bound)` range
+  bounds and `prefix_same_as_start` prefix-pruned scans.
+- LevelDB-compatible recovery, WAL/MANIFEST metadata (with 64 MiB MANIFEST
+  rotation), and SSTables.
+- Legacy block-based, persisted full-table, and `PrefixBloom1` prefix Bloom
+  filters, plus None, Snappy, and Zstd block compression.
+- Mutable and bounded FIFO immutable memtable queues, grouped writes, dual
+  background Flush and Compaction channels, leveled and seek-triggered
+  compaction, optional dynamic level bytes, parallel subcompactions,
+  clock-driven background write rate limiting, and sharded LRU/CLOCK block and
+  table caches (with optional metadata-block caching).
+- Explicit lifecycle and maintenance operations (`Close`, `Flush`,
+  `CompactRange`, `GetApproximateSizes`, `DestroyDatabase`, `RepairDatabase`),
+  typed `GetState()`/`GetStats()` inspection, and offline `modern_leveldb_tool`
+  `dump` and `summary` diagnostics.
+- Source-tree (`add_subdirectory`) and installable CMake package
+  (`MODERN_LEVELDB_INSTALL=ON`, `find_package(modern_leveldb CONFIG REQUIRED)`)
+  consumption.
 - Native Linux/macOS POSIX storage and an admitted Windows 10/11 desktop
   boundary for x64 MSVC on local fixed NTFS.
-- Model, compatibility, crash/process, sanitizer, fuzz, benchmark, and
-  profiling evidence.
+- Model, compatibility, crash/process, sanitizer, fuzz, single-core and
+  multi-core benchmark, and profiling evidence.
 
 Modern LevelDB is not source- or ABI-compatible with the original LevelDB C++
 API. See the
@@ -57,7 +71,8 @@ durability. Read the
 [platform support and durability contract](docs/reference/platform-support-and-durability.md)
 before opting in.
 
-Consumers link `modern_leveldb::modern_leveldb` and include
+Consumers link `modern_leveldb::modern_leveldb` (via `add_subdirectory` or an
+installed `find_package(modern_leveldb CONFIG REQUIRED)` package) and include
 `modern_leveldb/db.h`. The
 [API and options reference](docs/reference/api-and-options.md) defines the
 public defaults, clipping rules, ownership, and lifetime behavior.

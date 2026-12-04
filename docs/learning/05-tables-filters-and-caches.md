@@ -257,15 +257,19 @@ Moving a block transfers ownership, not the backing bytes.
 
 | Cache | What it retains |
 |---|---|
-| Table cache | Open table objects, their files, indexes, and filter metadata |
-| Block cache | Independently owned decoded data blocks |
+| Table cache | Open table objects and their files (plus inline indexes/filters unless budgeted in the block cache) |
+| Block cache | Independently owned decoded data blocks, and optionally SSTable index and filter blocks when `Options::cache_index_and_filter_blocks = true` ([ADR-0097](../adr/0097-table-multiget-coalescing-and-cached-metadata-blocks.md)) |
 | Operating-system page cache | File pages maintained by the kernel |
 
 They solve different problems. A table-cache hit is not necessarily a
 data-block-cache hit, and a block-cache miss is not necessarily physical
-device I/O.
+device I/O. When `Options::prefix_extractor` is enabled alongside Bloom
+filters, SSTables also persist an extractor-scoped `PrefixBloom1` filter
+([ADR-0099](../adr/0099-prefix-bloom-filters.md)) that can prune prefix-bounded
+iterator scans before reading index or data blocks.
 
-The internal LRU cache has sixteen shards.
+The internal LRU and CLOCK caches each use sixteen cache-line-aligned
+(`alignas(64)`) shards sharing `src/cache/sharding.h`.
 Handles pin entries while they are used; only unpinned LRU entries are
 eviction candidates.
 Replacement or erasure removes cache discoverability, not the validity of
@@ -275,9 +279,11 @@ Point-read reader reuse distinguishes another pair of lifetimes. A mapping
 pin protects both the cache entry and its Table. A temporary shared Table
 owner protects only the reader/file. The optional 64-slot per-thread weak
 hint array owns neither while idle; a hit locks a reader just for that Get.
-Fallback reads keep their real mapping pin. A monotonic per-shard open-event
-gate disables hints before pressure can exceed its known ceiling, and an
-eviction generation prevents an old live reader from becoming a stale hint.
+Fallback reads keep their real mapping pin. A live per-shard open-count gate
+(decremented on explicit `TableCache::Evict` via `ReuseShard::RecordEvict`)
+disables hints only when genuine over-capacity open pressure exceeds the
+shard ceiling, and an eviction generation prevents an old live reader from
+becoming a stale hint.
 Past skipped LRU promotions cannot be reconstructed at that handoff.
 Ownership mode is also immutable: closing a gate does not turn Shared tables
 back into Unique tables. This explains why avoiding recency maintenance can

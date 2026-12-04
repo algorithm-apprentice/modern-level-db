@@ -193,8 +193,12 @@ batches or have invalid sequence ordering. MANIFEST recovery treats
 corruption events as fatal because they compromise the authoritative
 metadata history.
 
-This distinction describes existing policy, not a general promise to repair
-any corrupted database without data loss.
+This distinction describes normal open/recovery policy, not a general promise
+to repair any corrupted database automatically on open. Offline best-effort
+salvage is instead an explicit operation via `RepairDatabase`
+([ADR-0101](../adr/0101-approximate-sizes-destroy-and-repair.md)), which scans
+surviving WALs and SSTables into disjoint Level 1 files and archives damaged or
+superseded inputs under `lost/`.
 
 ## Metadata installation is another commit
 
@@ -238,20 +242,29 @@ sequence but not an equivalent power-loss claim for the rename.
 - current in-memory topology and retention used by readers and cleanup.
 
 The runtime overload is called with the database mutex held. It deliberately
-does not hold that mutex during filesystem I/O:
+does not hold that mutex during filesystem I/O, while serializing competing
+`LogAndApply` writers (such as concurrent Flush and Compaction lanes) via an
+internal manifest-writer wait queue (`manifest_writing_` / `manifest_cv_`) so
+each waiting writer rebases its delta on the newly published `current_`
+([ADR-0094](../adr/0094-architecture-remediation-representation-durability-and-packaging.md)).
+When the active MANIFEST reaches its configured size limit (default 64 MiB),
+`LogAndApply` rotates to a fresh `MANIFEST-<number>`, writes a full `current_`
+snapshot plus the edit, syncs the file and directory, and atomically swaps
+`CURRENT`:
 
 ```text
 database mutex held
+    wait while another LogAndApply writer is in unlocked MANIFEST I/O
     validate edit and counter bounds
     build the candidate Version
     capture log counters, compact pointers, next-file number, and last sequence
-    encode a current-Version snapshot if a new MANIFEST is needed
+    encode a current-Version snapshot if a new/rotated MANIFEST is needed
     allocate the shared candidate and reserve installed-Version tracking
         |
         v
 database mutex released
     append and sync the prepared edit
-    if this is a new MANIFEST:
+    if this is a new or rotated MANIFEST:
         sync its directory name
         install CURRENT through its synced temporary file
         |
@@ -259,6 +272,7 @@ database mutex released
 database mutex reacquired
     typed write failure -> retain the first error and publish nothing
     success -> publish captured pointers, log counters, and candidate Version
+    wake any queued LogAndApply writer
 ```
 
 Unlocking does not make the candidate mutable. The edit state, optional
@@ -295,18 +309,20 @@ every file absent from it:
 
 ```text
 current_ shared owner        -> keeps the new Version live
-ReadPin on the old current   -> installation retains it in read_pinned_versions_
+SuperVersion shared owner    -> keeps active/cached-TLS read Versions live
 iterator/compaction owner    -> keeps its shared Version live directly
 versions_ weak registry      -> observes every installed Version still owned
 LiveFiles()                  -> unions files from all observed live Versions
 ```
 
-`ReadPin` is intentionally lighter than taking another shared owner.
-It increments a mutex-protected pin count. During installation,
-`RetainPinnedCurrent` gives a pinned old current Version a real owner before
-`current_` moves to the candidate. Releasing the last pin removes that retained
-owner once the Version is no longer current. Shared iterator or compaction
-owners keep their Versions live independently.
+Steady-state readers acquire a `SuperVersion` holding
+`std::shared_ptr<const Version>` from a per-thread slot in `SuperVersionCache`
+without locking the database mutex
+([ADR-0095](../adr/0095-multi-core-read-and-background-scalability.md)).
+Publishing a new `SuperVersion` or tearing down the engine sweeps idle
+thread-local slots deterministically so retired Versions and memtables are
+reclaimed promptly once no active reader pins them. Shared iterator or
+compaction owners keep their Versions live independently.
 
 This retention model connects metadata publication to file cleanup: a durable
 new Version may be current while older files remain protected by active

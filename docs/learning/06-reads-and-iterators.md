@@ -20,15 +20,20 @@ Prerequisites: [MVCC](03-memory-and-mvcc.md) and
 Before searching, the engine chooses a sequence:
 
 - An explicit Snapshot supplies its registered sequence.
-- Otherwise the read captures the published last sequence at its beginning.
+- Otherwise the read captures the published last sequence atomically at its
+  beginning.
 
-It pins the mutable memtable, optional immutable memtable, and current
-Version under the database mutex. Slow lookup proceeds without holding
-that mutex, while the pins preserve its sources.
-Pin release and seek-statistics updates happen under the mutex again.
+In steady state, `Get`, `MultiGet`, `NewIterator`, and `RecordReadSample`
+acquire an immutable `SuperVersion` snapshot (`{mutable, immutables, version}`)
+from a cache-line-aligned per-thread slot in `SuperVersionCache` with zero
+global database-mutex acquisitions. The engine takes the database mutex only on
+a thread-local cache miss/install, when a `FileMetadata`'s atomic seek budget
+crosses zero, or when sweeping retired `SuperVersion` slots during publication
+or teardown ([ADR-0095](../adr/0095-multi-core-read-and-background-scalability.md),
+[ADR-0096](../adr/0096-lockfree-iterators-range-bounds-and-runtime-stats.md)).
 
-This short locked setup is different from locking the entire database for
-every disk read.
+This keeps multi-core readers from serializing on the database mutex while
+still pinning every source safely across slow table reads.
 
 ## Missing and deleted are not interchangeable
 
@@ -165,8 +170,14 @@ See [lesson 08](08-cpp-ownership-errors-and-concurrency.md#batch-lifetime-and-re
 for the startup/exception proof and the
 [API reference](../reference/api-and-options.md) for bounds and result shapes.
 
-A batch coordinates ordinary reads; it is not a promise of vectorized I/O,
-lower latency, or better performance for a single key.
+Every nonempty `MultiGet` pins one `SuperVersion` for the whole batch; when
+`keys.size() > 8`, it sorts probe indices by the user comparator and coalesces
+table and data-block reads (`LookupValues`, `TableCache::MultiGet`,
+`Table::MultiGet`), dispatching concurrent slices (`max_concurrency > 1`) onto a
+lazily started, database-owned bounded `ReadWorkerPool` before scattering
+results back into caller order. It remains synchronous and is still not a
+promise of lower latency for a one-key lookup ([ADR-0095](../adr/0095-multi-core-read-and-background-scalability.md),
+[ADR-0097](../adr/0097-table-multiget-coalescing-and-cached-metadata-blocks.md)).
 
 ## Iteration has two layers
 
@@ -265,10 +276,19 @@ remain.
 `key()` and `value()` are borrowed views valid only until the iterator moves
 or is destroyed. Copy them before retaining them across `Next` or `Prev`.
 
-The public API currently has no lower/upper-bound iterator options.
-For a half-open range `[start, limit)`, a caller can seek to `start`, then
-stop when the key is not less than `limit` under the same comparator.
-Byte-prefix shortcuts are not generally valid for arbitrary comparators.
+`ReadOptions` supports optional half-open iterator bounds
+`[iterate_lower_bound, iterate_upper_bound)` (inclusive lower bound, exclusive
+upper bound). `Database::NewIterator` copies supplied bounds into owned
+iterator storage, prunes non-overlapping L0 and L1+ SSTables up front, and
+stops iteration cleanly at the configured boundaries
+([ADR-0096](../adr/0096-lockfree-iterators-range-bounds-and-runtime-stats.md)).
+When `Options::prefix_extractor` is configured, setting
+`ReadOptions::prefix_same_as_start = true` further restricts in-domain `Seek()`
+and subsequent `Next()`/`Prev()` steps to the target's prefix and prunes open
+SSTables via `PrefixBloom1` before reading index or data blocks
+([ADR-0099](../adr/0099-prefix-bloom-filters.md)).
+Without a configured extractor, byte-prefix shortcuts are not generally valid
+for arbitrary comparators.
 
 ## Reads can influence compaction
 
@@ -327,13 +347,17 @@ Cache hits and mapped pages complicate the relationship to physical I/O.
 
 | Entry point | Interface or symbol | Question to answer | Representative evidence |
 |---|---|---|---|
-| [`database_read.cc`](../../src/engine/database_read.cc) | `Get`, `ReadSources`, `NewIterator` | Which snapshot and source owners are captured under the mutex? | [`database_read_test.cc`](../../tests/unit/engine/database_read_test.cc) |
-| [`multi_get.cc`](../../src/api/multi_get.cc) | one-sequence bounded batch reads | Which proof gives a shared view, and which keeps worker state alive? | [`public_multiget_test.cc`](../../tests/unit/api/public_multiget_test.cc), [`multi_get_internal_test.cc`](../../tests/unit/api/multi_get_internal_test.cc) |
-| [`lookup.cc`](../../src/engine/lookup.cc) | `LookupValue`, overlapping-file visitation | Why do deletion and missing produce different control flow? | [`lookup_test.cc`](../../tests/unit/engine/lookup_test.cc) |
-| [`iterators.cc`](../../src/engine/iterators.cc) | `AppendLevelIterators`, merge and concatenating iterators | Why are L0 and nonzero levels composed differently? | [`iterators_test.cc`](../../tests/unit/engine/iterators_test.cc), [`compaction_test.cc`](../../tests/unit/engine/compaction_test.cc) |
-| [`db_iterator.cc`](../../src/engine/db_iterator.cc) | public visibility and direction state | How are internal versions collapsed into one user-key stream? | [`db_iterator_test.cc`](../../tests/unit/engine/db_iterator_test.cc) |
-| [`seek_statistics.cc`](../../src/engine/seek_statistics.cc) | sampled seek charges | How can reads request future maintenance without changing their result? | [`seek_statistics_test.cc`](../../tests/unit/engine/seek_statistics_test.cc) |
+| [`database_read.cc`](../../src/engine/database_read.cc) | `Get`, `MultiGet`, `NewIterator`, `GetApproximateSizes` | How does `SuperVersionCache` pin sources without steady-state global locking? | [`database_read_test.cc`](../../tests/unit/engine/database_read_test.cc) |
+| [`multi_get.cc`](../../src/api/multi_get.cc) | one-sequence bounded batch reads (`ReadWorkerPool`) | Which proof gives a shared view, and which keeps worker state alive? | [`public_multiget_test.cc`](../../tests/unit/api/public_multiget_test.cc), [`multi_get_internal_test.cc`](../../tests/unit/api/multi_get_internal_test.cc) |
+| [`lookup.cc`](../../src/engine/lookup.cc) | `LookupValue`, `LookupValues`, overlapping-file visitation | Why do deletion and missing produce different control flow? | [`lookup_test.cc`](../../tests/unit/engine/lookup_test.cc) |
+| [`iterators.cc`](../../src/engine/iterators.cc) | `AppendLevelIterators`, range/prefix pruning, merge and concatenating iterators | Why are L0 and nonzero levels composed differently? | [`iterators_test.cc`](../../tests/unit/engine/iterators_test.cc), [`compaction_test.cc`](../../tests/unit/engine/compaction_test.cc) |
+| [`db_iterator.cc`](../../src/engine/db_iterator.cc) | public visibility, bounds, prefix restriction, and direction state | How are internal versions collapsed into one user-key stream? | [`db_iterator_test.cc`](../../tests/unit/engine/db_iterator_test.cc) |
+| [`seek_statistics.cc`](../../src/engine/seek_statistics.cc) | sampled seek charges (`SeekBudget`) | How can reads request future maintenance without changing their result? | [`seek_statistics_test.cc`](../../tests/unit/engine/seek_statistics_test.cc) |
 
 Follow with [ADR-0030](../adr/0030-point-reads.md),
-[ADR-0031](../adr/0031-iterators.md), and the completed baseline in
-[ADR-0053](../adr/0053-leveldb-read-path-parity.md).
+[ADR-0031](../adr/0031-iterators.md),
+[ADR-0053](../adr/0053-leveldb-read-path-parity.md),
+[ADR-0095](../adr/0095-multi-core-read-and-background-scalability.md),
+[ADR-0096](../adr/0096-lockfree-iterators-range-bounds-and-runtime-stats.md),
+[ADR-0097](../adr/0097-table-multiget-coalescing-and-cached-metadata-blocks.md),
+and [ADR-0099](../adr/0099-prefix-bloom-filters.md).

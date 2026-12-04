@@ -328,9 +328,10 @@ same data/index/footer; they do not obtain the full-filter exclusion benefit.
 
 ## Deliberate API differences from LevelDB
 
-Modern uses RAII snapshots and iterators instead of manual release/delete.
-It exposes typed `GetState()` rather than arbitrary string properties.
-The public facade does not currently expose manual range compaction,
-approximate range sizes, repair/destroy helpers, a combined Env, injected
-logger/filter objects, custom cache-policy implementations, log reuse, or a
-checksum-disable switch.
+Modern uses RAII snapshots and iterators instead of manual release/delete, and
+exposes typed `GetState()`/`GetStats()` inspection rather than arbitrary string
+properties. Operational helpers (`Close`, `Flush`, `CompactRange`,
+`GetApproximateSizes`, `DestroyDatabase`, and `RepairDatabase`) use explicit
+`Status`/`Result<T>` error contracts rather than raw status pointers. The
+public facade deliberately does not expose a combined `Env`, injected logger or
+arbitrary filter/cache-policy plugins, log reuse, or a checksum-disable switch.
