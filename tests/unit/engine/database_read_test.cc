@@ -856,5 +856,66 @@ TEST_F(DatabaseTest, MultiGetCoalescesLargeBatchesAndSupportsCachedIndexAndFilte
     EXPECT_GT(cache.total_charge(), 0U);
 }
 
+TEST_F(DatabaseTest, RejectsEmptyPrefixExtractorNameAndSupportsPrefixScans) {
+    class EmptyNameExtractor final : public PrefixExtractor {
+    public:
+        [[nodiscard]] std::string_view Name() const noexcept override { return ""; }
+        [[nodiscard]] bool InDomain(const ByteView&) const noexcept override { return true; }
+        [[nodiscard]] ByteView Transform(const ByteView& key) const noexcept override {
+            return key;
+        }
+    };
+
+    const EmptyNameExtractor empty_name;
+    DatabaseEngineOptions bad_opts = options_;
+    bad_opts.table_options.prefix_extractor = &empty_name;
+    const auto rejected = DatabaseEngine::Open(bad_opts, directory_ / "bad-prefix");
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error().code(), ErrorCode::InvalidArgument);
+
+    const auto fixed4 = NewFixedPrefixExtractor(4);
+    DatabaseEngineOptions opts = options_;
+    opts.executor = nullptr;
+    opts.table_options.filter_policy = BloomFilterPolicy(10);
+    opts.table_options.filter_layout = FilterLayout::FullTable;
+    opts.table_options.prefix_extractor = fixed4.get();
+    auto opened = DatabaseEngine::Open(opts, directory_ / "prefix-engine");
+    ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+    auto database = std::move(*opened);
+    EXPECT_EQ(database->prefix_extractor(), fixed4.get());
+
+    ASSERT_TRUE(Put(*database, "p001_a", "1a").has_value());
+    ASSERT_TRUE(Put(*database, "p009_a", "9a").has_value());
+    ASSERT_TRUE(database->FlushMemTable().has_value());
+    ASSERT_TRUE(Put(*database, "p002_a", "2a").has_value());
+    ASSERT_TRUE(Put(*database, "p002_b", "2b").has_value());
+    ASSERT_TRUE(database->FlushMemTable().has_value());
+    ASSERT_TRUE(Put(*database, "p002_c", "2c").has_value());
+
+    DatabaseEngineReadOptions prefix_read;
+    prefix_read.prefix_same_as_start = true;
+    const auto it = database->NewIterator(prefix_read);
+    ASSERT_TRUE(it->Seek(AsBytes("p002_a")).has_value());
+    std::vector<std::string> seen;
+    while (it->valid()) {
+        seen.emplace_back(AsStringView(it->key()));
+        ASSERT_TRUE(it->Next().has_value());
+    }
+    EXPECT_EQ(seen, (std::vector<std::string>{"p002_a", "p002_b", "p002_c"}));
+
+    ASSERT_TRUE(it->Seek(AsBytes("p005_a")).has_value());
+    EXPECT_FALSE(it->valid());
+
+    // CompactRange preserves PrefixBloom1 in the compacted SSTable: after warming the
+    // compacted table handle, a prefix seek for absent "p005_a" performs zero file reads.
+    ASSERT_TRUE(database->CompactRange(std::nullopt, std::nullopt).has_value());
+    EXPECT_EQ(Get(*database, "p001_a"), "1a");
+    const std::size_t ops_before = file_system_.operations().size();
+    const auto compacted_it = database->NewIterator(prefix_read);
+    ASSERT_TRUE(compacted_it->Seek(AsBytes("p005_a")).has_value());
+    EXPECT_FALSE(compacted_it->valid());
+    EXPECT_EQ(file_system_.operations().size(), ops_before);
+}
+
 }  // namespace database_test
 }  // namespace modern_leveldb

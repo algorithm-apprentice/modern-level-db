@@ -107,6 +107,7 @@ std::array<std::byte, 2 * sizeof(std::uint64_t)> BlockCacheKey(
 
 constexpr std::uint64_t IndexCacheKeyOffset = 0;
 constexpr std::uint64_t FilterCacheKeyOffset = 1;
+constexpr std::uint64_t PrefixFilterCacheKeyOffset = 2;
 
 bool CanCacheBlock(const BlockCache* cache, const TableReadOptions& options,
                    const Block& block) noexcept {
@@ -227,48 +228,75 @@ struct TableFilters {
     std::optional<FilterBlockReader> legacy;
     std::optional<FullFilterReader> full;
     std::optional<BlockHandle> handle;
+    std::optional<FullFilterReader> prefix;
+    std::optional<BlockHandle> prefix_handle;
 };
 
-// Select exactly one recognized layout; unselected metadata is not decoded.
-Status ReadFilters(const RandomAccessFile& file, std::uint64_t blocks_end, BlockHandle metaindex,
-                   BloomFilterPolicy policy, TableFilters& filters) {
-    Result<Block> meta = ReadValidatedMetaindex(file, blocks_end, metaindex);
-    if (!meta.has_value()) {
-        return std::unexpected(std::move(meta).error());
-    }
-    Result<std::optional<BlockHandle>> full = FindFilterHandle(*meta, FullFilterMetaKey);
-    if (!full.has_value()) {
-        return std::unexpected(std::move(full).error());
-    }
-    if (full->has_value()) {
-        if (!IsFullFilterBlockSize((**full).size)) {
-            return std::unexpected(Error::Corruption("full filter block size is invalid"));
-        }
-        Result<BlockContents> contents = ReadStoredBlock(file, blocks_end, **full);
-        if (!contents.has_value()) {
-            return std::unexpected(std::move(contents).error());
-        }
-        Result<FullFilterReader> reader = FullFilterReader::Create(std::move(*contents));
-        if (!reader.has_value()) {
-            return std::unexpected(std::move(reader).error());
-        }
-        filters.handle = **full;
-        filters.full.emplace(std::move(*reader));
-        return {};
-    }
-    Result<std::optional<BlockHandle>> handle = FindFilterHandle(*meta, FilterMetaindexKey(policy));
+Status ReadNamedFullFilter(const RandomAccessFile& file, std::uint64_t blocks_end,
+                           const Block& meta, std::string_view key,
+                           std::optional<BlockHandle>& handle_out,
+                           std::optional<FullFilterReader>& reader_out) {
+    Result<std::optional<BlockHandle>> handle = FindFilterHandle(meta, key);
     if (!handle.has_value()) {
         return std::unexpected(std::move(handle).error());
     }
     if (!handle->has_value()) {
         return {};
     }
-    Result<FilterBlockReader> reader = ReadFilterBlock(file, blocks_end, **handle, policy);
+    if (!IsFullFilterBlockSize((**handle).size)) {
+        return std::unexpected(Error::Corruption("full filter block size is invalid"));
+    }
+    Result<BlockContents> contents = ReadStoredBlock(file, blocks_end, **handle);
+    if (!contents.has_value()) {
+        return std::unexpected(std::move(contents).error());
+    }
+    Result<FullFilterReader> reader = FullFilterReader::Create(std::move(*contents));
     if (!reader.has_value()) {
         return std::unexpected(std::move(reader).error());
     }
-    filters.handle = **handle;
-    filters.legacy.emplace(std::move(*reader));
+    handle_out = **handle;
+    reader_out.emplace(std::move(*reader));
+    return {};
+}
+
+// Select one recognized whole-key filter layout and, when configured, the
+// matching prefix filter; unselected metadata is not decoded.
+Status ReadFilters(const RandomAccessFile& file, std::uint64_t blocks_end, BlockHandle metaindex,
+                   BloomFilterPolicy policy, const PrefixExtractor* prefix_extractor,
+                   TableFilters& filters) {
+    Result<Block> meta = ReadValidatedMetaindex(file, blocks_end, metaindex);
+    if (!meta.has_value()) {
+        return std::unexpected(std::move(meta).error());
+    }
+    Status full = ReadNamedFullFilter(file, blocks_end, *meta, FullFilterMetaKey, filters.handle,
+                                      filters.full);
+    if (!full.has_value()) {
+        return std::unexpected(std::move(full).error());
+    }
+    if (!filters.full.has_value()) {
+        Result<std::optional<BlockHandle>> handle =
+            FindFilterHandle(*meta, FilterMetaindexKey(policy));
+        if (!handle.has_value()) {
+            return std::unexpected(std::move(handle).error());
+        }
+        if (handle->has_value()) {
+            Result<FilterBlockReader> reader = ReadFilterBlock(file, blocks_end, **handle, policy);
+            if (!reader.has_value()) {
+                return std::unexpected(std::move(reader).error());
+            }
+            filters.handle = **handle;
+            filters.legacy.emplace(std::move(*reader));
+        }
+    }
+    if (prefix_extractor != nullptr) {
+        Status prefix =
+            ReadNamedFullFilter(file, blocks_end, *meta,
+                                PrefixFilterMetaKey(prefix_extractor->Name()),
+                                filters.prefix_handle, filters.prefix);
+        if (!prefix.has_value()) {
+            return std::unexpected(std::move(prefix).error());
+        }
+    }
     return {};
 }
 
@@ -280,6 +308,9 @@ Result<std::unique_ptr<Table>> Table::Open(std::unique_ptr<RandomAccessFile> fil
                                            const TableOptions& options) {
     if (file == nullptr) {
         return std::unexpected(Error::InvalidArgument("table has no file"));
+    }
+    if (options.prefix_extractor != nullptr && options.prefix_extractor->Name().empty()) {
+        return std::unexpected(Error::InvalidArgument("prefix extractor name must not be empty"));
     }
     if (file_size < FooterSize) {
         return std::unexpected(Error::Corruption("file is too short to be a table"));
@@ -298,8 +329,8 @@ Result<std::unique_ptr<Table>> Table::Open(std::unique_ptr<RandomAccessFile> fil
 
     TableFilters filters;
     if (options.filter_policy.has_value()) {
-        const Status loaded =
-            ReadFilters(*file, blocks_end, footer->metaindex, *options.filter_policy, filters);
+        const Status loaded = ReadFilters(*file, blocks_end, footer->metaindex,
+                                          *options.filter_policy, options.prefix_extractor, filters);
         if (!loaded.has_value()) {
             return std::unexpected(loaded.error());
         }
@@ -325,6 +356,8 @@ Result<std::unique_ptr<Table>> Table::Open(std::unique_ptr<RandomAccessFile> fil
     std::optional<BlockHandle> cached_filter_handle;
     std::optional<FilterBlockMetadata> cached_filter_meta;
     std::optional<FullFilterMetadata> cached_full_filter_meta;
+    std::optional<BlockHandle> cached_prefix_filter_handle;
+    std::optional<FullFilterMetadata> cached_prefix_filter_meta;
     if (cache_meta) {
         if (filters.full.has_value() && filters.full->cacheable()) {
             cached_filter_handle = filters.handle;
@@ -347,13 +380,26 @@ Result<std::unique_ptr<Table>> Table::Open(std::unique_ptr<RandomAccessFile> fil
                 BlockCache::FixedKey(key), std::move(owned), charge)));
             filters.legacy.reset();
         }
+        if (filters.prefix.has_value() && filters.prefix->cacheable()) {
+            cached_prefix_filter_handle = filters.prefix_handle;
+            cached_prefix_filter_meta = filters.prefix->metadata();
+            Block raw = Block::CreateRaw(std::move(*filters.prefix).ReleaseContents());
+            const std::size_t charge = raw.size();
+            auto owned = std::make_unique<const Block>(std::move(raw));
+            const auto key = BlockCacheKey(meta_cache_id, PrefixFilterCacheKeyOffset);
+            static_cast<void>(TakeTrusted(options.block_cache->InsertFixed(
+                BlockCache::FixedKey(key), std::move(owned), charge)));
+            filters.prefix.reset();
+        }
     }
 
     // GCOVR_EXCL_START: allocation failure propagates as an exception
     auto table = std::unique_ptr<Table>(new Table(
         std::move(file), blocks_end, comparator, options.block_key_format, std::move(inline_index),
-        footer->index, std::move(filters.legacy), std::move(filters.full), cached_filter_handle,
-        cached_filter_meta, cached_full_filter_meta, options.block_cache, cache_id, meta_cache_id));
+        footer->index, std::move(filters.legacy), std::move(filters.full),
+        std::move(filters.prefix), cached_filter_handle, cached_filter_meta,
+        cached_full_filter_meta, cached_prefix_filter_handle, cached_prefix_filter_meta,
+        options.block_cache, cache_id, meta_cache_id));
     // GCOVR_EXCL_STOP
     return table;
 }
@@ -363,9 +409,12 @@ Table::Table(std::unique_ptr<RandomAccessFile> file, std::uint64_t blocks_end,
              const InternalKeyComparator& comparator, BlockKeyFormat block_key_format,
              std::optional<Block> index, BlockHandle index_handle,
              std::optional<FilterBlockReader> filter, std::optional<FullFilterReader> full_filter,
+             std::optional<FullFilterReader> prefix_filter,
              std::optional<BlockHandle> cached_filter_handle,
              std::optional<FilterBlockMetadata> cached_filter_meta,
-             std::optional<FullFilterMetadata> cached_full_filter_meta, BlockCache* block_cache,
+             std::optional<FullFilterMetadata> cached_full_filter_meta,
+             std::optional<BlockHandle> cached_prefix_filter_handle,
+             std::optional<FullFilterMetadata> cached_prefix_filter_meta, BlockCache* block_cache,
              std::uint64_t cache_id, std::uint64_t meta_cache_id) noexcept
     : file_(std::move(file)),
       blocks_end_(blocks_end),
@@ -378,9 +427,12 @@ Table::Table(std::unique_ptr<RandomAccessFile> file, std::uint64_t blocks_end,
       index_handle_(index_handle),
       filter_(std::move(filter)),
       full_filter_(std::move(full_filter)),
+      prefix_filter_(std::move(prefix_filter)),
       cached_filter_handle_(cached_filter_handle),
       cached_filter_meta_(cached_filter_meta),
       cached_full_filter_meta_(cached_full_filter_meta),
+      cached_prefix_filter_handle_(cached_prefix_filter_handle),
+      cached_prefix_filter_meta_(cached_prefix_filter_meta),
       block_cache_(block_cache),
       cache_id_(cache_id),
       meta_cache_id_(meta_cache_id) {}
@@ -585,7 +637,55 @@ Result<Table::BlockReference> Table::ReadIndexBlock(const TableReadOptions& opti
     return BlockReference(std::move(*block));
 }
 
+Result<bool> Table::PrefixMayMatch(const ByteView& prefix, const TableReadOptions& options) const {
+    if (prefix_filter_.has_value()) {
+        return prefix_filter_->KeyMayMatch(prefix);
+    }
+    if (cached_prefix_filter_meta_.has_value()) {
+        const Result<BlockReference> filter_block = ReadCachedFullFilterBlock(
+            PrefixFilterCacheKeyOffset, *cached_prefix_filter_handle_, *cached_prefix_filter_meta_,
+            options);
+        if (!filter_block.has_value()) {
+            return std::unexpected(filter_block.error());
+        }
+        return FullFilterReader::KeyMayMatch(filter_block->block().raw_contents(),
+                                             *cached_prefix_filter_meta_, prefix);
+    }
+    return true;
+}
+
+Result<Table::BlockReference> Table::ReadCachedFullFilterBlock(
+    std::uint64_t key_offset, BlockHandle handle, const FullFilterMetadata& expected_meta,
+    const TableReadOptions& options) const {
+    const auto cache_key = BlockCacheKey(meta_cache_id_, key_offset);
+    if (std::optional<BlockCache::Handle> cached =
+            block_cache_->LookupFixed(BlockCache::FixedKey(cache_key));
+        cached.has_value()) {
+        return BlockReference(std::move(*cached));
+    }
+    Result<BlockContents> contents = ReadStoredBlock(*file_, blocks_end_, handle);
+    if (!contents.has_value()) {
+        return std::unexpected(std::move(contents).error());
+    }
+    Result<FullFilterReader> reader = FullFilterReader::Create(std::move(*contents));
+    if (!reader.has_value() || !reader->metadata().SameLayout(expected_meta)) {
+        return std::unexpected(Error::Corruption("reloaded full filter block is invalid"));
+    }
+    Block block = Block::CreateRaw(std::move(*reader).ReleaseContents());
+    if (CanCacheBlock(block_cache_, options, block)) {
+        const std::size_t charge = block.size();
+        auto owned = std::make_unique<const Block>(std::move(block));
+        return BlockReference(TakeTrusted(
+            block_cache_->InsertFixed(BlockCache::FixedKey(cache_key), std::move(owned), charge)));
+    }
+    return BlockReference(std::move(block));
+}
+
 Result<Table::BlockReference> Table::ReadCachedFilterBlock(const TableReadOptions& options) const {
+    if (cached_full_filter_meta_.has_value()) {
+        return ReadCachedFullFilterBlock(FilterCacheKeyOffset, *cached_filter_handle_,
+                                         *cached_full_filter_meta_, options);
+    }
     const auto cache_key = BlockCacheKey(meta_cache_id_, FilterCacheKeyOffset);
     if (std::optional<BlockCache::Handle> cached =
             block_cache_->LookupFixed(BlockCache::FixedKey(cache_key));
@@ -596,21 +696,12 @@ Result<Table::BlockReference> Table::ReadCachedFilterBlock(const TableReadOption
     if (!contents.has_value()) {
         return std::unexpected(std::move(contents).error());
     }
-    if (cached_full_filter_meta_.has_value()) {
-        Result<FullFilterReader> reader = FullFilterReader::Create(std::move(*contents));
-        if (!reader.has_value() || !reader->metadata().SameLayout(*cached_full_filter_meta_)) {
-            return std::unexpected(Error::Corruption("reloaded full filter block is invalid"));
-        }
-        contents.emplace(std::move(*reader).ReleaseContents());
-    } else {
-        Result<FilterBlockReader> reader =
-            FilterBlockReader::Create(std::move(*contents), cached_filter_meta_->policy);
-        if (!reader.has_value() || !reader->metadata().SameLayout(*cached_filter_meta_)) {
-            return std::unexpected(Error::Corruption("reloaded filter block is invalid"));
-        }
-        contents.emplace(std::move(*reader).ReleaseContents());
+    Result<FilterBlockReader> reader =
+        FilterBlockReader::Create(std::move(*contents), cached_filter_meta_->policy);
+    if (!reader.has_value() || !reader->metadata().SameLayout(*cached_filter_meta_)) {
+        return std::unexpected(Error::Corruption("reloaded filter block is invalid"));
     }
-    Block block = Block::CreateRaw(std::move(*contents));
+    Block block = Block::CreateRaw(std::move(*reader).ReleaseContents());
     if (CanCacheBlock(block_cache_, options, block)) {
         const std::size_t charge = block.size();
         auto owned = std::make_unique<const Block>(std::move(block));

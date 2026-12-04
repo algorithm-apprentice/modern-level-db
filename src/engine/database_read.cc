@@ -323,9 +323,11 @@ std::unique_ptr<DbIterator> DatabaseEngine::NewIterator(const DatabaseEngineRead
     ReadSampling sampling;
     sampling.next_period = ReadSamplingPeriods(seed_.fetch_add(1, std::memory_order_relaxed) + 1);
     sampling.sample = [this](ByteView internal_key) { RecordReadSample(internal_key); };
+    const PrefixExtractor* const active_prefix_extractor =
+        options.prefix_same_as_start ? policy_.table_options.prefix_extractor : nullptr;
     return std::make_unique<DbIterator>(std::move(internal), comparator_.user_comparator(),
                                         sequence, std::move(sampling), std::move(owned_lower),
-                                        std::move(owned_upper));
+                                        std::move(owned_upper), active_prefix_extractor);
 }
 
 void DatabaseEngine::RecordReadSample(ByteView internal_key) {

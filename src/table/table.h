@@ -12,6 +12,7 @@
 
 #include "format/internal_key.h"
 #include "modern_leveldb/base/bytes.h"
+#include "modern_leveldb/base/prefix_extractor.h"
 #include "modern_leveldb/base/result.h"
 #include "platform/file_system.h"
 #include "table/block.h"
@@ -35,6 +36,9 @@ struct TableOptions {
     // Places heap-allocated index and filter blocks in block_cache rather than
     // pinning them inline on each Table. Zero-copy mmap-borrowed blocks stay inline.
     bool cache_index_and_filter_blocks = false;
+    // Non-owning; when set alongside filter_policy, loads a matching prefix
+    // Bloom filter keyed by the extractor's Name() if present in the table.
+    const PrefixExtractor* prefix_extractor = nullptr;
 };
 
 struct TableReadOptions {
@@ -95,17 +99,35 @@ public:
     // consecutive keys that land in the same data block into one block read/lookup.
     void MultiGet(std::span<TableMultiGetItem> items, const TableReadOptions& options = {}) const;
 
+    // Returns whether this table loaded a prefix Bloom filter matching the
+    // PrefixExtractor supplied to Table::Open.
+    [[nodiscard]] bool has_prefix_filter() const noexcept {
+        return prefix_filter_.has_value() || cached_prefix_filter_meta_.has_value();
+    }
+
+    // Returns false only if this table has a matching prefix Bloom filter that
+    // proves no key in the table has `prefix`. Returns true when no prefix
+    // filter is loaded or when the filter indicates a possible match.
+    [[nodiscard]] Result<bool> PrefixMayMatch(const ByteView& prefix,
+                                              const TableReadOptions& options = {}) const;
+
 private:
     Table(std::unique_ptr<RandomAccessFile> file, std::uint64_t blocks_end,
           const InternalKeyComparator& comparator, BlockKeyFormat block_key_format,
           std::optional<Block> index, BlockHandle index_handle,
           std::optional<FilterBlockReader> filter, std::optional<FullFilterReader> full_filter,
+          std::optional<FullFilterReader> prefix_filter,
           std::optional<BlockHandle> cached_filter_handle,
           std::optional<FilterBlockMetadata> cached_filter_meta,
-          std::optional<FullFilterMetadata> cached_full_filter_meta, BlockCache* block_cache,
+          std::optional<FullFilterMetadata> cached_full_filter_meta,
+          std::optional<BlockHandle> cached_prefix_filter_handle,
+          std::optional<FullFilterMetadata> cached_prefix_filter_meta, BlockCache* block_cache,
           std::uint64_t cache_id, std::uint64_t meta_cache_id) noexcept;
 
     [[nodiscard]] Result<BlockReference> ReadIndexBlock(const TableReadOptions& options) const;
+    [[nodiscard]] Result<BlockReference> ReadCachedFullFilterBlock(
+        std::uint64_t key_offset, BlockHandle handle, const FullFilterMetadata& expected_meta,
+        const TableReadOptions& options) const;
     [[nodiscard]] Result<BlockReference> ReadCachedFilterBlock(
         const TableReadOptions& options) const;
     [[nodiscard]] Result<const Block*> AcquireIndex(const TableReadOptions& options,
@@ -125,9 +147,12 @@ private:
     BlockHandle index_handle_;
     std::optional<FilterBlockReader> filter_;
     std::optional<FullFilterReader> full_filter_;
+    std::optional<FullFilterReader> prefix_filter_;
     std::optional<BlockHandle> cached_filter_handle_;
     std::optional<FilterBlockMetadata> cached_filter_meta_;
     std::optional<FullFilterMetadata> cached_full_filter_meta_;
+    std::optional<BlockHandle> cached_prefix_filter_handle_;
+    std::optional<FullFilterMetadata> cached_prefix_filter_meta_;
     BlockCache* block_cache_;
     std::uint64_t cache_id_;
     std::uint64_t meta_cache_id_;

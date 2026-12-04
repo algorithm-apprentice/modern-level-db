@@ -10,6 +10,7 @@
 
 #include "format/internal_key.h"
 #include "modern_leveldb/base/bytes.h"
+#include "modern_leveldb/base/prefix_extractor.h"
 #include "modern_leveldb/base/result.h"
 #include "platform/file_system.h"
 #include "table/block_builder.h"
@@ -32,6 +33,9 @@ struct TableBuilderOptions {
     BlockCompression compression = BlockCompression::None;
     int zstd_compression_level = 1;
     FilterLayout filter_layout = FilterLayout::BlockBased;
+    // Non-owning; when set alongside filter_policy, builds a whole-table prefix
+    // Bloom filter keyed by the extractor's Name().
+    const PrefixExtractor* prefix_extractor = nullptr;
 };
 
 // Writes one SSTable of internal keys, which must strictly increase under the
@@ -102,8 +106,14 @@ private:
     BlockBuilder index_block_;
     std::optional<FilterBlockBuilder> filter_block_;
     std::optional<FullFilterBuilder> full_filter_;
-    // The metaindex key of the filter block.
+    // The metaindex key of the whole-key filter block.
     std::string filter_key_;
+    const PrefixExtractor* prefix_extractor_ = nullptr;
+    std::optional<FullFilterBuilder> prefix_filter_;
+    // The metaindex key of the prefix filter block.
+    std::string prefix_filter_key_;
+    std::vector<std::byte> last_prefix_;
+    bool has_last_prefix_ = false;
     ZstdCompressionContext zstd_context_;
     std::vector<std::byte> compressed_output_;
     std::vector<std::byte> last_key_;

@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -15,6 +16,9 @@
 namespace modern_leveldb {
 
 inline constexpr std::string_view FullFilterMetaKey = "filter.modern_leveldb.FullBloom1";
+inline constexpr std::string_view PrefixFilterMetaKeyPrefix = "filter.modern_leveldb.PrefixBloom1.";
+
+[[nodiscard]] std::string PrefixFilterMetaKey(std::string_view extractor_name);
 
 // Size-only admission precedes any selected filter payload read or allocation.
 [[nodiscard]] bool IsFullFilterBlockSize(std::uint64_t size) noexcept;

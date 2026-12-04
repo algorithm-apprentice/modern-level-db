@@ -104,6 +104,7 @@ does not relax checked batch framing or replay sequence ordering.
 | `max_write_buffer_number` | `2` | Total write-buffer count (1 active mutable memtable plus queued immutables flushed FIFO); clipped to 2 through 64 |
 | `cache_index_and_filter_blocks` | `false` | Store heap-allocated SSTable index and filter blocks inside `block_cache` (subject to eviction) rather than pinning them inline per open `Table` |
 | `max_subcompactions` | `1` | Maximum parallel subcompaction workers per rewrite compaction; clipped to 1 through 16 |
+| `prefix_extractor` | null | Optional `PrefixExtractor` (`NewFixedPrefixExtractor` / `NewCappedPrefixExtractor` or custom) for SSTable prefix Bloom filters and `ReadOptions::prefix_same_as_start` scans |
 
 The engine clips `max_open_files` to 74 through 50,000,
 `write_buffer_size` to 64 KiB through 1 GiB, `max_file_size` to 1 MiB through
@@ -211,8 +212,14 @@ available when `fill_cache=false`. `Database::NewIterator` copies any supplied
 bounds into owned iterator storage (so caller bound buffers need only outlive
 the `NewIterator` call), prunes non-overlapping L0 and L1+ SSTables before
 building child iterators, and treats `lower >= upper` as an empty range. Bounds
-are ignored by `Get` and `MultiGet`. See
-[ADR-0096](../adr/0096-lockfree-iterators-range-bounds-and-runtime-stats.md).
+are ignored by `Get` and `MultiGet`. Setting `prefix_same_as_start=true`
+requires `Options::prefix_extractor` (otherwise `NewIterator` returns
+`InvalidArgument`), restricts `Seek()` and subsequent `Next()`/`Prev()` steps to
+keys sharing an in-domain seek target's prefix, and prunes open SSTables via
+`PrefixBloom1` before iterator index or data-block seeks; out-of-domain seeks,
+`SeekToFirst()`, and `SeekToLast()` preserve total-order scanning. See
+[ADR-0096](../adr/0096-lockfree-iterators-range-bounds-and-runtime-stats.md) and
+[ADR-0099](../adr/0099-prefix-bloom-filters.md).
 
 `WriteOptions::sync=true` flushes the committed WAL contents before the write
 is acknowledged. It does not turn the whole database into a transaction and

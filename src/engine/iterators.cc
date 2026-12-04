@@ -103,6 +103,33 @@ public:
         return SeekInOpenFile(target, index);
     }
 
+    [[nodiscard]] Status SeekPrefix(const ByteView& target, const ByteView& prefix) override {
+        const auto found = std::ranges::partition_point(files_, [&](const Version::File& file) {
+            return comparator_->Compare(file->largest.encoded(), target) < 0;
+        });
+        if (found == files_.end()) {
+            Close();
+            return {};
+        }
+        const auto index = static_cast<std::size_t>(found - files_.begin());
+        const Status opened = Open(index);
+        if (!opened.has_value()) {
+            return opened;
+        }
+        const Result<bool> may_match = (**table_).PrefixMayMatch(prefix, options_);
+        if (!may_match.has_value()) {
+            return Fail(may_match.error());
+        }
+        if (!*may_match) {
+            // Prefix-order contiguity guarantees no subsequent non-overlapping
+            // file can hold `prefix` once the first file with largest >= target
+            // proves `prefix` is absent.
+            Close();
+            return {};
+        }
+        return SeekInOpenFile(target, index);
+    }
+
     [[nodiscard]] Status Next() override {
         const Status moved = entries_->Next();
         if (!moved.has_value()) {
@@ -250,6 +277,11 @@ public:
         Refresh();
         return moved;
     }
+    [[nodiscard]] Status SeekPrefix(const ByteView& target, const ByteView& prefix) {
+        const Status moved = iterator_->SeekPrefix(target, prefix);
+        Refresh();
+        return moved;
+    }
     [[nodiscard]] Status Next() {
         const Status moved = iterator_->Next();
         Refresh();
@@ -319,6 +351,19 @@ public:
         current_ = nullptr;
         for (IteratorChild& child : children_) {
             const Status moved = child.Seek(target);
+            if (!moved.has_value()) {
+                return Fail(moved.error());
+            }
+        }
+        forward_ = true;
+        FindSmallest();
+        return {};
+    }
+
+    [[nodiscard]] Status SeekPrefix(const ByteView& target, const ByteView& prefix) override {
+        current_ = nullptr;
+        for (IteratorChild& child : children_) {
+            const Status moved = child.SeekPrefix(target, prefix);
             if (!moved.has_value()) {
                 return Fail(moved.error());
             }

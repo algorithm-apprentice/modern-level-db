@@ -1109,5 +1109,129 @@ TEST(PublicDatabaseTest, SupportsBlockCacheBudgetedIndexAndFilterBlocksAcrossPol
     }
 }
 
+TEST(PublicDatabaseTest, SupportsPrefixBloomFiltersPrefixSameAsStartAndExtractorChangesAcrossReopen) {
+    // 1. Without Options::prefix_extractor, ReadOptions::prefix_same_as_start is rejected
+    //    for NewIterator, while Get and MultiGet ignore it.
+    {
+        TemporaryDatabaseDirectory directory;
+        Options options = CreatingOptions();
+        auto opened = Database::Open(options, directory.path());
+        ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+        ASSERT_TRUE(opened->Put(AsBytes("p001_a"), AsBytes("v1")).has_value());
+        ReadOptions ro;
+        ro.prefix_same_as_start = true;
+        const auto rejected = opened->NewIterator(ro);
+        ASSERT_FALSE(rejected.has_value());
+        EXPECT_EQ(rejected.error().code(), ErrorCode::InvalidArgument);
+        const auto got = opened->Get(AsBytes("p001_a"), ro);
+        ASSERT_TRUE(got.has_value() && got->has_value());
+        EXPECT_EQ(Text(**got), "v1");
+        MultiGetOptions mgo;
+        mgo.read_options = ro;
+        const std::array<ByteView, 1> keys{AsBytes("p001_a")};
+        const auto batch = opened->MultiGet(keys, mgo);
+        ASSERT_TRUE(batch.has_value());
+        ASSERT_EQ(batch->size(), 1U);
+        ASSERT_TRUE((*batch)[0].has_value() && (*batch)[0]->has_value());
+        EXPECT_EQ(Text(**(*batch)[0]), "v1");
+        ASSERT_TRUE(opened->Close().has_value());
+    }
+
+    // 2. End-to-end with FixedPrefix(4), cached index/filter blocks, multiple SSTables,
+    //    compaction, total-order vs prefix scans, and reopen with a different extractor.
+    TemporaryDatabaseDirectory directory;
+    const std::filesystem::path db_dir = directory.path();
+    {
+        auto cache = CreateBlockCache(4 << 20);
+        ASSERT_NE(cache, nullptr);
+        Options options = CreatingOptions();
+        options.allow_mmap_reads = false;
+        options.block_cache = cache;
+        options.cache_index_and_filter_blocks = true;
+        options.prefix_extractor = NewFixedPrefixExtractor(4);
+
+        auto opened = Database::Open(options, db_dir);
+        ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+        Database database = std::move(*opened);
+
+        ASSERT_TRUE(database.Put(AsBytes("p001_a"), AsBytes("1a")).has_value());
+        ASSERT_TRUE(database.Put(AsBytes("p009_a"), AsBytes("9a")).has_value());
+        ASSERT_TRUE(database.Flush().has_value());
+        ASSERT_TRUE(database.Put(AsBytes("p002_a"), AsBytes("2a")).has_value());
+        ASSERT_TRUE(database.Put(AsBytes("p002_b"), AsBytes("2b")).has_value());
+        ASSERT_TRUE(database.Put(AsBytes("p003_a"), AsBytes("3a")).has_value());
+        ASSERT_TRUE(database.Flush().has_value());
+        ASSERT_TRUE(database.Put(AsBytes("p002_c"), AsBytes("2c")).has_value());
+
+        // Prefix-mode scan sees only p002_* and returns invalid for absent p005_*.
+        ReadOptions prefix_ro;
+        prefix_ro.prefix_same_as_start = true;
+        auto pit = database.NewIterator(prefix_ro);
+        ASSERT_TRUE(pit.has_value());
+        ASSERT_TRUE(pit->Seek(AsBytes("p002_a")).has_value());
+        std::vector<std::string> keys;
+        while (pit->valid()) {
+            keys.push_back(Text(pit->key()));
+            ASSERT_TRUE(pit->Next().has_value());
+        }
+        EXPECT_EQ(keys, (std::vector<std::string>{"p002_a", "p002_b", "p002_c"}));
+        ASSERT_TRUE(pit->Seek(AsBytes("p005_a")).has_value());
+        EXPECT_FALSE(pit->valid());
+
+        // Total-order scan on the same database still advances past p005_a to p009_a.
+        auto tit = database.NewIterator();
+        ASSERT_TRUE(tit.has_value());
+        ASSERT_TRUE(tit->Seek(AsBytes("p005_a")).has_value());
+        ASSERT_TRUE(tit->valid());
+        EXPECT_EQ(Text(tit->key()), "p009_a");
+
+        // CompactRange preserves prefix Bloom filters and scan behavior.
+        ASSERT_TRUE(database.CompactRange().has_value());
+        auto compacted_it = database.NewIterator(prefix_ro);
+        ASSERT_TRUE(compacted_it.has_value());
+        ASSERT_TRUE(compacted_it->Seek(AsBytes("p002_a")).has_value());
+        keys.clear();
+        while (compacted_it->valid()) {
+            keys.push_back(Text(compacted_it->key()));
+            ASSERT_TRUE(compacted_it->Next().has_value());
+        }
+        EXPECT_EQ(keys, (std::vector<std::string>{"p002_a", "p002_b", "p002_c"}));
+        ASSERT_TRUE(compacted_it->Seek(AsBytes("p005_a")).has_value());
+        EXPECT_FALSE(compacted_it->valid());
+        ASSERT_TRUE(database.Close().has_value());
+    }
+
+    // Reopen with a different PrefixExtractor (CappedPrefix(4)): old SSTables carry
+    // FixedPrefix.4 metadata and gracefully fall back conservatively (no false negatives),
+    // while newly flushed SSTables receive CappedPrefix.4 filters.
+    {
+        Options options;
+        options.allow_weak_namespace_durability = true;
+        options.prefix_extractor = NewCappedPrefixExtractor(4);
+        auto opened = Database::Open(options, db_dir);
+        ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+        Database database = std::move(*opened);
+
+        ASSERT_TRUE(database.Put(AsBytes("p004_a"), AsBytes("4a")).has_value());
+        ASSERT_TRUE(database.Flush().has_value());
+
+        ReadOptions prefix_ro;
+        prefix_ro.prefix_same_as_start = true;
+        auto it = database.NewIterator(prefix_ro);
+        ASSERT_TRUE(it.has_value());
+        ASSERT_TRUE(it->Seek(AsBytes("p002_a")).has_value());
+        std::vector<std::string> keys;
+        while (it->valid()) {
+            keys.push_back(Text(it->key()));
+            ASSERT_TRUE(it->Next().has_value());
+        }
+        EXPECT_EQ(keys, (std::vector<std::string>{"p002_a", "p002_b", "p002_c"}));
+        ASSERT_TRUE(it->Seek(AsBytes("p004_a")).has_value());
+        ASSERT_TRUE(it->valid());
+        EXPECT_EQ(Text(it->key()), "p004_a");
+        ASSERT_TRUE(database.Close().has_value());
+    }
+}
+
 }  // namespace
 }  // namespace modern_leveldb

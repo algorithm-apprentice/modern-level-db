@@ -102,6 +102,7 @@ struct DatabaseEngineReadOptions {
     // without one, reads see the last sequence.
     std::optional<SequenceNumber> snapshot{};
     bool fill_cache = true;
+    bool prefix_same_as_start = false;
 };
 
 struct DatabaseEngineLevelState {
@@ -191,6 +192,11 @@ public:
 
     // Returns an owning snapshot of the current topology and maintenance state.
     [[nodiscard]] Result<DatabaseEngineState> GetState();
+
+    // Returns the configured prefix extractor, or nullptr if none is set.
+    [[nodiscard]] const PrefixExtractor* prefix_extractor() const noexcept {
+        return policy_.table_options.prefix_extractor;
+    }
 
     // Returns cumulative maintenance, batch-read, and backpressure counters
     // without locking or I/O.

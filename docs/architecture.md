@@ -375,9 +375,14 @@ share `src/cache/sharding.h` hashing/sharding helpers and align shards to 64-byt
 cache lines. When `Options::cache_index_and_filter_blocks` is enabled, heap-owned
 SSTable index and filter payloads also participate in `BlockCache` eviction under
 collision-free per-table metadata keys, and `LookupValues` / `TableCache::MultiGet`
-/ `Table::MultiGet` coalesce sorted batch lookups per SSTable and data block. See
-[ADR-0088](adr/0088-read-efficient-clock-block-cache.md) and
-[ADR-0097](adr/0097-table-multiget-coalescing-and-cached-metadata-blocks.md).
+/ `Table::MultiGet` coalesce sorted batch lookups per SSTable and data block.
+When `Options::prefix_extractor` is configured alongside Bloom filters, tables
+also persist an extractor-scoped `PrefixBloom1` filter (inline or budgeted in
+`BlockCache`), allowing `ReadOptions::prefix_same_as_start` scans to skip
+non-matching L0 and L1+ SSTables before reading index or data blocks. See
+[ADR-0088](adr/0088-read-efficient-clock-block-cache.md),
+[ADR-0097](adr/0097-table-multiget-coalescing-and-cached-metadata-blocks.md), and
+[ADR-0099](adr/0099-prefix-bloom-filters.md).
 
 The 8-layer include and upward-`friend` DAG above is enforced automatically in CI
 by `tools/check_layer_dag.py`.

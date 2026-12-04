@@ -26,6 +26,7 @@
 #include "modern_leveldb/base/coding.h"
 #include "modern_leveldb/base/comparator.h"
 #include "modern_leveldb/base/crc32c.h"
+#include "modern_leveldb/base/prefix_extractor.h"
 #include "modern_leveldb/base/result.h"
 #include "platform/file_system.h"
 #include "table/block.h"
@@ -2192,6 +2193,289 @@ TEST_F(TableTest, CachesIndexAndFilterBlocksInBlockCacheAndReloadsAfterEviction)
             rewrite_block_crc(filter);
             ExpectError(TryGet(*table, "a", 5), ErrorCode::Corruption);
         }
+    }
+}
+
+TEST_F(TableTest, PrefixFilterSupportsInlineMappedCachedFallbackAndCorruptionChecks) {
+    class EmptyNameExtractor final : public PrefixExtractor {
+    public:
+        [[nodiscard]] std::string_view Name() const noexcept override { return ""; }
+        [[nodiscard]] bool InDomain(const ByteView&) const noexcept override { return true; }
+        [[nodiscard]] ByteView Transform(const ByteView& key) const noexcept override {
+            return key;
+        }
+    };
+
+    const auto fixed4 = NewFixedPrefixExtractor(4);
+    const auto fixed6 = NewFixedPrefixExtractor(6);
+
+    TableBuilderOptions bopts;
+    bopts.filter_policy = BloomFilterPolicy(10);
+    bopts.filter_layout = FilterLayout::FullTable;
+    bopts.prefix_extractor = fixed4.get();
+    const std::vector<std::byte> bytes =
+        BuildTable({{.key = Key("p001_a", 1), .value = Materialize(AsBytes("v1"))},
+                    {.key = Key("p002_b", 1), .value = Materialize(AsBytes("v2"))}},
+                   bopts, comparator_);
+
+    // 1. Empty extractor name is rejected by Table::Open.
+    {
+        const EmptyNameExtractor empty_name;
+        TableOptions topts = WithFilter();
+        topts.prefix_extractor = &empty_name;
+        const auto opened = TryOpen(bytes, topts);
+        ASSERT_FALSE(opened.has_value());
+        EXPECT_EQ(opened.error().code(), ErrorCode::InvalidArgument);
+    }
+
+    // 2. Inline prefix filter (both heap-read and zero-copy mmap borrowed).
+    for (const bool mmap_view : {false, true}) {
+        TableOptions topts = WithFilter();
+        topts.prefix_extractor = fixed4.get();
+        BlockCache cache(1 << 20);
+        topts.block_cache = &cache;
+        topts.cache_index_and_filter_blocks = mmap_view;  // borrowed stays inline
+        state_ = std::make_shared<ReadableState>();
+        state_->data = bytes;
+        state_->return_views = mmap_view;
+        auto opened = Table::Open(std::make_unique<MemoryRandomAccessFile>(state_),
+                                  state_->data.size(), comparator_, topts);
+        ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+        const auto table = std::move(*opened);
+        EXPECT_TRUE(table->has_prefix_filter());
+        const int reads_before = state_->read_calls.load();
+        const auto hit1 = table->PrefixMayMatch(AsBytes("p001"));
+        ASSERT_TRUE(hit1.has_value());
+        EXPECT_TRUE(*hit1);
+        const auto hit2 = table->PrefixMayMatch(AsBytes("p002"));
+        ASSERT_TRUE(hit2.has_value());
+        EXPECT_TRUE(*hit2);
+        const auto miss = table->PrefixMayMatch(AsBytes("p999"));
+        ASSERT_TRUE(miss.has_value());
+        EXPECT_FALSE(*miss);
+        EXPECT_EQ(state_->read_calls.load(), reads_before);
+    }
+
+    // 3. Cached prefix filter: cache hit, eviction reload (fill_cache=true and false),
+    //    I/O error on reload, and post-Open mutation detection on reload.
+    {
+        BlockCache cache(1 << 20);
+        TableOptions topts = WithFilter();
+        topts.block_cache = &cache;
+        topts.cache_index_and_filter_blocks = true;
+        topts.prefix_extractor = fixed4.get();
+        const auto table = Open(bytes, topts);
+        ASSERT_NE(table, nullptr);
+        EXPECT_TRUE(table->has_prefix_filter());
+        const int reads_after_open = state_->read_calls.load();
+        const auto cached_hit = table->PrefixMayMatch(AsBytes("p001"));
+        ASSERT_TRUE(cached_hit.has_value());
+        EXPECT_TRUE(*cached_hit);
+        const auto cached_miss = table->PrefixMayMatch(AsBytes("p999"));
+        ASSERT_TRUE(cached_miss.has_value());
+        EXPECT_FALSE(*cached_miss);
+        EXPECT_EQ(state_->read_calls.load(), reads_after_open);
+    }
+    // Bounded cache eviction + fill_cache=true re-caches the reloaded prefix filter.
+    {
+        // 16 shards -> 256 B per shard; inserting 8 KiB dummy entries evicts the cached prefix.
+        BlockCache small_cache(4096);
+        TableOptions topts = WithFilter();
+        topts.block_cache = &small_cache;
+        topts.cache_index_and_filter_blocks = true;
+        topts.prefix_extractor = fixed4.get();
+        const auto table = Open(bytes, topts);
+        ASSERT_NE(table, nullptr);
+        for (int i = 0; i < 64; ++i) {
+            const std::string key = "evict-" + std::to_string(i);
+            std::vector<std::byte> pad(128, std::byte{0x1});
+            auto blk = std::make_unique<const Block>(Block::CreateRaw(BlockContents::Owned(std::move(pad))));
+            static_cast<void>(small_cache.Insert(AsBytes(key), std::move(blk), 256));
+        }
+        const int reads_before_reload = state_->read_calls.load();
+        const auto reloaded = table->PrefixMayMatch(AsBytes("p001"), {.fill_cache = true});
+        ASSERT_TRUE(reloaded.has_value());
+        EXPECT_TRUE(*reloaded);
+        const int reads_after_reload = state_->read_calls.load();
+        EXPECT_GT(reads_after_reload, reads_before_reload);
+        const auto hit_again = table->PrefixMayMatch(AsBytes("p002"), {.fill_cache = true});
+        ASSERT_TRUE(hit_again.has_value());
+        EXPECT_TRUE(*hit_again);
+        EXPECT_EQ(state_->read_calls.load(), reads_after_reload);
+    }
+    {
+        BlockCache zero(0);
+        TableOptions topts = WithFilter();
+        topts.block_cache = &zero;
+        topts.cache_index_and_filter_blocks = true;
+        topts.prefix_extractor = fixed4.get();
+        const auto table = Open(bytes, topts);
+        ASSERT_NE(table, nullptr);
+        EXPECT_TRUE(table->has_prefix_filter());
+        const int reads_after_open = state_->read_calls.load();
+        // Evicted from zero-capacity cache: reloads from file without caching.
+        const auto reloaded = table->PrefixMayMatch(AsBytes("p002"), {.fill_cache = false});
+        ASSERT_TRUE(reloaded.has_value());
+        EXPECT_TRUE(*reloaded);
+        EXPECT_GT(state_->read_calls.load(), reads_after_open);
+
+        // I/O failure during cold prefix filter reload propagates cleanly.
+        state_->fail_read_call = state_->read_calls.load() + 1;
+        const auto failed = table->PrefixMayMatch(AsBytes("p001"));
+        ASSERT_FALSE(failed.has_value());
+        EXPECT_EQ(failed.error().code(), ErrorCode::Io);
+        state_->fail_read_call.reset();
+    }
+    // Post-Open prefix-filter mutation with recomputed CRC is rejected on eviction reload.
+    {
+        TableAssembler raw;
+        const BlockHandle data = raw.AddBlock(BlockOf({{Key("p001_a", 1), AsBytes("v")}}));
+        FullFilterBuilder pfb(BloomFilterPolicy(10));
+        ASSERT_TRUE(pfb.AddKey(AsBytes("p001")).has_value());
+        const BlockHandle prefix_handle = raw.AddBlock(pfb.Finish());
+        const BlockHandle meta = raw.AddBlock(
+            BlockOf({{AsBytes(PrefixFilterMetaKey(fixed4->Name())), HandleOf(prefix_handle)}}));
+        const BlockHandle index = raw.AddBlock(BlockOf({{Key("z", 1), HandleOf(data)}}));
+        BlockCache zero(0);
+        TableOptions topts = WithFilter();
+        topts.block_cache = &zero;
+        topts.cache_index_and_filter_blocks = true;
+        topts.prefix_extractor = fixed4.get();
+        const auto table = Open(raw.Finish(meta, index), topts);
+        ASSERT_NE(table, nullptr);
+        const auto rewrite_crc = [&] {
+            const ByteView payload =
+                ByteView(state_->data).subspan(static_cast<std::size_t>(prefix_handle.offset),
+                                               static_cast<std::size_t>(prefix_handle.size));
+            const auto trailer = EncodeBlockTrailer(payload, BlockCompression::None);
+            std::copy(trailer.begin(), trailer.end(),
+                      state_->data.begin() +
+                          static_cast<std::ptrdiff_t>(prefix_handle.offset + prefix_handle.size));
+        };
+        // Mutate probes byte (valid full-filter header, mismatched SameLayout).
+        state_->data[static_cast<std::size_t>(prefix_handle.offset) + 4] = std::byte{1};
+        rewrite_crc();
+        ExpectError(table->PrefixMayMatch(AsBytes("p001")), ErrorCode::Corruption);
+        // Mutate magic byte (fails FullFilterReader::Create).
+        state_->data[static_cast<std::size_t>(prefix_handle.offset)] ^= std::byte{0xff};
+        rewrite_crc();
+        ExpectError(table->PrefixMayMatch(AsBytes("p001")), ErrorCode::Corruption);
+    }
+
+    // 4. Missing prefix filter (no extractor, mismatched extractor name, or no filter_policy)
+    //    conservatively returns true with has_prefix_filter() == false.
+    {
+        TableOptions no_extractor = WithFilter();
+        const auto t1 = Open(bytes, no_extractor);
+        ASSERT_NE(t1, nullptr);
+        EXPECT_FALSE(t1->has_prefix_filter());
+        const auto r1 = t1->PrefixMayMatch(AsBytes("p999"));
+        ASSERT_TRUE(r1.has_value());
+        EXPECT_TRUE(*r1);
+
+        TableOptions mismatched = WithFilter();
+        mismatched.prefix_extractor = fixed6.get();
+        const auto t2 = Open(bytes, mismatched);
+        ASSERT_NE(t2, nullptr);
+        EXPECT_FALSE(t2->has_prefix_filter());
+        const auto r2 = t2->PrefixMayMatch(AsBytes("p99999"));
+        ASSERT_TRUE(r2.has_value());
+        EXPECT_TRUE(*r2);
+
+        TableOptions no_policy;
+        no_policy.prefix_extractor = fixed4.get();
+        const auto t3 = Open(bytes, no_policy);
+        ASSERT_NE(t3, nullptr);
+        EXPECT_FALSE(t3->has_prefix_filter());
+        const auto r3 = t3->PrefixMayMatch(AsBytes("p999"));
+        ASSERT_TRUE(r3.has_value());
+        EXPECT_TRUE(*r3);
+    }
+
+    // 4b. Table with 0 in-domain keys emits an empty all-zero PrefixBloom1 (rejects every
+    //     prefix while whole-key Get still finds out-of-domain keys), and BlockBased +
+    //     PrefixBloom1 coexist across inline and cached metadata slots (offsets 1 and 2).
+    {
+        TableBuilderOptions ood_bopts;
+        ood_bopts.filter_policy = BloomFilterPolicy(10);
+        ood_bopts.filter_layout = FilterLayout::FullTable;
+        ood_bopts.prefix_extractor = fixed4.get();
+        const std::vector<std::byte> ood_bytes =
+            BuildTable({{.key = Key("ab", 1), .value = Materialize(AsBytes("short"))}}, ood_bopts,
+                       comparator_);
+        TableOptions topts = WithFilter();
+        topts.prefix_extractor = fixed4.get();
+        const auto table = Open(ood_bytes, topts);
+        ASSERT_NE(table, nullptr);
+        EXPECT_TRUE(table->has_prefix_filter());
+        const auto pruned = table->PrefixMayMatch(AsBytes("p001"));
+        ASSERT_TRUE(pruned.has_value());
+        EXPECT_FALSE(*pruned);
+        const auto found = TryGet(*table, "ab", 5);
+        ASSERT_TRUE(found.has_value() && found->has_value());
+        EXPECT_EQ(AsStringView((*found)->value), "short");
+    }
+    for (const bool cache_meta : {false, true}) {
+        TableBuilderOptions bb_bopts;
+        bb_bopts.filter_policy = BloomFilterPolicy(10);
+        bb_bopts.filter_layout = FilterLayout::BlockBased;
+        bb_bopts.prefix_extractor = fixed4.get();
+        const std::vector<std::byte> bb_bytes =
+            BuildTable({{.key = Key("p001_a", 1), .value = Materialize(AsBytes("v1"))},
+                        {.key = Key("p002_b", 1), .value = Materialize(AsBytes("v2"))}},
+                       bb_bopts, comparator_);
+        BlockCache cache(1 << 20);
+        TableOptions topts = WithFilter();
+        topts.block_cache = &cache;
+        topts.cache_index_and_filter_blocks = cache_meta;
+        topts.prefix_extractor = fixed4.get();
+        const auto table = Open(bb_bytes, topts);
+        ASSERT_NE(table, nullptr);
+        EXPECT_TRUE(table->has_prefix_filter());
+        const auto hit = TryGet(*table, "p001_a", 5);
+        ASSERT_TRUE(hit.has_value() && hit->has_value());
+        EXPECT_EQ(AsStringView((*hit)->value), "v1");
+        const auto pmatch = table->PrefixMayMatch(AsBytes("p002"));
+        ASSERT_TRUE(pmatch.has_value());
+        EXPECT_TRUE(*pmatch);
+        const auto pmiss = table->PrefixMayMatch(AsBytes("p999"));
+        ASSERT_TRUE(pmiss.has_value());
+        EXPECT_FALSE(*pmiss);
+    }
+
+    // 5. Corrupt prefix filter metadata on Open (malformed handle, bad block size, corrupt header).
+    {
+        TableAssembler raw;
+        const BlockHandle data = raw.AddBlock(BlockOf({{Key("p001_a", 1), AsBytes("v")}}));
+        const BlockHandle meta = raw.AddBlock(
+            BlockOf({{AsBytes(PrefixFilterMetaKey(fixed4->Name())), AsBytes("\xff")}}));
+        const BlockHandle index = raw.AddBlock(BlockOf({{Key("z", 1), HandleOf(data)}}));
+        TableOptions topts = WithFilter();
+        topts.prefix_extractor = fixed4.get();
+        ExpectError(TryOpen(raw.Finish(meta, index), topts), ErrorCode::Corruption);
+    }
+    {
+        TableAssembler raw;
+        const BlockHandle data = raw.AddBlock(BlockOf({{Key("p001_a", 1), AsBytes("v")}}));
+        const BlockHandle bad_filter = raw.AddBlock(AsBytes("too-short"));
+        const BlockHandle meta = raw.AddBlock(
+            BlockOf({{AsBytes(PrefixFilterMetaKey(fixed4->Name())), HandleOf(bad_filter)}}));
+        const BlockHandle index = raw.AddBlock(BlockOf({{Key("z", 1), HandleOf(data)}}));
+        TableOptions topts = WithFilter();
+        topts.prefix_extractor = fixed4.get();
+        ExpectError(TryOpen(raw.Finish(meta, index), topts), ErrorCode::Corruption);
+    }
+    {
+        TableAssembler raw;
+        const BlockHandle data = raw.AddBlock(BlockOf({{Key("p001_a", 1), AsBytes("v")}}));
+        const std::vector<std::byte> bogus(80, std::byte{0xaa});
+        const BlockHandle bad_filter = raw.AddBlock(bogus);
+        const BlockHandle meta = raw.AddBlock(
+            BlockOf({{AsBytes(PrefixFilterMetaKey(fixed4->Name())), HandleOf(bad_filter)}}));
+        const BlockHandle index = raw.AddBlock(BlockOf({{Key("z", 1), HandleOf(data)}}));
+        TableOptions topts = WithFilter();
+        topts.prefix_extractor = fixed4.get();
+        ExpectError(TryOpen(raw.Finish(meta, index), topts), ErrorCode::Corruption);
     }
 }
 

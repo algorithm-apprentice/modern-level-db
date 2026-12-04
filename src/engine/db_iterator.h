@@ -12,6 +12,7 @@
 #include "format/internal_key.h"
 #include "modern_leveldb/base/bytes.h"
 #include "modern_leveldb/base/comparator.h"
+#include "modern_leveldb/base/prefix_extractor.h"
 #include "modern_leveldb/base/result.h"
 
 namespace modern_leveldb {
@@ -42,11 +43,13 @@ public:
     DbIterator(std::unique_ptr<InternalIterator> internal, const Comparator& user_comparator,
                SequenceNumber sequence, ReadSampling sampling = {},
                std::optional<std::vector<std::byte>> lower_bound = std::nullopt,
-               std::optional<std::vector<std::byte>> upper_bound = std::nullopt) noexcept;
+               std::optional<std::vector<std::byte>> upper_bound = std::nullopt,
+               const PrefixExtractor* prefix_extractor = nullptr) noexcept;
     DbIterator(std::unique_ptr<InternalIterator> internal, const Comparator&& user_comparator,
                SequenceNumber sequence, ReadSampling sampling = {},
                std::optional<std::vector<std::byte>> lower_bound = std::nullopt,
-               std::optional<std::vector<std::byte>> upper_bound = std::nullopt) = delete;
+               std::optional<std::vector<std::byte>> upper_bound = std::nullopt,
+               const PrefixExtractor* prefix_extractor = nullptr) = delete;
 
     DbIterator(const DbIterator&) = delete;
     DbIterator& operator=(const DbIterator&) = delete;
@@ -69,6 +72,8 @@ public:
 private:
     [[nodiscard]] bool BeforeLower(ByteView user_key) const noexcept;
     [[nodiscard]] bool AtOrPastUpper(ByteView user_key) const noexcept;
+    [[nodiscard]] bool MatchesActivePrefix(ByteView user_key) const noexcept;
+    [[nodiscard]] Status SeekInternal(ByteView target, bool use_active_prefix);
     [[nodiscard]] Status AdvanceForNext();
     [[nodiscard]] Result<bool> PositionBeforeCurrentUser();
     [[nodiscard]] bool ConsiderNextEntry(const InternalKeyView& entry, bool& skipping);
@@ -94,6 +99,9 @@ private:
     std::vector<std::byte> saved_value_;
     std::optional<std::vector<std::byte>> lower_bound_;
     std::optional<std::vector<std::byte>> upper_bound_;
+    const PrefixExtractor* prefix_extractor_ = nullptr;
+    std::vector<std::byte> active_prefix_;
+    bool has_active_prefix_ = false;
     ReadSampling sampling_;
     // The bytes to read before the next sample, once the first entry drew it.
     std::optional<std::uint64_t> bytes_until_sample_;

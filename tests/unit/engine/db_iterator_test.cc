@@ -20,6 +20,7 @@
 #include "format/internal_key.h"
 #include "modern_leveldb/base/bytes.h"
 #include "modern_leveldb/base/comparator.h"
+#include "modern_leveldb/base/prefix_extractor.h"
 #include "modern_leveldb/base/result.h"
 #include "support/scripted_iterator.h"
 
@@ -656,6 +657,172 @@ TEST_F(DbIteratorTest, EnforcesInclusiveLowerAndExclusiveUpperBoundsAcrossAllMov
         script->fail_at = fail_step;
         const auto it = make_bounded("b", "f", script);
         const Status moved = it->SeekToLast();
+        ASSERT_FALSE(moved.has_value());
+        EXPECT_FALSE(it->valid());
+    }
+}
+
+TEST_F(DbIteratorTest, PrefixModeBoundsForwardBackwardDirectionReversalAndLowerBounds) {
+    struct SeekLog {
+        std::vector<std::string> calls;
+    };
+    class RecordingSeekIterator final : public InternalIterator {
+    public:
+        RecordingSeekIterator(std::unique_ptr<InternalIterator> inner,
+                              std::shared_ptr<SeekLog> log)
+            : inner_(std::move(inner)), log_(std::move(log)) {}
+
+        [[nodiscard]] bool valid() const noexcept override { return inner_->valid(); }
+        [[nodiscard]] ByteView key() const noexcept override { return inner_->key(); }
+        [[nodiscard]] ByteView value() const noexcept override { return inner_->value(); }
+        [[nodiscard]] Status SeekToFirst() override { return inner_->SeekToFirst(); }
+        [[nodiscard]] Status SeekToLast() override { return inner_->SeekToLast(); }
+        [[nodiscard]] Status Seek(const ByteView& target) override {
+            log_->calls.emplace_back("Seek");
+            return inner_->Seek(target);
+        }
+        [[nodiscard]] Status SeekPrefix(const ByteView& target, const ByteView& prefix) override {
+            log_->calls.push_back("SeekPrefix:" + std::string(AsStringView(prefix)));
+            return inner_->SeekPrefix(target, prefix);
+        }
+        [[nodiscard]] Status Next() override { return inner_->Next(); }
+        [[nodiscard]] Status Prev() override { return inner_->Prev(); }
+
+    private:
+        std::unique_ptr<InternalIterator> inner_;
+        std::shared_ptr<SeekLog> log_;
+    };
+
+    const auto fixed4 = NewFixedPrefixExtractor(4);
+    const std::vector<ScriptedEntry> entries{
+        Put("a", 1, "short_a"),
+        Put("p001_a", 2, "1a"),
+        Put("p001_b", 3, "1b"),
+        Put("p002_a", 30, "future_2a"),
+        Put("p002_a", 4, "2a"),
+        Put("p002_a", 2, "old_2a"),
+        Put("p002_b", 5, "2b"),
+        Delete("p002_c", 6),
+        Put("p002_c", 1, "deleted_2c"),
+        Put("p002_d", 7, "2d"),
+        Put("p003_a", 8, "3a"),
+        Put("z", 9, "short_z"),
+    };
+
+    const auto make_prefix_it = [&](std::optional<std::string> lower = std::nullopt,
+                                    std::optional<std::string> upper = std::nullopt,
+                                    const std::shared_ptr<MoveScript>& script = nullptr,
+                                    const std::shared_ptr<SeekLog>& log = nullptr) {
+        std::optional<std::vector<std::byte>> lo;
+        std::optional<std::vector<std::byte>> hi;
+        if (lower.has_value()) {
+            lo = Bytes(*lower);
+        }
+        if (upper.has_value()) {
+            hi = Bytes(*upper);
+        }
+        std::unique_ptr<InternalIterator> internal =
+            script != nullptr
+                ? std::make_unique<ScriptedIterator>(comparator_, entries, script)
+                : std::make_unique<ScriptedIterator>(comparator_, entries);
+        if (log != nullptr) {
+            internal = std::make_unique<RecordingSeekIterator>(std::move(internal), log);
+        }
+        return std::make_unique<DbIterator>(std::move(internal), BytewiseComparator(), 20,
+                                            ReadSampling{}, std::move(lo), std::move(hi),
+                                            fixed4.get());
+    };
+
+    // 1. In-domain Seek dispatches SeekPrefix, honors MVCC snapshots/tombstones, stops at
+    //    prefix boundary forward and backward, supports direction flip, and falls back to
+    //    total-order Seek for out-of-domain targets and SeekToFirst/SeekToLast.
+    {
+        const auto log = std::make_shared<SeekLog>();
+        const auto it = make_prefix_it(std::nullopt, std::nullopt, nullptr, log);
+        EXPECT_EQ(After(it->Seek(AsBytes("p002_a")), *it), "p002_a=2a");
+        EXPECT_EQ(log->calls, (std::vector<std::string>{"SeekPrefix:p002"}));
+        EXPECT_EQ(After(it->Next(), *it), "p002_b=2b");
+        EXPECT_EQ(After(it->Next(), *it), "p002_d=2d");
+        EXPECT_EQ(After(it->Next(), *it), "<end>");
+
+        // Seek -> Next -> Prev -> Prev stops at prefix start; Prev -> Next stays within prefix.
+        EXPECT_EQ(After(it->Seek(AsBytes("p002_a")), *it), "p002_a=2a");
+        EXPECT_EQ(After(it->Next(), *it), "p002_b=2b");
+        EXPECT_EQ(After(it->Prev(), *it), "p002_a=2a");
+        EXPECT_EQ(After(it->Next(), *it), "p002_b=2b");
+        EXPECT_EQ(After(it->Prev(), *it), "p002_a=2a");
+        EXPECT_EQ(After(it->Prev(), *it), "<end>");
+
+        // Prefix immediately followed by an out-of-domain key ("z").
+        EXPECT_EQ(After(it->Seek(AsBytes("p003_a")), *it), "p003_a=3a");
+        EXPECT_EQ(After(it->Next(), *it), "<end>");
+
+        // Out-of-domain Seek dispatches total-order Seek (not SeekPrefix).
+        log->calls.clear();
+        EXPECT_EQ(After(it->Seek(AsBytes("a")), *it), "a=short_a");
+        EXPECT_EQ(log->calls, (std::vector<std::string>{"Seek"}));
+        EXPECT_EQ(After(it->Next(), *it), "p001_a=1a");
+
+        // SeekToFirst / SeekToLast clear prefix mode.
+        EXPECT_EQ(After(it->Seek(AsBytes("p002_a")), *it), "p002_a=2a");
+        EXPECT_EQ(After(it->SeekToFirst(), *it), "a=short_a");
+        EXPECT_EQ(After(it->Next(), *it), "p001_a=1a");
+        EXPECT_EQ(After(it->Seek(AsBytes("p002_a")), *it), "p002_a=2a");
+        EXPECT_EQ(After(it->SeekToLast(), *it), "z=short_z");
+        EXPECT_EQ(After(it->Prev(), *it), "p003_a=3a");
+    }
+
+    // 2. Interaction with iterate_lower_bound & iterate_upper_bound:
+    //    - SeekToFirst with lower_bound uses total-order Seek and scans across prefixes.
+    //    - Seek below lower_bound with same prefix clamps and dispatches SeekPrefix.
+    //    - Seek below lower_bound with different prefix or out-of-domain lower_bound short-circuits
+    //      without touching the internal iterator.
+    {
+        const auto log = std::make_shared<SeekLog>();
+        const auto same_lo = make_prefix_it("p002_b", "p003_z", nullptr, log);
+        EXPECT_EQ(After(same_lo->SeekToFirst(), *same_lo), "p002_b=2b");
+        EXPECT_EQ(log->calls, (std::vector<std::string>{"Seek"}));
+        EXPECT_EQ(After(same_lo->Next(), *same_lo), "p002_d=2d");
+        EXPECT_EQ(After(same_lo->Next(), *same_lo), "p003_a=3a");
+
+        log->calls.clear();
+        EXPECT_EQ(After(same_lo->Seek(AsBytes("p002_a")), *same_lo), "p002_b=2b");
+        EXPECT_EQ(log->calls, (std::vector<std::string>{"SeekPrefix:p002"}));
+        EXPECT_EQ(After(same_lo->Next(), *same_lo), "p002_d=2d");
+        EXPECT_EQ(After(same_lo->Next(), *same_lo), "<end>");
+
+        log->calls.clear();
+        EXPECT_EQ(After(same_lo->Seek(AsBytes("p001_a")), *same_lo), "<end>");
+        EXPECT_TRUE(log->calls.empty());
+
+        const auto ood_log = std::make_shared<SeekLog>();
+        const auto ood_lo = make_prefix_it("q", std::nullopt, nullptr, ood_log);
+        EXPECT_EQ(After(ood_lo->Seek(AsBytes("p001_a")), *ood_lo), "<end>");
+        EXPECT_TRUE(ood_log->calls.empty());
+    }
+
+    // 3. Custom ReverseComparator + prefix mode honors prefix boundaries in reverse order.
+    {
+        const ReverseComparator reverse;
+        const InternalKeyComparator rev_comparator(reverse);
+        const std::vector<ScriptedEntry> rev_entries{
+            Put("p002_b", 5, "2b"),
+            Put("p002_a", 4, "2a"),
+            Put("p001_a", 3, "1a"),
+        };
+        DbIterator rev_it(std::make_unique<ScriptedIterator>(rev_comparator, rev_entries), reverse,
+                          10, ReadSampling{}, std::nullopt, std::nullopt, fixed4.get());
+        EXPECT_EQ(After(rev_it.Seek(AsBytes("p002_b")), rev_it), "p002_b=2b");
+        EXPECT_EQ(After(rev_it.Next(), rev_it), "p002_a=2a");
+        EXPECT_EQ(After(rev_it.Next(), rev_it), "<end>");
+    }
+
+    // 4. Error propagation during SeekPrefix.
+    {
+        const auto script = std::make_shared<MoveScript>();
+        script->fail_at = 1;
+        const auto it = make_prefix_it(std::nullopt, std::nullopt, script);
+        const Status moved = it->Seek(AsBytes("p002_a"));
         ASSERT_FALSE(moved.has_value());
         EXPECT_FALSE(it->valid());
     }

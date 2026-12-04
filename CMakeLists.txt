@@ -80,6 +80,7 @@ set(
     src/base/crc32c.cc
     src/base/error.cc
     src/base/hash.cc
+    src/base/prefix_extractor.cc
     src/base/result_internal.cc
     src/cache/sharded_lru_cache_core.cc
     src/diagnostics/dump_command.cc
