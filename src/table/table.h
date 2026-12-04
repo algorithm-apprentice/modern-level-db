@@ -111,6 +111,12 @@ public:
     [[nodiscard]] Result<bool> PrefixMayMatch(const ByteView& prefix,
                                               const TableReadOptions& options = {}) const;
 
+    // Estimates the byte offset within this table where `key` (ordered under the
+    // table's block comparator) would appear. Returns blocks_end_ for keys past
+    // the last indexed data block.
+    [[nodiscard]] Result<std::uint64_t> ApproximateOffsetOf(
+        const ByteView& key, const TableReadOptions& options = {}) const;
+
 private:
     Table(std::unique_ptr<RandomAccessFile> file, std::uint64_t blocks_end,
           const InternalKeyComparator& comparator, BlockKeyFormat block_key_format,

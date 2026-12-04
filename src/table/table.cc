@@ -654,6 +654,32 @@ Result<bool> Table::PrefixMayMatch(const ByteView& prefix, const TableReadOption
     return true;
 }
 
+Result<std::uint64_t> Table::ApproximateOffsetOf(const ByteView& key,
+                                                 const TableReadOptions& options) const {
+    if (block_key_format_ == BlockKeyFormat::Internal) {
+        const Result<InternalKeyView> parsed = ParseInternalKey(key);
+        if (!parsed.has_value()) {
+            return std::unexpected(parsed.error());
+        }
+    }
+    std::optional<BlockReference> cached_index;
+    const Result<const Block*> index_block = AcquireIndex(options, cached_index);
+    if (!index_block.has_value()) {
+        return std::unexpected(index_block.error());
+    }
+    Block::Iterator index(**index_block, *block_comparator_, block_key_format_);
+    const Status sought = index.Seek(key);
+    // GCOVR_EXCL_START: validated index bytes and target make this seek infallible
+    if (!sought.has_value()) {
+        return std::unexpected(sought.error());
+    }
+    // GCOVR_EXCL_STOP
+    if (index.valid()) {
+        return IndexHandle(index.value()).offset;
+    }
+    return blocks_end_;
+}
+
 Result<Table::BlockReference> Table::ReadCachedFullFilterBlock(
     std::uint64_t key_offset, BlockHandle handle, const FullFilterMetadata& expected_meta,
     const TableReadOptions& options) const {

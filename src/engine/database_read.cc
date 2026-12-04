@@ -43,6 +43,50 @@ Result<std::uint64_t> LevelFileBytes(std::span<const Version::File> files, std::
     return total;
 }
 
+Status AddApproximateBytes(std::uint64_t& total, std::uint64_t delta) {
+    if (delta > std::numeric_limits<std::uint64_t>::max() - total) {
+        return std::unexpected(Error::Aborted("approximate size total exceeds uint64"));
+    }
+    total += delta;
+    return {};
+}
+
+Result<std::uint64_t> ApproximateOffsetInVersion(const Version& version, TableCache& table_cache,
+                                                 const InternalKeyComparator& comparator,
+                                                 const LookupKey& target) {
+    const TableReadOptions no_cache_fill{.fill_cache = false};
+    std::uint64_t result = 0;
+    for (std::uint32_t level = 0; level < NumLevels; ++level) {
+        for (const Version::File& file : version.files(level)) {
+            if (comparator.Compare(file->largest.encoded(), target.internal_key()) <= 0) {
+                if (const Status added = AddApproximateBytes(result, file->file_size);
+                    !added.has_value()) {
+                    return std::unexpected(added.error());
+                }
+            } else if (comparator.Compare(file->smallest.encoded(), target.internal_key()) > 0) {
+                if (level > 0) {
+                    break;
+                }
+            } else {
+                const Result<TableCache::Handle> table =
+                    table_cache.Find(file->number, file->file_size);
+                if (!table.has_value()) {
+                    return std::unexpected(table.error());
+                }
+                const Result<std::uint64_t> offset =
+                    (*table)->ApproximateOffsetOf(target.internal_key(), no_cache_fill);
+                if (!offset.has_value()) {
+                    return std::unexpected(offset.error());
+                }
+                if (const Status added = AddApproximateBytes(result, *offset); !added.has_value()) {
+                    return std::unexpected(added.error());
+                }
+            }
+        }
+    }
+    return result;
+}
+
 }  // namespace
 
 // GCOVR_EXCL_START: GCC emits duplicate constructor/destructor ABI clones
@@ -341,6 +385,36 @@ void DatabaseEngine::RecordReadSample(ByteView internal_key) {
 
 DatabaseEngineStats DatabaseEngine::GetStats() const noexcept {
     return stats_.Snapshot(versions_->manifest_rotations());
+}
+
+Result<std::vector<std::uint64_t>> DatabaseEngine::GetApproximateSizes(
+    std::span<const ApproximateSizeRange> ranges) {
+    std::vector<std::uint64_t> sizes(ranges.size(), 0);
+    if (ranges.empty()) {
+        return sizes;
+    }
+    SuperVersionGuard sources(*this);
+    const Version& version = *sources->version;
+    const Comparator& user_comparator = comparator_.user_comparator();
+    for (std::size_t i = 0; i < ranges.size(); ++i) {
+        if (user_comparator.Compare(ranges[i].start, ranges[i].limit) >= 0) {
+            continue;
+        }
+        const LookupKey start_key = LookupKey::CreateTrusted(ranges[i].start, MaxSequenceNumber);
+        const Result<std::uint64_t> start_offset =
+            ApproximateOffsetInVersion(version, table_cache_, comparator_, start_key);
+        if (!start_offset.has_value()) {
+            return std::unexpected(start_offset.error());
+        }
+        const LookupKey limit_key = LookupKey::CreateTrusted(ranges[i].limit, MaxSequenceNumber);
+        const Result<std::uint64_t> limit_offset =
+            ApproximateOffsetInVersion(version, table_cache_, comparator_, limit_key);
+        if (!limit_offset.has_value()) {
+            return std::unexpected(limit_offset.error());
+        }
+        sizes[i] = *limit_offset > *start_offset ? (*limit_offset - *start_offset) : 0;
+    }
+    return sizes;
 }
 
 DatabaseEngine::SnapshotRegistration* DatabaseEngine::GetSnapshot() {

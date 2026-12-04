@@ -917,5 +917,188 @@ TEST_F(DatabaseTest, RejectsEmptyPrefixExtractorNameAndSupportsPrefixScans) {
     EXPECT_EQ(file_system_.operations().size(), ops_before);
 }
 
+TEST_F(DatabaseTest, GetApproximateSizesEstimatesRangesAcrossLevelsAndPropagatesErrors) {
+    BlockCache cache(1 << 20);
+    DatabaseEngineOptions opts = options_;
+    opts.executor = nullptr;
+    opts.block_cache = &cache;
+    opts.cache_index_and_filter_blocks = true;
+    opts.max_file_size = 64 * 1024;
+    opts.table_options.compression = BlockCompression::None;
+    opts.table_options.block_size = 1024;
+    auto opened = DatabaseEngine::Open(opts, directory_ / "approx-sizes");
+    ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+    auto database = std::move(*opened);
+
+    // Empty input returns empty result immediately; memtable-only DB yields 0.
+    const auto empty_res = database->GetApproximateSizes({});
+    ASSERT_TRUE(empty_res.has_value());
+    EXPECT_TRUE(empty_res->empty());
+    ASSERT_TRUE(Put(*database, "mem_only", "val").has_value());
+    const std::array<ApproximateSizeRange, 1> mem_range{
+        {{.start = AsBytes("a"), .limit = AsBytes("z")}}};
+    const auto mem_sizes = database->GetApproximateSizes(mem_range);
+    ASSERT_TRUE(mem_sizes.has_value());
+    EXPECT_EQ((*mem_sizes)[0], 0U);
+
+    // Write >160 KiB uncompressed and compact into multiple L1/L2 SSTables (>1 file at level > 0).
+    for (int i = 0; i < 60; ++i) {
+        const std::string key = "k" + std::to_string(100 + i);
+        const std::string val(3000, static_cast<char>('a' + (i % 26)));
+        ASSERT_TRUE(Put(*database, key, val).has_value());
+    }
+    ASSERT_TRUE(database->CompactRange(std::nullopt, std::nullopt).has_value());
+
+    // Flush two overlapping memtables so the second is forced to stay in Level 0
+    // (exercising both level == 0 non-break and level > 0 break branches!).
+    for (int round = 0; round < 2; ++round) {
+        for (int i = 20; i < 30; ++i) {
+            const std::string key = "k" + std::to_string(100 + i);
+            const std::string val(200, static_cast<char>('x' + round));
+            ASSERT_TRUE(Put(*database, key, val).has_value());
+        }
+        ASSERT_TRUE(database->FlushMemTable().has_value());
+    }
+    const auto st = database->GetState();
+    ASSERT_TRUE(st.has_value());
+    ASSERT_GT(st->levels[0].file_count, 0U);
+
+    const std::array<ApproximateSizeRange, 6> ranges{{
+        {.start = AsBytes("k120"), .limit = AsBytes("k110")},  // inverted -> 0
+        {.start = AsBytes("k120"), .limit = AsBytes("k120")},  // equal -> 0
+        {.start = AsBytes("a"), .limit = AsBytes("b")},        // before all keys -> 0 (level==0 & >0)
+        {.start = AsBytes("k100"), .limit = AsBytes("k120")},  // partial range
+        {.start = AsBytes("k100"), .limit = AsBytes("k145")},  // spans multiple files
+        {.start = AsBytes("k100"), .limit = AsBytes("z999")},  // full dataset
+    }};
+    const auto sizes = database->GetApproximateSizes(ranges);
+    ASSERT_TRUE(sizes.has_value()) << sizes.error().ToString();
+    ASSERT_EQ(sizes->size(), 6U);
+    EXPECT_EQ((*sizes)[0], 0U);
+    EXPECT_EQ((*sizes)[1], 0U);
+    EXPECT_EQ((*sizes)[2], 0U);
+    EXPECT_GT((*sizes)[3], 0U);
+    EXPECT_GT((*sizes)[4], (*sizes)[3]);
+    EXPECT_GT((*sizes)[5], (*sizes)[4]);
+
+    // Subsequent estimation on already-open tables does not populate BlockCache with data blocks.
+    const std::size_t usage_after_warm = cache.total_charge();
+    const auto sizes_again = database->GetApproximateSizes(ranges);
+    ASSERT_TRUE(sizes_again.has_value());
+    EXPECT_EQ(*sizes_again, *sizes);
+    EXPECT_EQ(cache.total_charge(), usage_after_warm);
+
+    // Error propagation on missing table open and on evicted index block read failure.
+    {
+        BlockCache zero_cache(0);
+        DatabaseEngineOptions zero_opts = opts;
+        zero_opts.create_if_missing = false;
+        zero_opts.block_cache = &zero_cache;
+        ASSERT_TRUE(database->Close().has_value());
+        database.reset();
+        auto reopened = DatabaseEngine::Open(zero_opts, directory_ / "approx-sizes");
+        ASSERT_TRUE(reopened.has_value()) << reopened.error().ToString();
+        database = std::move(*reopened);
+
+        // Fail table open on start_offset lookup.
+        file_system_.SetOperationHook([](std::string_view op) -> Status {
+            if (op.starts_with("open_random_access ") && op.ends_with(".ldb")) {
+                return std::unexpected(Error::Io("table open failed"));
+            }
+            return {};
+        });
+        const std::array<ApproximateSizeRange, 1> span{
+            {{.start = AsBytes("k110"), .limit = AsBytes("k130")}}};
+        const auto open_err = database->GetApproximateSizes(span);
+        file_system_.SetOperationHook({});
+        ASSERT_FALSE(open_err.has_value());
+        EXPECT_EQ(open_err.error().code(), ErrorCode::Io);
+
+        // Warm table handles, then fail the index reload during ApproximateOffsetOf on start_offset
+        // and separately on limit_offset (where start is before all keys so start_offset opens nothing).
+        ASSERT_TRUE(database->GetApproximateSizes(span).has_value());
+        file_system_.SetOperationHook([](std::string_view op) -> Status {
+            if (op.starts_with("read ") && op.ends_with(".ldb")) {
+                return std::unexpected(Error::Io("index reload failed"));
+            }
+            return {};
+        });
+        const auto start_err = database->GetApproximateSizes(span);
+        ASSERT_FALSE(start_err.has_value());
+        EXPECT_EQ(start_err.error().code(), ErrorCode::Io);
+
+        const std::array<ApproximateSizeRange, 1> limit_span{
+            {{.start = AsBytes("a"), .limit = AsBytes("k120")}}};
+        const auto limit_err = database->GetApproximateSizes(limit_span);
+        file_system_.SetOperationHook({});
+        ASSERT_FALSE(limit_err.has_value());
+        EXPECT_EQ(limit_err.error().code(), ErrorCode::Io);
+        ASSERT_TRUE(database->Close().has_value());
+    }
+
+    // Overflow checks for both full-file size addition and in-file offset addition.
+    {
+        const std::filesystem::path ov_dir = directory_ / "approx-overflow";
+        DatabaseEngineOptions ov_opts = opts;
+        ov_opts.create_if_missing = true;
+        auto ov_db = DatabaseEngine::Open(ov_opts, ov_dir);
+        ASSERT_TRUE(ov_db.has_value());
+        for (int i = 0; i < 10; ++i) {
+            ASSERT_TRUE(Put(**ov_db, "m" + std::to_string(10 + i), std::string(300, 'v')).has_value());
+        }
+        ASSERT_TRUE((*ov_db)->FlushMemTable().has_value());
+        ASSERT_TRUE((*ov_db)->Close().has_value());
+        ov_db->reset();
+
+        const InternalKeyComparator icmp(BytewiseComparator());
+        auto vs = VersionSet::Recover(file_system_, ov_dir, icmp);
+        ASSERT_TRUE(vs.has_value());
+        VersionEdit edit;
+        for (const std::string_view key : {"a", "b"}) {
+            const std::uint64_t num = (*vs)->NewFileNumber();
+            FileMetadata fm{.number = num,
+                            .file_size = std::numeric_limits<std::uint64_t>::max(),
+                            .smallest = InternalKey::Create(AsBytes(key), 1, ValueKind::Value).value(),
+                            .largest = InternalKey::Create(AsBytes(key), 1, ValueKind::Value).value()};
+            ASSERT_TRUE(edit.AddFile(0, std::move(fm)).has_value());
+            file_system_.Write(TableFileName(ov_dir, num), {});
+        }
+        ASSERT_TRUE((*vs)->LogAndApply(std::move(edit)).has_value());
+        vs->reset();
+
+        ov_opts.create_if_missing = false;
+        auto reopened = DatabaseEngine::Open(ov_opts, ov_dir);
+        ASSERT_TRUE(reopened.has_value()) << reopened.error().ToString();
+        // Overflow adding two full-file sizes ("a" and "b" are both <= "c").
+        const std::array<ApproximateSizeRange, 1> full_ov{
+            {{.start = AsBytes("0"), .limit = AsBytes("c")}}};
+        const auto full_err = (*reopened)->GetApproximateSizes(full_ov);
+        ASSERT_FALSE(full_err.has_value());
+        EXPECT_EQ(full_err.error().code(), ErrorCode::Aborted);
+
+        // Overflow adding a real table's mid-file offset onto a UINT64_MAX preceding file.
+        // Delete "b" so only "a" (UINT64_MAX) precedes the real table "m10..m19".
+        ASSERT_TRUE((*reopened)->Close().has_value());
+        reopened->reset();
+        auto vs2 = VersionSet::Recover(file_system_, ov_dir, icmp);
+        ASSERT_TRUE(vs2.has_value());
+        VersionEdit del;
+        for (const Version::File& f : (*vs2)->current()->files(0)) {
+            if (AsStringView(f->smallest.user_key()) == "b") {
+                ASSERT_TRUE(del.RemoveFile(0, f->number).has_value());
+            }
+        }
+        ASSERT_TRUE((*vs2)->LogAndApply(std::move(del)).has_value());
+        vs2->reset();
+        reopened = DatabaseEngine::Open(ov_opts, ov_dir);
+        ASSERT_TRUE(reopened.has_value());
+        const std::array<ApproximateSizeRange, 1> off_ov{
+            {{.start = AsBytes("0"), .limit = AsBytes("m15")}}};
+        const auto off_err = (*reopened)->GetApproximateSizes(off_ov);
+        ASSERT_FALSE(off_err.has_value());
+        EXPECT_EQ(off_err.error().code(), ErrorCode::Aborted);
+    }
+}
+
 }  // namespace database_test
 }  // namespace modern_leveldb

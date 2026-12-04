@@ -1294,5 +1294,111 @@ TEST(PublicDatabaseTest, SupportsDynamicLevelBytesAndClockDrivenBackgroundRateLi
     ASSERT_TRUE(database.Close().has_value());
 }
 
+TEST(PublicDatabaseTest, SupportsApproximateSizesDestroyDatabaseAndRepairDatabase) {
+    TemporaryDatabaseDirectory directory;
+    const std::filesystem::path db_dir = directory.path();
+
+    // 1. Open, write multi-block data, flush, and verify GetApproximateSizes.
+    Options options = CreatingOptions();
+    options.compression = Compression::None;
+    options.block_size = 1024;
+    auto opened = Database::Open(options, db_dir);
+    ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+    Database database = std::move(*opened);
+
+    for (int i = 0; i < 30; ++i) {
+        const std::string key = "k" + std::to_string(100 + i);
+        ASSERT_TRUE(database.Put(AsBytes(key), AsBytes(std::string(200, 'a'))).has_value());
+    }
+    ASSERT_TRUE(database.Flush().has_value());
+    ASSERT_TRUE(database.Put(AsBytes("wal_only"), AsBytes("wal_val")).has_value());
+
+    const std::array<KeyRange, 3> ranges{{
+        {.start = AsBytes("k120"), .limit = AsBytes("k110")},
+        {.start = AsBytes("k100"), .limit = AsBytes("k115")},
+        {.start = AsBytes("k100"), .limit = AsBytes("k999")},
+    }};
+    const auto sizes = database.GetApproximateSizes(ranges);
+    ASSERT_TRUE(sizes.has_value()) << sizes.error().ToString();
+    ASSERT_EQ(sizes->size(), 3U);
+    EXPECT_EQ((*sizes)[0], 0U);
+    EXPECT_GT((*sizes)[1], 0U);
+    EXPECT_GT((*sizes)[2], (*sizes)[1]);
+
+    // 2. DestroyDatabase and RepairDatabase return Busy while the database is open.
+    const Status busy_destroy = DestroyDatabase(options, db_dir);
+    ASSERT_FALSE(busy_destroy.has_value());
+    EXPECT_EQ(busy_destroy.error().code(), ErrorCode::Busy);
+    const Status busy_repair = RepairDatabase(options, db_dir);
+    ASSERT_FALSE(busy_repair.has_value());
+    EXPECT_EQ(busy_repair.error().code(), ErrorCode::Busy);
+
+    // Moved-from Database rejects GetApproximateSizes cleanly.
+    Database moved = std::move(database);
+    const auto moved_sizes = database.GetApproximateSizes(ranges);
+    ASSERT_FALSE(moved_sizes.has_value());
+    EXPECT_EQ(moved_sizes.error().code(), ErrorCode::InvalidArgument);
+    ASSERT_TRUE(moved.Close().has_value());
+
+    // 3. Invalid options are rejected by RepairDatabase before touching disk.
+    {
+        Options invalid = options;
+        invalid.block_restart_interval = 0;
+        const Status rejected = RepairDatabase(invalid, db_dir);
+        ASSERT_FALSE(rejected.has_value());
+        EXPECT_EQ(rejected.error().code(), ErrorCode::InvalidArgument);
+    }
+
+    // 4. Corrupt an older table + delete CURRENT on the native filesystem (proves
+    //    Windows handle release before lost/ archival AND overlapping recency!),
+    //    then repair and verify all flushed + WAL keys survive reopen.
+    ASSERT_TRUE(std::filesystem::remove(db_dir / "CURRENT"));
+    {
+        // Append a corrupt .ldb file to exercise native lost/ archival rename on Windows & POSIX.
+        std::ofstream corrupt(db_dir / "000999.ldb", std::ios::binary);
+        corrupt << "corrupt-sstable-bytes";
+    }
+    Options reopen_opts = OpeningOptions();
+    EXPECT_FALSE(Database::Open(reopen_opts, db_dir).has_value());
+    ASSERT_TRUE(RepairDatabase(reopen_opts, db_dir).has_value());
+
+    auto repaired = Database::Open(reopen_opts, db_dir);
+    ASSERT_TRUE(repaired.has_value()) << repaired.error().ToString();
+    const auto k100 = repaired->Get(AsBytes("k100"));
+    ASSERT_TRUE(k100.has_value() && k100->has_value());
+    EXPECT_EQ(Text(**k100), std::string(200, 'a'));
+    const auto wal_val = repaired->Get(AsBytes("wal_only"));
+    ASSERT_TRUE(wal_val.has_value() && wal_val->has_value());
+    EXPECT_EQ(Text(**wal_val), "wal_val");
+    EXPECT_TRUE(std::filesystem::exists(db_dir / "lost" / "000999.ldb"));
+    ASSERT_TRUE(repaired->Close().has_value());
+
+    // 5. DestroyDatabase removes DB files while preserving lost/, removes an empty DB dir,
+    //    and succeeds idempotently when the directory or its parent does not exist.
+    ASSERT_TRUE(DestroyDatabase(reopen_opts, db_dir).has_value());
+    EXPECT_FALSE(std::filesystem::exists(db_dir / "CURRENT"));
+    EXPECT_TRUE(std::filesystem::exists(db_dir / "lost"));
+
+    TemporaryDatabaseDirectory clean_dir;
+    auto clean_db = Database::Open(options, clean_dir.path());
+    ASSERT_TRUE(clean_db.has_value());
+    ASSERT_TRUE(clean_db->Put(AsBytes("x"), AsBytes("y")).has_value());
+    ASSERT_TRUE(clean_db->Close().has_value());
+    ASSERT_TRUE(DestroyDatabase(reopen_opts, clean_dir.path()).has_value());
+    EXPECT_FALSE(std::filesystem::exists(clean_dir.path()));
+    EXPECT_TRUE(DestroyDatabase(reopen_opts, clean_dir.path()).has_value());
+    EXPECT_TRUE(DestroyDatabase(reopen_opts, clean_dir.path() / "missing_parent" / "db").has_value());
+#if defined(_WIN32)
+    {
+        Options weak_denied;
+        weak_denied.allow_weak_namespace_durability = false;
+        const Status denied =
+            DestroyDatabase(weak_denied, clean_dir.path() / "missing_parent" / "db");
+        ASSERT_FALSE(denied.has_value());
+        EXPECT_EQ(denied.error().code(), ErrorCode::NotSupported);
+    }
+#endif
+}
+
 }  // namespace
 }  // namespace modern_leveldb

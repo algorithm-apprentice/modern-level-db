@@ -1,13 +1,18 @@
 #include "engine/database.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "api/api_internal.h"
 #include "api/multi_get.h"
+#include "engine/maintenance.h"
 #include "format/write_batch.h"
 #include "modern_leveldb/db.h"
 #include "table/bloom_filter.h"
@@ -346,6 +351,20 @@ Result<DatabaseStats> Database::GetStats() {
     return PublicStats(state->engine().GetStats());
 }
 
+Result<std::vector<std::uint64_t>> Database::GetApproximateSizes(
+    std::span<const KeyRange> ranges) {
+    detail::DatabaseState* const state = state_.get();
+    if (state == nullptr) {
+        return std::unexpected(MovedFromDatabase("GetApproximateSizes"));
+    }
+    std::vector<ApproximateSizeRange> engine_ranges;
+    engine_ranges.reserve(ranges.size());
+    for (const KeyRange& range : ranges) {
+        engine_ranges.push_back({.start = range.start, .limit = range.limit});
+    }
+    return state->engine().GetApproximateSizes(engine_ranges);
+}
+
 Status Database::Flush() {
     detail::DatabaseState* const state = state_.get();
     if (state == nullptr) {
@@ -368,6 +387,19 @@ Status Database::Close() {
         return std::unexpected(MovedFromDatabase("Close"));
     }
     return state->engine().Close();
+}
+
+Status DestroyDatabase(Options options, std::filesystem::path directory) {
+    return DestroyDatabaseEngine(options.file_system.get(), options.allow_weak_namespace_durability,
+                                 std::move(directory));
+}
+
+Status RepairDatabase(Options options, std::filesystem::path directory) {
+    Result<DatabaseEngineOptions> engine_options = PrepareEngineOptions(options);
+    if (!engine_options.has_value()) {
+        return std::unexpected(std::move(engine_options).error());
+    }
+    return RepairDatabaseEngine(std::move(*engine_options), std::move(directory));
 }
 
 }  // namespace modern_leveldb

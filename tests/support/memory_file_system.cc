@@ -243,6 +243,11 @@ Result<std::vector<std::filesystem::path>> MemoryFileSystem::ListDirectory(
             names.push_back(entry.first.filename());
         }
     }
+    for (const auto& dir : directories_) {
+        if (dir != path && dir.parent_path() == path) {
+            names.push_back(dir.filename());
+        }
+    }
     return names;
 }
 
@@ -261,11 +266,15 @@ Result<std::uint64_t> MemoryFileSystem::FileSize(const std::filesystem::path& pa
 
 Status MemoryFileSystem::CreateDir(const std::filesystem::path& path) {
     const Status recorded = Record("create_directory " + path.string());
-    if (recorded.has_value()) {
-        const std::lock_guard lock(mutex_);
-        directories_.insert(path);
+    if (!recorded.has_value()) {
+        return recorded;
     }
-    return recorded;
+    const std::lock_guard lock(mutex_);
+    if (files_.contains(path)) {
+        return std::unexpected(Error::InvalidArgument("path is not a directory: " + path.string()));
+    }
+    directories_.insert(path);
+    return {};
 }
 
 Status MemoryFileSystem::RemoveFile(const std::filesystem::path& path) {
@@ -281,8 +290,26 @@ Status MemoryFileSystem::RemoveFile(const std::filesystem::path& path) {
 }
 
 Status MemoryFileSystem::RemoveDir(const std::filesystem::path& path) {
-    static_cast<void>(Record("remove_directory " + path.string()));
-    return Unsupported("RemoveDir");
+    const Status recorded = Record("remove_directory " + path.string());
+    if (!recorded.has_value()) {
+        return recorded;
+    }
+    const std::lock_guard lock(mutex_);
+    if (!directories_.contains(path)) {
+        return std::unexpected(Error::NotFound(path.string()));
+    }
+    for (const auto& [file_path, _] : files_) {
+        if (file_path.parent_path() == path) {
+            return std::unexpected(Error::Io("directory is not empty: " + path.string()));
+        }
+    }
+    for (const auto& dir_path : directories_) {
+        if (dir_path != path && dir_path.parent_path() == path) {
+            return std::unexpected(Error::Io("directory is not empty: " + path.string()));
+        }
+    }
+    directories_.erase(path);
+    return {};
 }
 
 Status MemoryFileSystem::RenameFile(const std::filesystem::path& source,
