@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   changes:
     name: ${{ github.event_name == 'push' && 'push / changes' || 'changes' }}
@@ -52,6 +56,7 @@ jobs:
           - Release
 
     runs-on: ${{ needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true' && 'ubuntu-24.04' || matrix.os }}
+    timeout-minutes: 25
     env:
       RUN_FULL_CI: ${{ needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true' }}
 
@@ -78,11 +83,11 @@ jobs:
 
       - name: Build
         if: env.RUN_FULL_CI == 'true'
-        run: cmake --build build
+        run: cmake --build build --parallel
 
       - name: Run tests
         if: env.RUN_FULL_CI == 'true'
-        run: ctest --test-dir build --output-on-failure --no-tests=error
+        run: ctest --test-dir build --output-on-failure --no-tests=error --parallel 4
 
   crc32c-portable:
     name: ${{ github.event_name == 'push' && 'push / crc32c-portable' || 'crc32c-portable' }}
@@ -110,10 +115,10 @@ jobs:
           -DHAVE_SSE42:BOOL=OFF
       - name: Build checksum tests
         if: env.RUN_FULL_CI == 'true'
-        run: cmake --build build/crc32c-portable --target modern_leveldb_unit_tests --parallel 2
+        run: cmake --build build/crc32c-portable --target modern_leveldb_unit_tests --parallel
       - name: Check portable checksum contracts
         if: env.RUN_FULL_CI == 'true'
-        run: ctest --test-dir build/crc32c-portable -R '^Crc32cTest\.' --output-on-failure --no-tests=error
+        run: ctest --test-dir build/crc32c-portable -R '^Crc32cTest\.' --output-on-failure --no-tests=error --parallel 4
 
   coverage:
     name: ${{ github.event_name == 'push' && 'push / coverage' || 'coverage' }}
@@ -148,11 +153,11 @@ jobs:
 
       - name: Build
         if: env.RUN_FULL_CI == 'true'
-        run: cmake --build --preset coverage
+        run: cmake --build --preset coverage --parallel
 
       - name: Run tests
         if: env.RUN_FULL_CI == 'true'
-        run: ctest --preset coverage
+        run: ctest --preset coverage --parallel 4
 
       - name: Report coverage
         if: env.RUN_FULL_CI == 'true'
@@ -207,10 +212,10 @@ jobs:
         run: cmake --preset compatibility -DCMAKE_BUILD_TYPE=Release
       - name: Build extended harness
         if: env.RUN_FULL_CI == 'true'
-        run: cmake --build --preset compatibility --target modern_leveldb_extended_tests --parallel 2
+        run: cmake --build --preset compatibility --target modern_leveldb_extended_tests --parallel
       - name: Run model, differential, and crash tests
         if: env.RUN_FULL_CI == 'true'
-        run: ctest --preset compatibility
+        run: ctest --preset compatibility --parallel 4
       - uses: actions/upload-artifact@v4
         if: failure() && env.RUN_FULL_CI == 'true'
         with:
@@ -244,10 +249,10 @@ jobs:
         run: cmake --preset windows-compatibility -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
       - name: Build native extended harness
         if: env.RUN_FULL_CI == 'true'
-        run: cmake --build --preset windows-compatibility --target modern_leveldb_extended_tests --parallel 2
+        run: cmake --build --preset windows-compatibility --target modern_leveldb_extended_tests --parallel
       - name: Verify native model, cross-open, and process recovery
         if: env.RUN_FULL_CI == 'true'
-        run: ctest --preset windows-compatibility --parallel 2
+        run: ctest --preset windows-compatibility --parallel 4
       - uses: actions/upload-artifact@v4
         if: failure() && env.RUN_FULL_CI == 'true'
         with:
@@ -278,7 +283,7 @@ jobs:
         run: cmake --preset fuzz -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19
       - name: Build fuzz targets
         if: env.RUN_FULL_CI == 'true'
-        run: cmake --build --preset fuzz --parallel 2
+        run: cmake --build --preset fuzz --parallel
       - name: Run bounded fuzz campaigns
         if: env.RUN_FULL_CI == 'true'
         run: ctest --preset fuzz
@@ -315,10 +320,10 @@ jobs:
         run: cmake --preset asan -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19
       - name: Build sanitizer suite
         if: env.RUN_FULL_CI == 'true'
-        run: cmake --build --preset asan --parallel 2
+        run: cmake --build --preset asan --parallel
       - name: Run sanitizer suite
         if: env.RUN_FULL_CI == 'true'
-        run: ctest --preset asan
+        run: ctest --preset asan --parallel 4
       - uses: actions/upload-artifact@v4
         if: failure() && env.RUN_FULL_CI == 'true'
         with:
@@ -329,7 +334,7 @@ jobs:
     name: ${{ github.event_name == 'push' && 'push / tsan' || 'tsan' }}
     needs: changes
     if: ${{ !cancelled() }}
-    runs-on: ${{ needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true' && 'ubuntu-24.04' || 'macos-latest' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
       RUN_FULL_CI: ${{ needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true' }}
@@ -339,15 +344,20 @@ jobs:
         run: echo "Documentation-only change; thread-sanitizer build and tests are not required."
       - uses: actions/checkout@v4
         if: env.RUN_FULL_CI == 'true'
+      - name: Install sanitizer toolchain
+        if: env.RUN_FULL_CI == 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-19 libclang-rt-19-dev
       - name: Configure ThreadSanitizer
         if: env.RUN_FULL_CI == 'true'
-        run: cmake --preset tsan
+        run: cmake --preset tsan -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19
       - name: Build ThreadSanitizer suite
         if: env.RUN_FULL_CI == 'true'
-        run: cmake --build --preset tsan --parallel 2
+        run: cmake --build --preset tsan --parallel
       - name: Run concurrent component and model tests
         if: env.RUN_FULL_CI == 'true'
-        run: ctest --preset tsan
+        run: ctest --preset tsan --parallel 4
       - uses: actions/upload-artifact@v4
         if: failure() && env.RUN_FULL_CI == 'true'
         with:
@@ -375,7 +385,7 @@ jobs:
         run: cmake --preset benchmarks
       - name: Build benchmark
         if: env.RUN_FULL_CI == 'true'
-        run: cmake --build --preset benchmarks --parallel 2
+        run: cmake --build --preset benchmarks --parallel
       - name: Check comparative performance baseline
         if: env.RUN_FULL_CI == 'true'
         run: ctest --preset benchmarks
@@ -411,7 +421,7 @@ jobs:
         run: cmake --preset windows-benchmarks
       - name: Build baseline
         if: env.RUN_FULL_CI == 'true'
-        run: cmake --build --preset windows-benchmarks --parallel 2
+        run: cmake --build --preset windows-benchmarks --parallel
       - name: Validate samples, native policy, and run binding
         if: env.RUN_FULL_CI == 'true'
         run: ctest --preset windows-benchmarks
@@ -448,7 +458,7 @@ jobs:
         run: cmake --preset windows-profiling
       - name: Build optimized workloads, diagnostics, and owned collector
         if: env.RUN_FULL_CI == 'true'
-        run: cmake --build --preset windows-profiling --parallel 2
+        run: cmake --build --preset windows-profiling --parallel
       - name: Verify workloads, controls, calibration, epochs, symbols, and cleanup
         if: env.RUN_FULL_CI == 'true'
         run: ctest --preset windows-profiling
@@ -492,7 +502,7 @@ jobs:
           fi
       - name: Build profiling harness
         if: env.RUN_FULL_CI == 'true'
-        run: cmake --build --preset profiling --parallel 2
+        run: cmake --build --preset profiling --parallel
       - name: Run workload and report contracts
         if: env.RUN_FULL_CI == 'true'
         run: ctest --preset profiling

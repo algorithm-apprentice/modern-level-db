@@ -65,6 +65,15 @@ three operational, verification, and measurement gaps remained:
      scaling, concurrent `MultiGet`, present vs missing prefix-pruned scans,
      and mixed RW + parallel subcompactions with full read verification and
      structured JSON output, plus CTest `benchmark.multicore_smoke`.
+4. **CI execution efficiency and macOS queue de-congestion**:
+   - Add PR `concurrency` cancellation (`cancel-in-progress` on `pull_request`,
+     never on `main`), replace hardcoded `--parallel 2` builds with full-core
+     `cmake --build --parallel`, enable `ctest --parallel 4` on non-timing
+     suites (`unit`, `coverage`, `asan`, `tsan`, `compatibility`,
+     `windows-compatibility`), and run `tsan` on `ubuntu-24.04` with LLVM 19
+     `clang-19` (natively supporting 32-bit Linux ASLR entropy without
+     weakening host ASLR, refining [ADR-0041](0041-engine-hardening-gates.md)'s
+     older macOS workaround and relieving macOS runner queue starvation).
 
 ## Consequences
 
