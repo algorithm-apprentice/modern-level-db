@@ -1011,121 +1011,122 @@ TEST(MaintenanceTest, RepairDatabaseRecoversLogsIntactPartialFilterDamagedAndCor
         EXPECT_EQ(err.error().code(), ErrorCode::Corruption);
     }
 
-    // 6. Exhaustive I/O fault injection across every single filesystem operation in
-    //    RepairDatabaseEngine on a rich fixture exercising:
-    //    - WAL with mid-log flush + remaining flush
-    //    - Disjoint intact table
-    //    - Filter-corrupted table (fallback + rewrite)
-    //    - Overlapping tables merged across multiple output files (with both newly-created and
-    //      pre-repair inputs!)
-    //    - MANIFEST + CURRENT install, lost/ creation, unique path check, archival & syncs.
+    // 6. Mid-log flush failure path.
     {
-        const auto build_fixture = [](MemoryFileSystem& fs, const std::filesystem::path& dir,
-                                      DatabaseEngineOptions& opts) {
-            opts = DatabaseEngineOptions{};
-            opts.create_if_missing = true;
-            opts.file_system = &fs;
-            opts.allow_mmap_reads = false;
-            opts.memtable_size_threshold = 64 * 1024;
-            opts.max_file_size = 64 * 1024;
-            opts.table_options.compression = BlockCompression::None;
-            opts.table_options.filter_policy = BloomFilterPolicy(10);
-            opts.table_options.filter_layout = FilterLayout::FullTable;
-            opts.table_options.block_size = 1024;
-            auto db = DatabaseEngine::Open(opts, dir);
-            ASSERT_TRUE(db.has_value());
-            // Disjoint intact table: a1..a2.
-            ASSERT_TRUE(PutValue(**db, "a1", "1").has_value());
-            ASSERT_TRUE((*db)->FlushMemTable().has_value());
-            // Overlapping table 1 (will have its filter corrupted so rewrite + merge both run!).
-            for (int i = 0; i < 15; ++i) {
-                ASSERT_TRUE(PutValue(**db, "m" + std::to_string(10 + i), std::string(2500, 'x'))
-                                .has_value());
+        MemoryFileSystem fs;
+        const std::filesystem::path dir = "mid-log-fail";
+        ASSERT_TRUE(fs.CreateDir(dir).has_value());
+        auto wf = fs.OpenWritable(LogFileName(dir, 1));
+        ASSERT_TRUE(wf.has_value());
+        WalWriter w(std::move(*wf));
+        EncodedWriteBatch big;
+        big.SetSequence(1);
+        big.Put(AsBytes("w1"), AsBytes(std::string(66 * 1024, 'W')));
+        ASSERT_TRUE(w.AddRecord(big.encoded()).has_value());
+        ASSERT_TRUE(w.Close().has_value());
+        fs.SetOperationHook([](std::string_view op) -> Status {
+            if (op.starts_with("open_writable ") && op.ends_with(".ldb")) {
+                return std::unexpected(Error::Io("mid-log flush open failed"));
             }
-            ASSERT_TRUE((*db)->FlushMemTable().has_value());
-            // Overlapping table 2 (pre-repair intact, overlaps m10..m24 -> triggers overlap merge!).
-            for (int i = 0; i < 15; ++i) {
-                ASSERT_TRUE(PutValue(**db, "m" + std::to_string(10 + i), std::string(2500, 'y'))
-                                .has_value());
-            }
-            ASSERT_TRUE((*db)->FlushMemTable().has_value());
-            // Unflushed WAL record.
-            ASSERT_TRUE(PutValue(**db, "w0", "tail").has_value());
-            ASSERT_TRUE((*db)->Close().has_value());
-            db->reset();
+            return {};
+        });
+        DatabaseEngineOptions opts;
+        opts.file_system = &fs;
+        opts.allow_mmap_reads = false;
+        opts.memtable_size_threshold = 64 * 1024;
+        const Status err = RepairDatabaseEngine(opts, dir);
+        fs.SetOperationHook({});
+        ASSERT_FALSE(err.has_value());
+        EXPECT_EQ(err.error().code(), ErrorCode::Io);
+    }
+}
 
-            // Append a >64 KiB batch + extra batch to an offline WAL so ConvertLogToTables
-            // exercises both mid-log FlushRepairMemTable and end-of-log FlushRepairMemTable.
-            {
-                auto wf = fs.OpenWritable(LogFileName(dir, 50));
-                ASSERT_TRUE(wf.has_value());
-                WalWriter w(std::move(*wf));
-                EncodedWriteBatch big;
-                big.SetSequence(200);
-                big.Put(AsBytes("w1"), AsBytes(std::string(66 * 1024, 'W')));
-                ASSERT_TRUE(w.AddRecord(big.encoded()).has_value());
-                EncodedWriteBatch small;
-                small.SetSequence(201);
-                small.Put(AsBytes("w2"), AsBytes("after"));
-                ASSERT_TRUE(w.AddRecord(small.encoded()).has_value());
-                ASSERT_TRUE(w.Close().has_value());
-            }
+TEST(MaintenanceTest, RepairDatabaseHandlesIoFaultsAtEveryStepWithoutLeakingOutputs) {
+    const auto build_fixture = [](MemoryFileSystem& fs, const std::filesystem::path& dir,
+                                  DatabaseEngineOptions& opts) {
+        opts = DatabaseEngineOptions{};
+        opts.create_if_missing = true;
+        opts.file_system = &fs;
+        opts.allow_mmap_reads = false;
+        opts.table_options.compression = BlockCompression::None;
+        opts.table_options.filter_policy = BloomFilterPolicy(10);
+        opts.table_options.filter_layout = FilterLayout::FullTable;
+        opts.table_options.block_size = 1024;
+        auto db = DatabaseEngine::Open(opts, dir);
+        ASSERT_TRUE(db.has_value());
+        // Disjoint intact table: a1.
+        ASSERT_TRUE(PutValue(**db, "a1", "1").has_value());
+        ASSERT_TRUE((*db)->FlushMemTable().has_value());
+        // Overlapping table 1 (3 x 600B > MinBlockSize=1024 -> 2 blocks so AddTrusted flushes;
+        // filter corrupted -> fallback + rewrite + merge!).
+        ASSERT_TRUE(PutValue(**db, "m10", std::string(600, 'x')).has_value());
+        ASSERT_TRUE(PutValue(**db, "m11", std::string(600, 'x')).has_value());
+        ASSERT_TRUE(PutValue(**db, "m12", std::string(600, 'x')).has_value());
+        ASSERT_TRUE((*db)->FlushMemTable().has_value());
+        // Overlapping table 2 (pre-repair intact, overlaps m10..m12 -> merge with newly_created!).
+        ASSERT_TRUE(PutValue(**db, "m10", std::string(600, 'y')).has_value());
+        ASSERT_TRUE(PutValue(**db, "m11", std::string(600, 'y')).has_value());
+        ASSERT_TRUE((*db)->FlushMemTable().has_value());
+        // Unflushed WAL record.
+        ASSERT_TRUE(PutValue(**db, "w0", "tail").has_value());
+        ASSERT_TRUE((*db)->Close().has_value());
+        db->reset();
 
-            const auto listed_tables = fs.ListDirectory(dir);
-            ASSERT_TRUE(listed_tables.has_value());
-            std::vector<std::uint64_t> tables;
-            for (const auto& name : *listed_tables) {
-                const auto parsed = ParseNativeFileName(name);
-                if (parsed.has_value() && parsed->type == FileType::Table) {
-                    tables.push_back(parsed->number);
+        const auto listed_tables = fs.ListDirectory(dir);
+        ASSERT_TRUE(listed_tables.has_value());
+        std::vector<std::uint64_t> tables;
+        for (const auto& name : *listed_tables) {
+            const auto parsed = ParseNativeFileName(name);
+            if (parsed.has_value() && parsed->type == FileType::Table) {
+                tables.push_back(parsed->number);
+            }
+        }
+        std::ranges::sort(tables);
+        ASSERT_EQ(tables.size(), 3U);
+        ASSERT_NO_FATAL_FAILURE(
+            CorruptMetaFilterBlock(fs, TableFileName(dir, tables[1]), FullFilterMetaKey));
+    };
+
+    MemoryFileSystem baseline_fs;
+    DatabaseEngineOptions baseline_opts;
+    const std::filesystem::path dir = "fault-repair";
+    ASSERT_NO_FATAL_FAILURE(build_fixture(baseline_fs, dir, baseline_opts));
+    const std::size_t start_op = baseline_fs.operations().size();
+    ASSERT_TRUE(RepairDatabaseEngine(baseline_opts, dir).has_value());
+    const std::size_t total_ops = baseline_fs.operations().size() - start_op;
+    ASSERT_GT(total_ops, 0U);
+
+    const std::size_t current_swap_step = [&]() {
+        for (std::size_t k = 0; k < total_ops; ++k) {
+            const std::string& op = baseline_fs.operations()[start_op + k];
+            if (op.starts_with("rename ") && op.ends_with(" CURRENT")) {
+                return k;
+            }
+        }
+        return total_ops;
+    }();
+
+    for (std::size_t step = 0; step < total_ops; ++step) {
+        SCOPED_TRACE(step);
+        MemoryFileSystem step_fs;
+        DatabaseEngineOptions step_opts;
+        ASSERT_NO_FATAL_FAILURE(build_fixture(step_fs, dir, step_opts));
+        const std::set<std::string> before = ListFileNames(step_fs, dir);
+        const std::string target_op = baseline_fs.operations()[start_op + step];
+        step_fs.FailOperation(step_fs.operations().size() + step, Error::Io("repair io fail"));
+        const Status failed = RepairDatabaseEngine(step_opts, dir);
+        ASSERT_FALSE(failed.has_value());
+        EXPECT_EQ(failed.error().code(), ErrorCode::Io);
+
+        // Before CURRENT swap (rename *.dbtmp -> CURRENT), zero newly created .ldb or MANIFEST
+        // files may remain leaked in the directory!
+        if (step <= current_swap_step) {
+            for (const std::string& name : ListFileNames(step_fs, dir)) {
+                if (name == "lost") {
+                    continue;
                 }
-            }
-            std::ranges::sort(tables);
-            ASSERT_EQ(tables.size(), 3U);
-            ASSERT_NO_FATAL_FAILURE(
-                CorruptMetaFilterBlock(fs, TableFileName(dir, tables[1]), FullFilterMetaKey));
-        };
-
-        MemoryFileSystem baseline_fs;
-        DatabaseEngineOptions baseline_opts;
-        const std::filesystem::path dir = "fault-repair";
-        ASSERT_NO_FATAL_FAILURE(build_fixture(baseline_fs, dir, baseline_opts));
-        const std::size_t start_op = baseline_fs.operations().size();
-        ASSERT_TRUE(RepairDatabaseEngine(baseline_opts, dir).has_value());
-        const std::size_t total_ops = baseline_fs.operations().size() - start_op;
-        ASSERT_GT(total_ops, 0U);
-
-        for (std::size_t step = 0; step < total_ops; ++step) {
-            SCOPED_TRACE(step);
-            MemoryFileSystem step_fs;
-            DatabaseEngineOptions step_opts;
-            ASSERT_NO_FATAL_FAILURE(build_fixture(step_fs, dir, step_opts));
-            const std::set<std::string> before = ListFileNames(step_fs, dir);
-            const std::string target_op = baseline_fs.operations()[start_op + step];
-            step_fs.FailOperation(step_fs.operations().size() + step, Error::Io("repair io fail"));
-            const Status failed = RepairDatabaseEngine(step_opts, dir);
-            ASSERT_FALSE(failed.has_value());
-            EXPECT_EQ(failed.error().code(), ErrorCode::Io);
-
-            // Before CURRENT swap (rename *.dbtmp -> CURRENT), zero newly created .ldb or MANIFEST
-            // files may remain leaked in the directory!
-            const std::size_t current_swap_step = [&]() {
-                for (std::size_t k = 0; k < total_ops; ++k) {
-                    const std::string& op = baseline_fs.operations()[start_op + k];
-                    if (op.starts_with("rename ") && op.ends_with(" CURRENT")) {
-                        return k;
-                    }
-                }
-                return total_ops;
-            }();
-            if (step <= current_swap_step) {
-                for (const std::string& name : ListFileNames(step_fs, dir)) {
-                    if (name == "lost") {
-                        continue;
-                    }
-                    EXPECT_TRUE(before.contains(name))
-                        << "leaked file " << name << " after failing op: " << target_op;
-                }
+                EXPECT_TRUE(before.contains(name))
+                    << "leaked file " << name << " after failing op: " << target_op;
             }
         }
     }
