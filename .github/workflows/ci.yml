@@ -390,7 +390,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/genmc/install
-          key: genmc-v0.17.0-29b03a6-ubuntu-24.04-llvm18-v2
+          key: genmc-v0.17.0-29b03a6-ubuntu-24.04-llvm18-v3
       - name: Install GenMC runtime dependencies
         if: env.RUN_FULL_CI == 'true'
         run: |
@@ -408,10 +408,12 @@ jobs:
             -DCMAKE_C_COMPILER=gcc-13 \
             -DCMAKE_CXX_COMPILER=g++-13 \
             -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
-            -DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm \
+            -DCMAKE_PREFIX_PATH=/usr/lib/llvm-18 \
             -DCMAKE_INSTALL_PREFIX="$HOME/.cache/genmc/install"
           cmake --build /tmp/genmc-build --parallel
           cmake --install /tmp/genmc-build
+          # Verify GenMC actually linked LLVM 18 (not LLVM 17 if co-installed on the runner).
+          "$HOME/.cache/genmc/install/bin/genmc/genmc" --version | grep -q "LLVM 18"
           # GenMC v0.17.0's cmake --install omits extensionless C++ runtime headers
           # (atomic, cassert, cstdio, cstdlib, thread); install them explicitly so the
           # cached prefix is completely self-contained without /tmp/genmc-src.
