@@ -10,21 +10,25 @@ typed errors, testable durability boundaries, and an acyclic architecture.
 
 ## What is implemented
 
-- Ordered binary `Put`, `Get`, `Delete`, atomic `Write`/`WriteExclusive`
-  batches, and bounded one-sequence `MultiGet` with SSTable/data-block
-  coalescing.
-- Snapshots and lock-free `SuperVersion`-backed reads and bidirectional
-  iterators with optional `[iterate_lower_bound, iterate_upper_bound)` range
-  bounds and `prefix_same_as_start` prefix-pruned scans.
+- Ordered binary `Put`, `Get`, `Delete`, native half-open `DeleteRange(begin, end)`
+  (with fragmented range tombstones and compaction reclamation), atomic
+  `Write`/`WriteExclusive` batches, and lock-free, bounded one-sequence `MultiGet`
+  with SSTable/data-block coalescing.
+- Snapshots and lock-free `SuperVersion`-backed reads (with wait-free pinned
+  table lookups) and bidirectional min/max-heap merging iterators with optional
+  `[iterate_lower_bound, iterate_upper_bound)` bounds, `prefix_same_as_start`
+  prefix-pruned scans, and adaptive sequential readahead (`ReadOptions::readahead_size`).
 - LevelDB-compatible recovery, WAL/MANIFEST metadata (with 64 MiB MANIFEST
   rotation), and SSTables.
-- Legacy block-based, persisted full-table, and `PrefixBloom1` prefix Bloom
-  filters, plus None, Snappy, and Zstd block compression.
-- Mutable and bounded FIFO immutable memtable queues, grouped writes, dual
-  background Flush and Compaction channels, leveled and seek-triggered
-  compaction, optional dynamic level bytes, parallel subcompactions,
-  clock-driven background write rate limiting, and sharded LRU/CLOCK block and
-  table caches (with optional metadata-block caching).
+- Legacy block-based, persisted full-table (`FullBloom1`), 64-bit bit-sliced
+  Ribbon (`BloomFilterLayout::Ribbon` / `FullRibbon1`), and `PrefixBloom1`
+  prefix filters, plus None, Snappy, and Zstd block compression.
+- 16-shard lock-free Arena and CAS concurrent SkipList MemTable with pipelined
+  WAL + parallel multi-core write groups, bounded FIFO immutable memtable
+  queues, dual background Flush and Compaction channels, leveled and
+  seek-triggered compaction, optional dynamic level bytes, parallel
+  subcompactions, clock-driven background write rate limiting, and sharded
+  LRU/CLOCK block and table caches (with optional metadata-block caching).
 - Explicit lifecycle and maintenance operations (`Close`, `Flush`,
   `CompactRange`, `GetApproximateSizes`, `DestroyDatabase`, `RepairDatabase`),
   typed `GetState()`/`GetStats()` inspection, and offline `modern_leveldb_tool`
@@ -34,8 +38,11 @@ typed errors, testable durability boundaries, and an acyclic architecture.
   consumption.
 - Native Linux/macOS POSIX storage and an admitted Windows 10/11 desktop
   boundary for x64 MSVC on local fixed NTFS.
-- Model, compatibility, crash/process, sanitizer, fuzz, single-core and
-  multi-core benchmark, and profiling evidence.
+- Three-tier CI-gated formal verification (GenMC RC11 weak-memory checking,
+  CBMC bounded symbolic SAT proofs, and TLA+/TLC crash-recovery & lifecycle
+  model checking with C++ trace validation) alongside model, compatibility,
+  crash/process, sanitizer, fuzz, single-core/multi-core benchmark, and
+  profiling evidence.
 
 Modern LevelDB is not source- or ABI-compatible with the original LevelDB C++
 API. See the

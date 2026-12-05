@@ -76,16 +76,16 @@ Modern is not missing the basic LSM pipeline:
 
 | Capability | Pinned LevelDB | Modern LevelDB |
 |---|---|---|
-| Ordered binary keys and Put/Get/Delete | Yes | Yes |
-| Atomic Put/Delete batches | Yes | Yes, plus an explicitly exclusive batch path |
-| Ordered one-sequence batch reads | No public MultiGet | Bounded synchronous `MultiGet` with SSTable/data-block coalescing and reusable worker pool |
-| Snapshots and bidirectional iteration | Yes | Yes, with RAII child lifetimes, lock-free `SuperVersion` setup, `[lower, upper)` bounds, and `prefix_same_as_start` pruning |
-| WAL, MANIFEST, CURRENT, SSTable formats | Yes | Compatible core formats with golden/differential tests and 64 MiB MANIFEST rotation |
-| Bloom filters | Legacy block-range layout, configurable policy | Built-in Legacy, persisted full-table (`FullTable`), and `PrefixBloom1` prefix layouts; automatic full filtering for the built-in bytewise path |
+| Ordered binary keys and Put/Get/Delete | Yes | Yes, plus native half-open `DeleteRange(begin, end)` with fragmented range tombstones and compaction reclamation |
+| Atomic Put/Delete batches | Yes | Yes (`Put`, `Delete`, `DeleteRange`), plus an explicitly exclusive batch path |
+| Ordered one-sequence batch reads | No public MultiGet | Lock-free, bounded synchronous `MultiGet` with wait-free `PinnedTableCache`, SSTable/data-block coalescing, and on-demand worker pool |
+| Snapshots and bidirectional iteration | Yes | Yes, with RAII child lifetimes, lock-free `SuperVersion` setup, min/max-heap merging, adaptive sequential readahead, `[lower, upper)` bounds, and `prefix_same_as_start` pruning |
+| WAL, MANIFEST, CURRENT, SSTable formats | Yes | Compatible core formats with golden/differential tests, 64 MiB MANIFEST rotation, and optional `"modern_leveldb.range_del"` metablocks |
+| Bloom and Ribbon filters | Legacy block-range layout, configurable policy | Built-in Legacy, persisted full-table (`FullBloom1`), 64-bit bit-sliced Ribbon (`FullRibbon1`), and `PrefixBloom1` prefix layouts; automatic reader detection |
 | None/Snappy block compression | Yes | Yes |
 | Zstd block compression | Yes | Yes |
 | Leveled and seek-triggered compaction | Yes | Yes, plus dual Flush/Compaction channels, optional dynamic level bytes, parallel subcompactions, and clock-driven background rate limiting |
-| Concurrent API callers and grouped writes | Yes | Yes, with bounded FIFO immutable memtable queues (`max_write_buffer_number`) |
+| Concurrent API callers and grouped writes | Yes | Yes, with 16-shard lock-free Arena, CAS concurrent SkipList MemTable, pipelined multi-core write groups, and bounded FIFO immutable queues (`max_write_buffer_number`) |
 | Table/block caches and native mapped reads | Yes | Yes on admitted POSIX and Windows backends, with copied-read control and optional `cache_index_and_filter_blocks` |
 | Block-cache replacement | Sharded LRU | Automatic remains LRU; explicit CLOCK is available through the checked options factory |
 | Point-read table-reader reuse | Shared table-cache lookup | Same baseline, with optional bounded weak hints that default off |
