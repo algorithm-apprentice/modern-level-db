@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "format/internal_key.h"
+#include "format/range_tombstone.h"
 #include "format/wal_format.h"
 #include "format/write_batch.h"
 #include "fuzz_support.h"
@@ -18,6 +19,7 @@
 #include "table/block_format.h"
 #include "table/compression.h"
 #include "table/full_filter.h"
+#include "table/ribbon_filter.h"
 
 namespace modern_leveldb {
 namespace {
@@ -55,6 +57,58 @@ void FuzzFullFilter(ByteView input) {
     }
 }
 
+void FuzzRibbonFilter(ByteView input) {
+    auto borrowed = RibbonFilterReader::Create(BlockContents::Borrowed(input));
+    auto owned = RibbonFilterReader::Create(std::vector<std::byte>(input.begin(), input.end()));
+    Require(borrowed.has_value() == owned.has_value());
+    if (borrowed.has_value()) {
+        const auto key = input.first(std::min<std::size_t>(input.size(), 17));
+        Require(borrowed->KeyMayMatch(key) == owned->KeyMayMatch(key));
+        RibbonFilterReader moved(std::move(*borrowed));
+        Require(moved.KeyMayMatch({}) == owned->KeyMayMatch({}));
+    }
+}
+
+void FuzzRangeTombstoneFragmentation(ByteView input) {
+    const Comparator& cmp = BytewiseComparator();
+    std::vector<RangeTombstone> raw;
+    // Parse up to 32 compact 3-byte tombstones (start_byte, end_byte, seq).
+    while (input.size() >= 3 && raw.size() < 32) {
+        const std::byte s = input[0];
+        const std::byte e = input[1];
+        const SequenceNumber seq = std::to_integer<SequenceNumber>(input[2]) + 1U;
+        input = input.subspan(3);
+        raw.push_back({.start = {s}, .end = {e}, .sequence = seq});
+    }
+    const FragmentedRangeTombstoneList list(raw, cmp);
+    for (std::size_t i = 0; i < list.fragment_count(); ++i) {
+        Require(cmp.Compare(list.fragment_start(i), list.fragment_end(i)) < 0);
+        if (i > 0) {
+            Require(cmp.Compare(list.fragment_end(i - 1), list.fragment_start(i)) <= 0);
+        }
+        const auto seqs = list.fragment_sequences(i);
+        Require(!seqs.empty());
+        for (std::size_t j = 1; j < seqs.size(); ++j) {
+            Require(seqs[j - 1] > seqs[j]);
+        }
+    }
+    for (unsigned probe_byte = 0; probe_byte < 256; probe_byte += 17) {
+        const std::byte key_byte = static_cast<std::byte>(probe_byte);
+        const ByteView probe(&key_byte, 1);
+        for (const SequenceNumber snap : {SequenceNumber{1}, SequenceNumber{128}, SequenceNumber{300}}) {
+            SequenceNumber oracle = 0;
+            for (const RangeTombstone& t : raw) {
+                if (cmp.Compare(t.start, t.end) < 0 && t.sequence <= snap &&
+                    cmp.Compare(t.start, probe) <= 0 && cmp.Compare(probe, t.end) < 0 &&
+                    t.sequence > oracle) {
+                    oracle = t.sequence;
+                }
+            }
+            Require(list.MaxCoveringTombstoneSeq(probe, snap) == oracle);
+        }
+    }
+}
+
 void FuzzFormat(ByteView input) {
     // Select one representation per input. Round-trip and traversal assertions
     // test internal consistency; independent golden bytes test format conventions.
@@ -64,7 +118,13 @@ void FuzzFormat(ByteView input) {
     const unsigned command = std::to_integer<unsigned>(input[0]);
     input = input.subspan(1);
     if ((command & 0x80U) != 0U) {
-        FuzzFullFilter(input);
+        if ((command & 0x40U) == 0U) {
+            FuzzFullFilter(input);
+        } else if ((command & 0x20U) == 0U) {
+            FuzzRibbonFilter(input);
+        } else {
+            FuzzRangeTombstoneFragmentation(input);
+        }
         return;
     }
     switch (command % 8) {

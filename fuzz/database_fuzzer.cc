@@ -60,7 +60,8 @@ void FuzzDatabase(ByteView input) {
     options.table_options.compression = static_cast<BlockCompression>(config0 % 3);
     if ((config0 & 4U) != 0 || prefix_extractor != nullptr) {
         options.table_options.filter_policy = BloomFilterPolicy(10);
-        options.table_options.filter_layout = FilterLayout::FullTable;
+        options.table_options.filter_layout =
+            (config1 & 32U) != 0 ? FilterLayout::Ribbon : FilterLayout::FullTable;
     }
     options.table_options.prefix_extractor = prefix_extractor.get();
 
@@ -77,6 +78,7 @@ void FuzzDatabase(ByteView input) {
         if (at_snapshot && snapshot != nullptr) {
             read.snapshot = snapshot->sequence();
         }
+        read.readahead_size = (config1 & 64U) != 0 ? 8192U : 0U;
         const Model& expected = read.snapshot.has_value() ? frozen : model;
         auto iterator = database->NewIterator(read);
         Require(iterator->SeekToFirst().has_value());
@@ -89,6 +91,18 @@ void FuzzDatabase(ByteView input) {
             Require(iterator->Next().has_value());
         }
         Require(entry == expected.end());
+
+        // Also verify reverse scan matches exact reversed model.
+        Require(iterator->SeekToLast().has_value());
+        auto rev = expected.rbegin();
+        while (iterator->valid()) {
+            Require(rev != expected.rend());
+            Require(AsStringView(iterator->key()) == rev->first);
+            Require(AsStringView(iterator->value()) == rev->second);
+            ++rev;
+            Require(iterator->Prev().has_value());
+        }
+        Require(rev == expected.rend());
     };
 
     const auto verify_bounded_or_prefix_scan = [&](bool at_snapshot, bool prefix_mode,
@@ -147,7 +161,7 @@ void FuzzDatabase(ByteView input) {
         const std::string value(((command >> 4U) % 8) * 4096,
                                 static_cast<char>(std::to_integer<unsigned>(input[2])));
         input = input.subspan(3);
-        switch (command % 12) {
+        switch (command % 14) {
             case 0:
             case 1: {
                 EncodedWriteBatch batch;
@@ -272,6 +286,32 @@ void FuzzDatabase(ByteView input) {
                 Require(opened.has_value());
                 database = std::move(*opened);
                 verify_scan(false);
+                break;
+            }
+            case 12: {
+                // Half-open DeleteRange [lo, hi) (including inverted no-op ranges).
+                const std::string other{static_cast<char>((prefix_id + 1 + (command % 3)) % 4),
+                                        static_cast<char>((suffix_id + 2) % 4)};
+                EncodedWriteBatch batch;
+                batch.DeleteRange(AsBytes(key), AsBytes(other));
+                Require(database->Write(batch, (command & 8U) != 0).has_value());
+                if (key < other) {
+                    model.erase(model.lower_bound(key), model.lower_bound(other));
+                }
+                break;
+            }
+            case 13: {
+                // Mixed atomic WriteBatch combining DeleteRange + Put resurrection + Delete.
+                const std::string end_key{static_cast<char>((prefix_id + 2) % 4),
+                                          static_cast<char>(suffix_id)};
+                EncodedWriteBatch batch;
+                batch.DeleteRange(AsBytes(key), AsBytes(end_key));
+                batch.Put(AsBytes(key), AsBytes(value));
+                Require(database->Write(batch, true).has_value());
+                if (key < end_key) {
+                    model.erase(model.lower_bound(key), model.lower_bound(end_key));
+                }
+                model[key] = value;
                 break;
             }
         }

@@ -29,7 +29,8 @@ public:
 
     Status Open(bool create, BlockCompression compression = BlockCompression::None,
                 std::uint64_t max_manifest_file_size = DefaultMaxManifestFileSize,
-                std::size_t max_write_buffer_number = 2) {
+                std::size_t max_write_buffer_number = 2,
+                FilterLayout filter_layout = FilterLayout::BlockBased) {
         DatabaseEngineOptions options;
         options.file_system = &file_system;
         options.executor = &executor;
@@ -39,6 +40,10 @@ public:
         options.max_manifest_file_size = max_manifest_file_size;
         options.max_write_buffer_number = max_write_buffer_number;
         options.table_options.compression = compression;
+        if (filter_layout == FilterLayout::Ribbon) {
+            options.table_options.filter_policy = BloomFilterPolicy(10);
+            options.table_options.filter_layout = FilterLayout::Ribbon;
+        }
         auto opened = DatabaseEngine::Open(options, "db");
         if (!opened.has_value()) {
             return std::unexpected(opened.error());
@@ -372,6 +377,155 @@ TEST(PowerLossTest, ManifestRotationAndQueuedImmutablesPreserveAcknowledgedBatch
         }
         EXPECT_TRUE(matched)
             << "recovery across MANIFEST rotation / FIFO immutable flush lost an acknowledged batch";
+    }
+}
+
+Outcome RunDeleteRangeRibbonCrashTrace(const CrashImage& base, std::optional<std::size_t> cut) {
+    CrashDatabase run(base);
+    run.file_system.CrashAt(cut);
+    Outcome outcome;
+    const Status opened =
+        run.Open(false, BlockCompression::Snappy, DefaultMaxManifestFileSize, 4, FilterLayout::Ribbon);
+    if (opened.has_value()) {
+        // Step 0: Seed keys k0..k9 with large values to trigger Ribbon SSTable flush.
+        {
+            EncodedWriteBatch b;
+            Model next = outcome.possible.back();
+            for (int i = 0; i < 10; ++i) {
+                const std::string key = "k" + std::to_string(i);
+                const std::string val(8 * 1024, static_cast<char>('a' + i));
+                b.Put(AsBytes(key), AsBytes(val));
+                next[key] = val;
+            }
+            outcome.possible.push_back(std::move(next));
+            const Status written = run.database->Write(b, true);
+            if (!written.has_value()) {
+                if (!run.file_system.crashed()) {
+                    Check(written);
+                }
+                goto finish;
+            }
+            outcome.acknowledged = outcome.possible.size() - 1;
+            run.executor.RunAll();
+            if (run.file_system.crashed()) {
+                goto finish;
+            }
+            Check(run.database->WaitForBackgroundWork());
+        }
+
+        // Step 1: Atomic DeleteRange [k2, k8) + Put k5 resurrection (padded >64 KiB to rotate
+        // MemTable and flush into a Ribbon SSTable with `"modern_leveldb.range_del"`!).
+        {
+            const std::string res_val(66 * 1024, 'r');
+            EncodedWriteBatch b;
+            b.DeleteRange(AsBytes("k2"), AsBytes("k8"));
+            b.Put(AsBytes("k5"), AsBytes(res_val));
+            Model next = outcome.possible.back();
+            next.erase(next.lower_bound("k2"), next.lower_bound("k8"));
+            next["k5"] = res_val;
+            outcome.possible.push_back(std::move(next));
+            const Status written = run.database->Write(b, true);
+            if (!written.has_value()) {
+                if (!run.file_system.crashed()) {
+                    Check(written);
+                }
+                goto finish;
+            }
+            outcome.acknowledged = outcome.possible.size() - 1;
+            run.executor.RunAll();
+            if (run.file_system.crashed()) {
+                goto finish;
+            }
+            Check(run.database->WaitForBackgroundWork());
+        }
+
+        // Step 2: Range-tombstone-only DeleteRange [k6, k9) in WAL, followed by additional
+        // overlapping flushes to trigger L0 -> L1 compaction across Ribbon + range_del tables!
+        {
+            EncodedWriteBatch b;
+            b.DeleteRange(AsBytes("k6"), AsBytes("k9"));
+            Model next = outcome.possible.back();
+            next.erase(next.lower_bound("k6"), next.lower_bound("k9"));
+            outcome.possible.push_back(std::move(next));
+            const Status written = run.database->Write(b, true);
+            if (!written.has_value()) {
+                if (!run.file_system.crashed()) {
+                    Check(written);
+                }
+                goto finish;
+            }
+            outcome.acknowledged = outcome.possible.size() - 1;
+            // Write enough overlapping updates to rotate & trigger L0 compaction on ManualExecutor.
+            for (int round = 0; round < 3; ++round) {
+                const std::string pad(66 * 1024, static_cast<char>('x' + round));
+                EncodedWriteBatch rot;
+                rot.Put(AsBytes("k0"), AsBytes(pad));
+                Model m2 = outcome.possible.back();
+                m2["k0"] = pad;
+                outcome.possible.push_back(std::move(m2));
+                const Status rw = run.database->Write(rot, true);
+                if (!rw.has_value()) {
+                    if (!run.file_system.crashed()) {
+                        Check(rw);
+                    }
+                    goto finish;
+                }
+                outcome.acknowledged = outcome.possible.size() - 1;
+                run.executor.RunAll();
+                if (run.file_system.crashed()) {
+                    goto finish;
+                }
+                Check(run.database->WaitForBackgroundWork());
+            }
+        }
+    } else if (!run.file_system.crashed()) {
+        Check(opened);
+    }
+finish:
+    run.Close();
+    outcome.image = run.file_system.DurableImage();
+    outcome.mutations = run.file_system.mutation_count();
+    outcome.crashed = run.file_system.crashed();
+    return outcome;
+}
+
+TEST(PowerLossTest, DeleteRangeAndRibbonTablesPreserveAcknowledgedBatchesAtEveryCut) {
+    const CrashImage base = Baseline();
+    const Outcome complete = RunDeleteRangeRibbonCrashTrace(base, std::nullopt);
+    ASSERT_FALSE(complete.crashed);
+    ASSERT_EQ(complete.possible.size(), 7U);
+    ASSERT_EQ(complete.acknowledged, 6U);
+    ASSERT_GT(complete.mutations, 20U);
+
+    for (std::size_t cut = 0; cut <= complete.mutations; ++cut) {
+        SCOPED_TRACE(testing::Message() << "mutation=" << cut);
+        const Outcome stopped = RunDeleteRangeRibbonCrashTrace(base, cut);
+        EXPECT_EQ(stopped.crashed, cut < complete.mutations);
+        CrashDatabase recovered(stopped.image);
+        Check(recovered.Open(false, BlockCompression::Snappy, DefaultMaxManifestFileSize, 4,
+                             FilterLayout::Ribbon));
+        const Model actual = recovered.ReadAll();
+        bool matched = false;
+        for (std::size_t state = stopped.acknowledged; state < stopped.possible.size(); ++state) {
+            if (actual == stopped.possible[state]) {
+                matched = true;
+                // Also confirm Ribbon-filtered point Get agrees with the recovered scan!
+                std::vector<std::byte> val;
+                for (int i = 0; i < 10; ++i) {
+                    const std::string key = "k" + std::to_string(i);
+                    const auto got = recovered.database->Get(AsBytes(key), val);
+                    ASSERT_TRUE(got.has_value());
+                    const auto it = actual.find(key);
+                    EXPECT_EQ(*got, it != actual.end());
+                    if (it != actual.end()) {
+                        EXPECT_EQ(AsStringView(val), it->second);
+                    }
+                }
+                break;
+            }
+        }
+        EXPECT_TRUE(matched)
+            << "power-loss recovery across DeleteRange + Ribbon SSTable lost or resurrected data";
     }
 }
 
