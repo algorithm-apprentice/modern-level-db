@@ -370,6 +370,52 @@ jobs:
           name: tsan-failure
           path: build/tsan/Testing/Temporary/
 
+  formal-genmc:
+    name: ${{ github.event_name == 'push' && 'push / formal-genmc' || 'formal-genmc' }}
+    needs: changes
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RUN_FULL_CI: ${{ needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true' }}
+    steps:
+      - name: Acknowledge documentation-only change
+        if: env.RUN_FULL_CI == 'false'
+        run: echo "Documentation-only change; GenMC weak-memory verification is not required."
+      - uses: actions/checkout@v4
+        if: env.RUN_FULL_CI == 'true'
+      - name: Cache GenMC v0.17.0
+        id: cache-genmc
+        if: env.RUN_FULL_CI == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/genmc/install
+          key: genmc-v0.17.0-29b03a6-ubuntu-24.04-llvm18
+      - name: Install GenMC runtime dependencies
+        if: env.RUN_FULL_CI == 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-18 libllvm18
+      - name: Build GenMC v0.17.0 (on cache miss)
+        if: env.RUN_FULL_CI == 'true' && steps.cache-genmc.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            llvm-18-dev libffi-dev zlib1g-dev libzstd-dev libedit-dev
+          git clone --depth 1 --branch v0.17.0 https://github.com/MPI-SWS/genmc.git /tmp/genmc-src
+          git -C /tmp/genmc-src checkout 29b03a66402c4453fc77901ef3be90bb55707cd4
+          cmake -S /tmp/genmc-src -B /tmp/genmc-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=gcc-13 \
+            -DCMAKE_CXX_COMPILER=g++-13 \
+            -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
+            -DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm \
+            -DCMAKE_INSTALL_PREFIX="$HOME/.cache/genmc/install"
+          cmake --build /tmp/genmc-build --parallel
+          cmake --install /tmp/genmc-build
+      - name: Run GenMC weak-memory proofs and negative self-tests
+        if: env.RUN_FULL_CI == 'true'
+        run: bash formal/genmc/run.sh --self-test
+
   benchmark:
     name: ${{ github.event_name == 'push' && 'push / benchmark' || 'benchmark' }}
     needs: changes
