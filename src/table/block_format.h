@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -19,6 +20,11 @@ inline constexpr std::size_t BlockHandleMaxEncodedSize = 20;
 inline constexpr std::size_t BlockTrailerSize = 5;
 inline constexpr std::size_t FooterSize = 48;
 inline constexpr std::uint64_t TableMagicNumber = 0xdb4775248b80fb57ULL;
+// Metaindex marker indicating that footer.index is a top-level index whose
+// values are BlockHandles to leaf index partition blocks. Sorts bytewise after
+// all "filter.*" keys and before "modern_leveldb.range_del".
+inline constexpr std::string_view TwoLevelIndexMetaKey = "modern_leveldb.index_type";
+inline constexpr std::string_view TwoLevelIndexMetaValue = "two_level";
 
 // Locates a stored block in a table file. The size excludes the block trailer.
 struct BlockHandle {

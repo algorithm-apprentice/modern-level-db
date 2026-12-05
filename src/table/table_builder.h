@@ -38,6 +38,10 @@ struct TableBuilderOptions {
     // Non-owning; when set alongside filter_policy, builds a whole-table prefix
     // Bloom filter keyed by the extractor's Name().
     const PrefixExtractor* prefix_extractor = nullptr;
+    // Emits a two-level partitioned index and (for FullTable/Ribbon filter layouts)
+    // partitioned filter blocks sized to `metadata_block_size`.
+    bool partition_filters_and_index = false;
+    std::size_t metadata_block_size = 4 * 1024;
 };
 
 // Writes one SSTable of internal keys, which must strictly increase under the
@@ -90,11 +94,13 @@ private:
     bool Record(Status status);
     [[nodiscard]] Status FirstError() const;
     [[nodiscard]] Status AddValid(ByteView internal_key, ByteView value);
-    [[nodiscard]] bool AddFilterKey(ByteView internal_key);
+    [[nodiscard]] bool AddFilterKey(ByteView internal_key, bool same_user_key);
     void FinishPendingIndexEntry(ByteView next_key);
     void AppendDataEntry(ByteView internal_key, ByteView value);
     [[nodiscard]] bool FlushDataBlockIfNeeded();
     void AddPendingIndexEntry();
+    void FlushIndexPartition();
+    void FlushFilterPartition();
     void WriteDataBlock();
     void WriteBlock(ByteView contents, BlockHandle& handle);
     void WriteRawBlock(ByteView contents, BlockCompression type, BlockHandle& handle);
@@ -114,6 +120,16 @@ private:
     int zstd_compression_level_;
     BlockBuilder data_block_;
     BlockBuilder index_block_;
+    BlockBuilder top_index_block_;
+    BlockBuilder filter_index_block_;
+    bool partition_filters_and_index_ = false;
+    bool partitioned_filter_ = false;
+    std::size_t metadata_block_size_ = 4 * 1024;
+    std::optional<BloomFilterPolicy> filter_policy_;
+    std::size_t partition_filter_keys_ = 0;
+    std::size_t partition_filter_key_limit_ = 0;
+    std::vector<std::byte> last_index_key_;
+    std::vector<std::byte> last_filter_user_key_;
     std::optional<FilterBlockBuilder> filter_block_;
     std::optional<FullFilterBuilder> full_filter_;
     std::optional<RibbonFilterBuilder> ribbon_filter_;

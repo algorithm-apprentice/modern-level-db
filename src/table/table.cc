@@ -241,10 +241,90 @@ struct TableFilters {
     std::optional<FilterBlockReader> legacy;
     std::optional<FullFilterReader> full;
     std::optional<RibbonFilterReader> ribbon;
+    std::optional<Block> partitioned_index;
+    bool partitioned_is_ribbon = false;
     std::optional<BlockHandle> handle;
     std::optional<FullFilterReader> prefix;
     std::optional<BlockHandle> prefix_handle;
 };
+
+Status ValidatePartitionedFilterIndex(const Block& filter_index, std::uint64_t blocks_end,
+                                      bool is_ribbon) {
+    std::uint64_t next_offset = 0;
+    const Block::EntryVisitor visitor =
+        [&](ByteView,                            // GCOVR_EXCL_LINE: GCC 13 misses lambda invocation
+            ByteView encoded_value) -> Status {  // GCOVR_EXCL_LINE: GCC 13 misses invocation
+        ByteView value = encoded_value;
+        const Result<BlockHandle> handle = ConsumeBlockHandle(value);
+        if (!handle.has_value() || !value.empty() || !InBlockRegion(*handle, blocks_end)) {
+            return std::unexpected(
+                Error::Corruption("partitioned filter index value is not a block handle"));
+        }
+        if (handle->offset < next_offset) {
+            return std::unexpected(Error::Corruption("partitioned filter blocks overlap"));
+        }
+        const bool valid_size =
+            is_ribbon ? IsRibbonFilterBlockSize(handle->size) : IsFullFilterBlockSize(handle->size);
+        if (!valid_size) {
+            return std::unexpected(Error::Corruption("partitioned filter block size is invalid"));
+        }
+        next_offset = handle->offset + handle->size + BlockTrailerSize;
+        return {};
+    };
+    return filter_index.ValidateEntries(visitor);
+}
+
+Result<Block> ReadValidatedPartitionedFilterIndex(const RandomAccessFile& file,
+                                                  std::uint64_t blocks_end, BlockHandle handle,
+                                                  bool is_ribbon) {
+    Result<Block> index = ReadBlock(file, blocks_end, handle);
+    if (!index.has_value()) {
+        return index;
+    }
+    const Status valid = ValidatePartitionedFilterIndex(*index, blocks_end, is_ribbon);
+    if (!valid.has_value()) {
+        return std::unexpected(valid.error());
+    }
+    return index;
+}
+
+Status ReadNamedPartitionedFilter(const RandomAccessFile& file, std::uint64_t blocks_end,
+                                  const Block& meta, std::string_view key, bool is_ribbon,
+                                  std::optional<BlockHandle>& handle_out,
+                                  std::optional<Block>& index_out) {
+    Result<std::optional<BlockHandle>> handle = FindFilterHandle(meta, key);
+    if (!handle.has_value()) {
+        return std::unexpected(std::move(handle).error());
+    }
+    if (!handle->has_value()) {
+        return {};
+    }
+    Result<Block> index =
+        ReadValidatedPartitionedFilterIndex(file, blocks_end, **handle, is_ribbon);
+    if (!index.has_value()) {
+        return std::unexpected(std::move(index).error());
+    }
+    handle_out = **handle;
+    index_out.emplace(std::move(*index));
+    return {};
+}
+
+Result<bool> ReadTwoLevelIndexFlag(const Block& meta) {
+    Block::Iterator entry(meta, BytewiseComparator());
+    const Status sought = entry.Seek(AsBytes(TwoLevelIndexMetaKey));
+    // GCOVR_EXCL_START: full physical validation makes metaindex seek infallible
+    if (!sought.has_value()) {
+        return std::unexpected(sought.error());
+    }
+    // GCOVR_EXCL_STOP
+    if (!entry.valid() || AsStringView(entry.key()) != TwoLevelIndexMetaKey) {
+        return false;
+    }
+    if (AsStringView(entry.value()) != TwoLevelIndexMetaValue) {
+        return std::unexpected(Error::Corruption("table index type is invalid"));
+    }
+    return true;
+}
 
 Status ReadNamedRibbonFilter(const RandomAccessFile& file, std::uint64_t blocks_end,
                              const Block& meta, std::string_view key,
@@ -305,19 +385,38 @@ Status ReadNamedFullFilter(const RandomAccessFile& file, std::uint64_t blocks_en
 Status ReadFiltersFromMeta(const RandomAccessFile& file, std::uint64_t blocks_end,
                            const Block& meta, BloomFilterPolicy policy,
                            const PrefixExtractor* prefix_extractor, TableFilters& filters) {
-    Status ribbon = ReadNamedRibbonFilter(file, blocks_end, meta, FullRibbonMetaKey, filters.handle,
-                                          filters.ribbon);
-    if (!ribbon.has_value()) {
-        return std::unexpected(std::move(ribbon).error());
+    Status part_ribbon =
+        ReadNamedPartitionedFilter(file, blocks_end, meta, PartitionedRibbonMetaKey, true,
+                                   filters.handle, filters.partitioned_index);
+    if (!part_ribbon.has_value()) {
+        return std::unexpected(std::move(part_ribbon).error());
     }
-    if (!filters.ribbon.has_value()) {
+    if (filters.partitioned_index.has_value()) {
+        filters.partitioned_is_ribbon = true;
+    } else {
+        Status part_full =
+            ReadNamedPartitionedFilter(file, blocks_end, meta, PartitionedFullFilterMetaKey, false,
+                                       filters.handle, filters.partitioned_index);
+        if (!part_full.has_value()) {
+            return std::unexpected(std::move(part_full).error());
+        }
+    }
+    if (!filters.partitioned_index.has_value()) {
+        Status ribbon = ReadNamedRibbonFilter(file, blocks_end, meta, FullRibbonMetaKey,
+                                              filters.handle, filters.ribbon);
+        if (!ribbon.has_value()) {
+            return std::unexpected(std::move(ribbon).error());
+        }
+    }
+    if (!filters.partitioned_index.has_value() && !filters.ribbon.has_value()) {
         Status full = ReadNamedFullFilter(file, blocks_end, meta, FullFilterMetaKey, filters.handle,
                                           filters.full);
         if (!full.has_value()) {
             return std::unexpected(std::move(full).error());
         }
     }
-    if (!filters.ribbon.has_value() && !filters.full.has_value()) {
+    if (!filters.partitioned_index.has_value() && !filters.ribbon.has_value() &&
+        !filters.full.has_value()) {
         Result<std::optional<BlockHandle>> handle =
             FindFilterHandle(meta, FilterMetaindexKey(policy));
         if (!handle.has_value()) {
@@ -419,11 +518,18 @@ Result<std::unique_ptr<Table>> Table::Open(std::unique_ptr<RandomAccessFile> fil
 
     TableFilters filters;
     std::shared_ptr<const FragmentedRangeTombstoneList> range_tombstones;
-    if (options.filter_policy.has_value() || options.load_range_deletions) {
+    bool two_level_index = false;
+    if (options.filter_policy.has_value() || options.load_range_deletions ||
+        options.load_partitioned_index) {
         Result<Block> meta = ReadValidatedMetaindex(*file, blocks_end, footer->metaindex);
         if (!meta.has_value()) {
             return std::unexpected(std::move(meta).error());
         }
+        Result<bool> two_level = ReadTwoLevelIndexFlag(*meta);
+        if (!two_level.has_value()) {
+            return std::unexpected(two_level.error());
+        }
+        two_level_index = *two_level;
         if (options.filter_policy.has_value()) {
             const Status loaded = ReadFiltersFromMeta(*file, blocks_end, *meta,
                                                       *options.filter_policy,
@@ -461,10 +567,20 @@ Result<std::unique_ptr<Table>> Table::Open(std::unique_ptr<RandomAccessFile> fil
     std::optional<FilterBlockMetadata> cached_filter_meta;
     std::optional<FullFilterMetadata> cached_full_filter_meta;
     std::optional<RibbonFilterMetadata> cached_ribbon_filter_meta;
+    bool has_cached_partitioned_filter_index = false;
     std::optional<BlockHandle> cached_prefix_filter_handle;
     std::optional<FullFilterMetadata> cached_prefix_filter_meta;
     if (cache_meta) {
-        if (filters.ribbon.has_value() && filters.ribbon->cacheable()) {
+        if (filters.partitioned_index.has_value() && filters.partitioned_index->cacheable()) {
+            cached_filter_handle = filters.handle;
+            has_cached_partitioned_filter_index = true;
+            const std::size_t charge = filters.partitioned_index->size();
+            auto owned = std::make_unique<const Block>(std::move(*filters.partitioned_index));
+            const auto key = BlockCacheKey(meta_cache_id, FilterCacheKeyOffset);
+            static_cast<void>(TakeTrusted(options.block_cache->InsertFixed(
+                BlockCache::FixedKey(key), std::move(owned), charge)));
+            filters.partitioned_index.reset();
+        } else if (filters.ribbon.has_value() && filters.ribbon->cacheable()) {
             cached_filter_handle = filters.handle;
             cached_ribbon_filter_meta = filters.ribbon->metadata();
             Block raw = Block::CreateRaw(std::move(*filters.ribbon).ReleaseContents());
@@ -510,12 +626,14 @@ Result<std::unique_ptr<Table>> Table::Open(std::unique_ptr<RandomAccessFile> fil
 
     // GCOVR_EXCL_START: allocation failure propagates as an exception
     auto table = std::unique_ptr<Table>(new Table(
-        std::move(file), blocks_end, comparator, options.block_key_format, std::move(inline_index),
-        footer->index, std::move(filters.legacy), std::move(filters.full),
-        std::move(filters.ribbon), std::move(filters.prefix), cached_filter_handle,
-        cached_filter_meta, cached_full_filter_meta, cached_ribbon_filter_meta,
-        cached_prefix_filter_handle, cached_prefix_filter_meta, std::move(range_tombstones),
-        options.block_cache, cache_id, meta_cache_id));
+        std::move(file), blocks_end, comparator, options.block_key_format, two_level_index,
+        std::move(inline_index), footer->index, std::move(filters.legacy), std::move(filters.full),
+        std::move(filters.ribbon), std::move(filters.partitioned_index),
+        filters.partitioned_is_ribbon, has_cached_partitioned_filter_index,
+        std::move(filters.prefix), cached_filter_handle, cached_filter_meta,
+        cached_full_filter_meta, cached_ribbon_filter_meta, cached_prefix_filter_handle,
+        cached_prefix_filter_meta, std::move(range_tombstones), options.block_cache, cache_id,
+        meta_cache_id));
     // GCOVR_EXCL_STOP
     return table;
 }
@@ -523,9 +641,11 @@ Result<std::unique_ptr<Table>> Table::Open(std::unique_ptr<RandomAccessFile> fil
 // GCOVR_EXCL_START: GCC emits duplicate constructor ABI clones
 Table::Table(std::unique_ptr<RandomAccessFile> file, std::uint64_t blocks_end,
              const InternalKeyComparator& comparator, BlockKeyFormat block_key_format,
-             std::optional<Block> index, BlockHandle index_handle,
+             bool two_level_index, std::optional<Block> index, BlockHandle index_handle,
              std::optional<FilterBlockReader> filter, std::optional<FullFilterReader> full_filter,
              std::optional<RibbonFilterReader> ribbon_filter,
+             std::optional<Block> partitioned_filter_index, bool partitioned_filter_is_ribbon,
+             bool has_cached_partitioned_filter_index,
              std::optional<FullFilterReader> prefix_filter,
              std::optional<BlockHandle> cached_filter_handle,
              std::optional<FilterBlockMetadata> cached_filter_meta,
@@ -543,11 +663,15 @@ Table::Table(std::unique_ptr<RandomAccessFile> file, std::uint64_t blocks_end,
                             ? static_cast<const Comparator*>(comparator_)
                             : &BytewiseComparator()),
       block_key_format_(block_key_format),
+      two_level_index_(two_level_index),
       index_(std::move(index)),
       index_handle_(index_handle),
       filter_(std::move(filter)),
       full_filter_(std::move(full_filter)),
       ribbon_filter_(std::move(ribbon_filter)),
+      partitioned_filter_index_(std::move(partitioned_filter_index)),
+      partitioned_filter_is_ribbon_(partitioned_filter_is_ribbon),
+      has_cached_partitioned_filter_index_(has_cached_partitioned_filter_index),
       prefix_filter_(std::move(prefix_filter)),
       cached_filter_handle_(cached_filter_handle),
       cached_filter_meta_(cached_filter_meta),
@@ -561,6 +685,12 @@ Table::Table(std::unique_ptr<RandomAccessFile> file, std::uint64_t blocks_end,
       meta_cache_id_(meta_cache_id) {}
 // GCOVR_EXCL_STOP
 
+struct Table::PartitionedFilterCursor final {
+    std::optional<BlockReference> index_holder;
+    std::optional<BlockHandle> part_handle;
+    std::optional<BlockReference> part_block;
+};
+
 SequenceNumber Table::RangeTombstoneSeq(const LookupKey& key) const noexcept {
     if (range_tombstones_ == nullptr) {
         return 0;
@@ -570,9 +700,116 @@ SequenceNumber Table::RangeTombstoneSeq(const LookupKey& key) const noexcept {
     return range_tombstones_->MaxCoveringTombstoneSeq(key.user_key(), snapshot);
 }
 
+Result<const Block*> Table::AcquirePartitionedFilterIndex(
+    const TableReadOptions& options, std::optional<BlockReference>& holder) const {
+    if (partitioned_filter_index_.has_value()) {
+        return &*partitioned_filter_index_;
+    }
+    if (!holder.has_value()) {
+        const auto cache_key = BlockCacheKey(meta_cache_id_, FilterCacheKeyOffset);
+        if (std::optional<BlockCache::Handle> cached =
+                block_cache_->LookupFixed(BlockCache::FixedKey(cache_key));
+            cached.has_value()) {
+            holder.emplace(std::move(*cached));
+        } else {
+            Result<Block> reloaded = ReadValidatedPartitionedFilterIndex(
+                *file_, blocks_end_, *cached_filter_handle_, partitioned_filter_is_ribbon_);
+            if (!reloaded.has_value()) {
+                return std::unexpected(std::move(reloaded).error());
+            }
+            if (CanCacheBlock(block_cache_, options, *reloaded)) {
+                const std::size_t charge = reloaded->size();
+                auto owned = std::make_unique<const Block>(std::move(*reloaded));
+                holder.emplace(TakeTrusted(block_cache_->InsertFixed(
+                    BlockCache::FixedKey(cache_key), std::move(owned), charge)));
+            } else {
+                holder.emplace(std::move(*reloaded));
+            }
+        }
+    }
+    return &holder->block();
+}
+
+Result<Table::BlockReference> Table::ReadPartitionedFilterBlock(
+    BlockHandle part_handle, const TableReadOptions& options) const {
+    std::array<std::byte, 2 * sizeof(std::uint64_t)> cache_key{};
+    if (block_cache_ != nullptr) {
+        cache_key = BlockCacheKey(cache_id_, part_handle.offset);
+        if (std::optional<BlockCache::Handle> cached =
+                block_cache_->LookupFixed(BlockCache::FixedKey(cache_key));
+            cached.has_value()) {
+            return BlockReference(std::move(*cached));
+        }
+    }
+    Result<BlockContents> contents = ReadStoredBlock(*file_, blocks_end_, part_handle);
+    if (!contents.has_value()) {
+        return std::unexpected(std::move(contents).error());
+    }
+    std::optional<Block> block;
+    if (partitioned_filter_is_ribbon_) {
+        Result<RibbonFilterReader> reader = RibbonFilterReader::Create(std::move(*contents));
+        if (!reader.has_value()) {
+            return std::unexpected(std::move(reader).error());
+        }
+        block.emplace(Block::CreateRaw(std::move(*reader).ReleaseContents()));
+    } else {
+        Result<FullFilterReader> reader = FullFilterReader::Create(std::move(*contents));
+        if (!reader.has_value()) {
+            return std::unexpected(std::move(reader).error());
+        }
+        block.emplace(Block::CreateRaw(std::move(*reader).ReleaseContents()));
+    }
+    if (CanCacheBlock(block_cache_, options, *block)) {
+        const std::size_t charge = block->size();
+        auto owned = std::make_unique<const Block>(std::move(*block));
+        return BlockReference(TakeTrusted(
+            block_cache_->InsertFixed(BlockCache::FixedKey(cache_key), std::move(owned), charge)));
+    }
+    return BlockReference(std::move(*block));
+}
+
+Result<bool> Table::PartitionedFilterMayMatch(const ByteView& user_key,
+                                              const TableReadOptions& options,
+                                              PartitionedFilterCursor& cursor) const {
+    const Result<const Block*> filter_index =
+        AcquirePartitionedFilterIndex(options, cursor.index_holder);
+    if (!filter_index.has_value()) {
+        return std::unexpected(filter_index.error());
+    }
+    Block::Iterator it(**filter_index, comparator_->user_comparator(), BlockKeyFormat::Arbitrary);
+    const Status sought = it.Seek(user_key);
+    // GCOVR_EXCL_START: validated filter-partition index makes this seek infallible
+    if (!sought.has_value()) {
+        return std::unexpected(sought.error());
+    }
+    // GCOVR_EXCL_STOP
+    if (!it.valid()) {
+        return false;
+    }
+    const BlockHandle part_handle = IndexHandle(it.value());
+    if (!cursor.part_handle.has_value() || cursor.part_handle->offset != part_handle.offset) {
+        Result<BlockReference> loaded = ReadPartitionedFilterBlock(part_handle, options);
+        if (!loaded.has_value()) {
+            return std::unexpected(std::move(loaded).error());
+        }
+        cursor.part_handle = part_handle;
+        cursor.part_block.emplace(std::move(*loaded));
+    }
+    const ByteView raw = cursor.part_block->block().raw_contents();
+    if (partitioned_filter_is_ribbon_) {
+        return RibbonFilterReader::KeyMayMatch(raw, RibbonFilterReader::MetadataTrusted(raw),
+                                               user_key);
+    }
+    return FullFilterReader::KeyMayMatch(raw, FullFilterReader::MetadataTrusted(raw), user_key);
+}
+
 Result<bool> Table::WholeTableFilterMayMatch(const ByteView& user_key,
                                              const TableReadOptions& options,
-                                             std::optional<BlockReference>& cached_filter) const {
+                                             std::optional<BlockReference>& cached_filter,
+                                             PartitionedFilterCursor& partitioned_cursor) const {
+    if (has_partitioned_filter()) {
+        return PartitionedFilterMayMatch(user_key, options, partitioned_cursor);
+    }
     if (ribbon_filter_.has_value()) {
         return ribbon_filter_->KeyMayMatch(user_key);
     }
@@ -604,7 +841,9 @@ Result<TableLookupKind> Table::Get(const LookupKey& key, std::vector<std::byte>&
         tomb_seq > 0 ? TableLookupKind::Deletion : TableLookupKind::Missing;
 
     std::optional<BlockReference> cached_filter;
-    const Result<bool> may_match = WholeTableFilterMayMatch(key.user_key(), options, cached_filter);
+    PartitionedFilterCursor partitioned_cursor;
+    const Result<bool> may_match =
+        WholeTableFilterMayMatch(key.user_key(), options, cached_filter, partitioned_cursor);
     if (!may_match.has_value()) {
         return std::unexpected(may_match.error());
     }
@@ -627,7 +866,24 @@ Result<TableLookupKind> Table::Get(const LookupKey& key, std::vector<std::byte>&
     if (!index.valid()) {
         return miss_kind;
     }
-    const BlockHandle handle = IndexHandle(index.value());
+    BlockHandle handle = IndexHandle(index.value());
+    if (two_level_index_) {
+        const Result<BlockReference> leaf_block = ReadLeafIndexBlock(handle, options);
+        if (!leaf_block.has_value()) {
+            return std::unexpected(leaf_block.error());
+        }
+        Block::Iterator leaf(leaf_block->block(), *block_comparator_, block_key_format_);
+        const Status leaf_sought = leaf.Seek(key.internal_key());
+        // GCOVR_EXCL_START: validated leaf index makes this seek infallible
+        if (!leaf_sought.has_value()) {
+            return std::unexpected(leaf_sought.error());
+        }
+        // GCOVR_EXCL_STOP
+        if (!leaf.valid()) {
+            return miss_kind;
+        }
+        handle = IndexHandle(leaf.value());
+    }
     if (filter_.has_value()) {
         if (!filter_->KeyMayMatch(handle.offset, key.user_key())) {
             return miss_kind;
@@ -655,10 +911,15 @@ void Table::MultiGet(std::span<TableMultiGetItem> items, const TableReadOptions&
         return;
     }
     std::optional<BlockReference> cached_filter;
+    PartitionedFilterCursor partitioned_cursor;
     std::optional<BlockReference> cached_index;
     std::optional<Block::Iterator> index;
     bool index_positioned = false;
     bool index_past_end = false;
+    std::optional<BlockHandle> current_leaf_handle;
+    std::optional<BlockReference> current_leaf_block;
+    std::optional<Block::Iterator> leaf_index;
+    bool leaf_positioned = false;
     std::optional<BlockHandle> current_handle;
     std::optional<BlockReference> current_block;
     std::optional<Block::Iterator> data_iter;
@@ -669,7 +930,7 @@ void Table::MultiGet(std::span<TableMultiGetItem> items, const TableReadOptions&
         const TableLookupKind miss_kind =
             tomb_seq > 0 ? TableLookupKind::Deletion : TableLookupKind::Missing;
         const Result<bool> may_match =
-            WholeTableFilterMayMatch(key.user_key(), options, cached_filter);
+            WholeTableFilterMayMatch(key.user_key(), options, cached_filter, partitioned_cursor);
         if (!may_match.has_value()) {
             item.result = std::unexpected(may_match.error());
             continue;
@@ -711,7 +972,45 @@ void Table::MultiGet(std::span<TableMultiGetItem> items, const TableReadOptions&
                 continue;
             }
         }
-        const BlockHandle handle = IndexHandle(index->value());
+        BlockHandle handle = IndexHandle(index->value());
+        if (two_level_index_) {
+            if (!current_leaf_handle.has_value() || current_leaf_handle->offset != handle.offset) {
+                Result<BlockReference> leaf_block = ReadLeafIndexBlock(handle, options);
+                if (!leaf_block.has_value()) {
+                    item.result = std::unexpected(std::move(leaf_block).error());
+                    continue;
+                }
+                if (leaf_index.has_value()) {
+                    leaf_index->Detach();
+                }
+                current_leaf_handle = handle;
+                current_leaf_block.emplace(std::move(*leaf_block));
+                if (leaf_index.has_value()) {
+                    leaf_index->Reset(current_leaf_block->block());
+                } else {
+                    leaf_index.emplace(current_leaf_block->block(), *block_comparator_,
+                                       block_key_format_);
+                }
+                leaf_positioned = false;
+            }
+            if (!leaf_positioned ||
+                block_comparator_->Compare(key.internal_key(), leaf_index->key()) > 0) {
+                const Status leaf_sought = leaf_index->Seek(key.internal_key());
+                // GCOVR_EXCL_START: validated leaf index makes this seek infallible
+                if (!leaf_sought.has_value()) {
+                    leaf_positioned = false;
+                    item.result = std::unexpected(leaf_sought.error());
+                    continue;
+                }
+                // GCOVR_EXCL_STOP
+                leaf_positioned = leaf_index->valid();
+                if (!leaf_positioned) {
+                    item.result = miss_kind;
+                    continue;
+                }
+            }
+            handle = IndexHandle(leaf_index->value());
+        }
         if (filter_.has_value()) {
             if (!filter_->KeyMayMatch(handle.offset, key.user_key())) {
                 item.result = miss_kind;
@@ -808,6 +1107,34 @@ Result<Table::BlockReference> Table::ReadIndexBlock(const TableReadOptions& opti
     return BlockReference(std::move(*block));
 }
 
+Result<Table::BlockReference> Table::ReadLeafIndexBlock(BlockHandle leaf_handle,
+                                                        const TableReadOptions& options) const {
+    std::array<std::byte, 2 * sizeof(std::uint64_t)> cache_key{};
+    if (block_cache_ != nullptr) {
+        cache_key = BlockCacheKey(cache_id_, leaf_handle.offset);
+        if (std::optional<BlockCache::Handle> cached =
+                block_cache_->LookupFixed(BlockCache::FixedKey(cache_key));
+            cached.has_value()) {
+            return BlockReference(std::move(*cached));
+        }
+    }
+    Result<Block> block =
+        ReadValidatedIndex(*file_, blocks_end_, leaf_handle, block_key_format_);
+    if (!block.has_value()) {
+        return std::unexpected(std::move(block).error());
+    }
+    if (block->empty()) {
+        return std::unexpected(Error::Corruption("table leaf index block is empty"));
+    }
+    if (CanCacheBlock(block_cache_, options, *block)) {
+        const std::size_t charge = block->size();
+        auto owned = std::make_unique<const Block>(std::move(*block));
+        return BlockReference(TakeTrusted(
+            block_cache_->InsertFixed(BlockCache::FixedKey(cache_key), std::move(owned), charge)));
+    }
+    return BlockReference(std::move(*block));
+}
+
 Result<bool> Table::PrefixMayMatch(const ByteView& prefix, const TableReadOptions& options) const {
     if (prefix_filter_.has_value()) {
         return prefix_filter_->KeyMayMatch(prefix);
@@ -846,7 +1173,24 @@ Result<std::uint64_t> Table::ApproximateOffsetOf(const ByteView& key,
     }
     // GCOVR_EXCL_STOP
     if (index.valid()) {
-        return IndexHandle(index.value()).offset;
+        const BlockHandle handle = IndexHandle(index.value());
+        if (!two_level_index_) {
+            return handle.offset;
+        }
+        const Result<BlockReference> leaf_block = ReadLeafIndexBlock(handle, options);
+        if (!leaf_block.has_value()) {
+            return std::unexpected(leaf_block.error());
+        }
+        Block::Iterator leaf(leaf_block->block(), *block_comparator_, block_key_format_);
+        const Status leaf_sought = leaf.Seek(key);
+        // GCOVR_EXCL_START: validated leaf index bytes and target make this seek infallible
+        if (!leaf_sought.has_value()) {
+            return std::unexpected(leaf_sought.error());
+        }
+        // GCOVR_EXCL_STOP
+        if (leaf.valid()) {
+            return IndexHandle(leaf.value()).offset;
+        }
     }
     return blocks_end_;
 }
@@ -1069,6 +1413,11 @@ Status Table::Iterator::SeekToFirst() {
         return Fail(sought.error());
     }
     // GCOVR_EXCL_STOP
+    if (table_->two_level_index_) {
+        if (const Status leaf = LoadLeafIndex(Edge::First); !leaf.has_value()) {
+            return Fail(leaf.error());
+        }
+    }
     return EnterBlock(Edge::First);
 }
 
@@ -1083,6 +1432,11 @@ Status Table::Iterator::SeekToLast() {
         return Fail(sought.error());
     }
     // GCOVR_EXCL_STOP
+    if (table_->two_level_index_) {
+        if (const Status leaf = LoadLeafIndex(Edge::Last); !leaf.has_value()) {
+            return Fail(leaf.error());
+        }
+    }
     return EnterBlock(Edge::Last);
 }
 
@@ -1103,6 +1457,33 @@ Status Table::Iterator::Seek(const ByteView& target) {
         return Fail(index_sought.error());
     }
     // GCOVR_EXCL_STOP
+    if (table_->two_level_index_) {
+        if (const Status leaf = LoadLeafIndex(std::nullopt); !leaf.has_value()) {
+            return Fail(leaf.error());
+        }
+        if (!leaf_index_active_) {
+            DetachData();
+            return {};
+        }
+        const Status leaf_sought = leaf_index_->Seek(target);
+        // GCOVR_EXCL_START: validated leaf index bytes and target make this seek infallible
+        if (!leaf_sought.has_value()) {
+            return Fail(leaf_sought.error());
+        }
+        // GCOVR_EXCL_STOP
+        if (!leaf_index_->valid()) {
+            const Status next_top = index_->Next();
+            // GCOVR_EXCL_START: full physical index validation makes this move infallible
+            if (!next_top.has_value()) {
+                return Fail(next_top.error());
+            }
+            // GCOVR_EXCL_STOP
+            if (const Status next_leaf = LoadLeafIndex(Edge::First); !next_leaf.has_value()) {
+                return Fail(next_leaf.error());
+            }
+            return EnterBlock(Edge::First);
+        }
+    }
     const Status loaded = LoadBlock();
     if (!loaded.has_value()) {
         return Fail(loaded.error());
@@ -1119,12 +1500,9 @@ Status Table::Iterator::Seek(const ByteView& target) {
     }
     // The target follows the block's last key, and the next block starts after
     // the target.
-    const Status advanced = index_->Next();
-    // GCOVR_EXCL_START: full physical index validation makes this move infallible
-    if (!advanced.has_value()) {
+    if (const Status advanced = AdvanceIndex(); !advanced.has_value()) {
         return Fail(advanced.error());
     }
-    // GCOVR_EXCL_STOP
     return EnterBlock(Edge::First);
 }
 
@@ -1136,12 +1514,9 @@ Status Table::Iterator::Next() {
     if (data_->valid()) {
         return {};
     }
-    const Status advanced_index = index_->Next();
-    // GCOVR_EXCL_START: full physical index validation makes this move infallible
-    if (!advanced_index.has_value()) {
+    if (const Status advanced_index = AdvanceIndex(); !advanced_index.has_value()) {
         return Fail(advanced_index.error());
     }
-    // GCOVR_EXCL_STOP
     return EnterBlock(Edge::First);
 }
 
@@ -1154,12 +1529,9 @@ Status Table::Iterator::Prev() {
         return {};
     }
     readahead_.Reset();
-    const Status retreated_index = index_->Prev();
-    // GCOVR_EXCL_START: full physical index validation makes this move infallible
-    if (!retreated_index.has_value()) {
+    if (const Status retreated_index = RetreatIndex(); !retreated_index.has_value()) {
         return Fail(retreated_index.error());
     }
-    // GCOVR_EXCL_STOP
     return EnterBlock(Edge::Last);
 }
 
@@ -1172,12 +1544,123 @@ void Table::Iterator::DetachData() noexcept {
     data_active_ = false;
 }
 
-Status Table::Iterator::LoadBlock() {
+void Table::Iterator::DetachLeafIndex() noexcept {
+    DetachData();
+    if (leaf_index_.has_value()) {
+        leaf_index_->Detach();
+    }
+    leaf_index_block_.reset();
+    leaf_index_handle_ = {};
+    leaf_index_active_ = false;
+}
+
+Block::Iterator& Table::Iterator::ActiveIndex() noexcept {
+    return table_->two_level_index_ ? *leaf_index_ : *index_;
+}
+
+Status Table::Iterator::LoadLeafIndex(std::optional<Edge> edge) {
     if (!index_->valid()) {
-        DetachData();
+        DetachLeafIndex();
         return {};
     }
     const ByteView handle = index_->value();
+    const bool same_leaf = leaf_index_active_ && handle.size() == leaf_index_handle_.size() &&
+                           std::memcmp(handle.data(), leaf_index_handle_.data(), handle.size()) == 0;
+    if (!same_leaf) {
+        DetachLeafIndex();
+        Result<BlockReference> loaded = table_->ReadLeafIndexBlock(IndexHandle(handle), options_);
+        if (!loaded.has_value()) {
+            return std::unexpected(std::move(loaded).error());
+        }
+        leaf_index_block_.emplace(std::move(*loaded));
+        if (leaf_index_.has_value()) {
+            leaf_index_->Reset(leaf_index_block_->block());
+        } else {
+            leaf_index_.emplace(leaf_index_block_->block(), *table_->block_comparator_,
+                                table_->block_key_format_);
+        }
+        leaf_index_handle_ = handle;
+        leaf_index_active_ = true;
+    }
+    if (edge.has_value()) {
+        const Status positioned =
+            *edge == Edge::First ? leaf_index_->SeekToFirst() : leaf_index_->SeekToLast();
+        // GCOVR_EXCL_START: validated non-empty leaf index makes edge seek infallible
+        if (!positioned.has_value()) {
+            return std::unexpected(positioned.error());
+        }
+        // GCOVR_EXCL_STOP
+    }
+    return {};
+}
+
+Status Table::Iterator::AdvanceIndex() {
+    if (!table_->two_level_index_) {
+        const Status advanced = index_->Next();
+        // GCOVR_EXCL_START: full physical index validation makes this move infallible
+        if (!advanced.has_value()) {
+            return std::unexpected(advanced.error());
+        }
+        // GCOVR_EXCL_STOP
+        return {};
+    }
+    const Status advanced_leaf = leaf_index_->Next();
+    // GCOVR_EXCL_START: validated leaf index makes this move infallible
+    if (!advanced_leaf.has_value()) {
+        return std::unexpected(advanced_leaf.error());
+    }
+    // GCOVR_EXCL_STOP
+    if (leaf_index_->valid()) {
+        return {};
+    }
+    const Status advanced_top = index_->Next();
+    // GCOVR_EXCL_START: full physical index validation makes this move infallible
+    if (!advanced_top.has_value()) {
+        return std::unexpected(advanced_top.error());
+    }
+    // GCOVR_EXCL_STOP
+    return LoadLeafIndex(Edge::First);
+}
+
+Status Table::Iterator::RetreatIndex() {
+    if (!table_->two_level_index_) {
+        const Status retreated = index_->Prev();
+        // GCOVR_EXCL_START: full physical index validation makes this move infallible
+        if (!retreated.has_value()) {
+            return std::unexpected(retreated.error());
+        }
+        // GCOVR_EXCL_STOP
+        return {};
+    }
+    const Status retreated_leaf = leaf_index_->Prev();
+    // GCOVR_EXCL_START: validated leaf index makes this move infallible
+    if (!retreated_leaf.has_value()) {
+        return std::unexpected(retreated_leaf.error());
+    }
+    // GCOVR_EXCL_STOP
+    if (leaf_index_->valid()) {
+        return {};
+    }
+    const Status retreated_top = index_->Prev();
+    // GCOVR_EXCL_START: full physical index validation makes this move infallible
+    if (!retreated_top.has_value()) {
+        return std::unexpected(retreated_top.error());
+    }
+    // GCOVR_EXCL_STOP
+    return LoadLeafIndex(Edge::Last);
+}
+
+Status Table::Iterator::LoadBlock() {
+    if (table_->two_level_index_ && !leaf_index_active_) {
+        DetachData();
+        return {};
+    }
+    Block::Iterator& active = ActiveIndex();
+    if (!active.valid()) {
+        DetachData();
+        return {};
+    }
+    const ByteView handle = active.value();
     // Validated index handles are non-empty, so both data pointers are non-null.
     if (data_active_ && handle.size() == block_handle_.size() &&
         std::memcmp(handle.data(), block_handle_.data(), handle.size()) == 0) {
@@ -1224,7 +1707,7 @@ Status Table::Iterator::EnterBlock(Edge edge) {
 }
 
 Status Table::Iterator::Fail(Error error) {
-    DetachData();
+    DetachLeafIndex();
     return std::unexpected(std::move(error));
 }
 

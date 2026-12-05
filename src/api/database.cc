@@ -161,6 +161,8 @@ DatabaseEngineOptions EngineOptions(const Options& options, BlockCompression com
     engine.table_options.filter_policy = filter.policy;
     engine.table_options.filter_layout = filter.layout;
     engine.table_options.prefix_extractor = options.prefix_extractor.get();
+    engine.table_options.partition_filters_and_index = options.partition_filters_and_index;
+    engine.table_options.metadata_block_size = options.metadata_block_size;
     return engine;
 }
 

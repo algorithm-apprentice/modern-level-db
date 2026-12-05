@@ -15,8 +15,9 @@
 
 namespace modern_leveldb {
 
-// Sorts bytewise after FullBloom1 and before PrefixBloom1.
+// Sorts bytewise after FullBloom1 and before PartBloom1 / PartRibbon1 / PrefixBloom1.
 inline constexpr std::string_view FullRibbonMetaKey = "filter.modern_leveldb.FullRibbon1";
+inline constexpr std::string_view PartitionedRibbonMetaKey = "filter.modern_leveldb.PartRibbon1";
 
 // Size-only admission precedes any selected filter payload read or allocation.
 [[nodiscard]] bool IsRibbonFilterBlockSize(std::uint64_t size) noexcept;
@@ -72,6 +73,8 @@ public:
     [[nodiscard]] bool KeyMayMatch(ByteView user_key) const noexcept;
     [[nodiscard]] static bool KeyMayMatch(ByteView data, const RibbonFilterMetadata& metadata,
                                           ByteView user_key) noexcept;
+    // Extracts metadata from already-validated Ribbon bytes (e.g., cached leaf partition).
+    [[nodiscard]] static RibbonFilterMetadata MetadataTrusted(ByteView data) noexcept;
 
     [[nodiscard]] bool cacheable() const noexcept { return contents_.cacheable(); }
     [[nodiscard]] RibbonFilterMetadata metadata() const noexcept { return metadata_; }

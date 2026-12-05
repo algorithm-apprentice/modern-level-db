@@ -76,6 +76,8 @@ void DatabaseEngineOptions::Sanitize() noexcept {
     constexpr std::uint64_t MaxTargetFileSize = std::uint64_t{1} << 30U;
     constexpr std::size_t MinTableBlockSize = std::size_t{1} << 10U;
     constexpr std::size_t MaxTableBlockSize = std::size_t{4} << 20U;
+    constexpr std::size_t MinMetadataBlockSize = 256;
+    constexpr std::size_t MaxMetadataBlockSize = std::size_t{4} << 20U;
     constexpr std::size_t MinWriteBufferNumber = 2;
     constexpr std::size_t MaxWriteBufferNumber = 64;
     constexpr std::size_t MinSubcompactions = 1;
@@ -92,6 +94,8 @@ void DatabaseEngineOptions::Sanitize() noexcept {
     max_file_size = std::clamp(max_file_size, MinTargetFileSize, MaxTargetFileSize);
     table_options.block_size =
         std::clamp(table_options.block_size, MinTableBlockSize, MaxTableBlockSize);
+    table_options.metadata_block_size =
+        std::clamp(table_options.metadata_block_size, MinMetadataBlockSize, MaxMetadataBlockSize);
     max_write_buffer_number =
         std::clamp(max_write_buffer_number, MinWriteBufferNumber, MaxWriteBufferNumber);
     max_subcompactions = std::clamp(max_subcompactions, MinSubcompactions, MaxSubcompactions);
