@@ -912,6 +912,7 @@ TEST_F(DatabaseTest, RejectsEmptyPrefixExtractorNameAndSupportsPrefixScans) {
     // CompactRange preserves PrefixBloom1 in the compacted SSTable: after warming the
     // compacted table handle, a prefix seek for absent "p005_a" performs zero file reads.
     ASSERT_TRUE(database->CompactRange(std::nullopt, std::nullopt).has_value());
+    ASSERT_TRUE(database->WaitForBackgroundWork().has_value());
     EXPECT_EQ(Get(*database, "p001_a"), "1a");
     const std::size_t ops_before = file_system_.operations().size();
     const auto compacted_it = database->NewIterator(prefix_read);

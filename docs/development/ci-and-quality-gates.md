@@ -85,6 +85,7 @@ Full CI includes:
 | ASan/UBSan and TSan | Memory/undefined diagnostics (`asan`) and Linux `clang-19` concurrency race detection (`tsan` over unit, public-API, and model suites) |
 | Formal GenMC (`formal-genmc`) | Exhaustive C++23 RC11 weak-memory model checking (`formal/genmc/run.sh --self-test`) across all 6 lock-free concurrency protocols plus 8 negative bug-injection self-tests ([ADR-0104](../adr/0104-genmc-weak-memory-formal-verification.md)) |
 | Formal CBMC (`formal-cbmc`) | Bit-precise bounded symbolic SAT verification (`formal/cbmc/run.sh --self-test`) across 6 binary wire codecs/parsers (1,296 VCCs) plus 6 negative bug-injection self-tests ([ADR-0105](../adr/0105-cbmc-codec-bounded-symbolic-verification.md)) |
+| Formal TLA+ (`formal-tla`) | TLA+/TLC 2.19 model checking (`formal/tla/run.sh --self-test`) of two-plane POSIX crash recovery (`CrashRecovery.tla`), dual-lane engine deadlock-freedom & liveness (`EngineLifecycle.tla`), real C++ `DatabaseEngine` trace validation (`CrashRecoveryTrace.tla`), plus 5 negative fault self-tests ([ADR-0106](../adr/0106-tla-crash-recovery-and-lifecycle-verification.md)) |
 | Fuzz | Bounded codec/parser and stateful engine campaigns |
 | Ordinary benchmarks | Severe-regression gate on POSIX plus `benchmark.multicore_smoke` |
 | Windows benchmark | Copied/mapped diagnostic baseline with bound policy plus `benchmark.multicore_smoke` |

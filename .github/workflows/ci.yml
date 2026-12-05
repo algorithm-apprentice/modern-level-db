@@ -390,7 +390,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/genmc/install
-          key: genmc-v0.17.0-29b03a6-ubuntu-24.04-llvm18-v2
+          key: genmc-v0.17.0-29b03a6-ubuntu-24.04-llvm18-v3
       - name: Install GenMC runtime dependencies
         if: env.RUN_FULL_CI == 'true'
         run: |
@@ -408,10 +408,12 @@ jobs:
             -DCMAKE_C_COMPILER=gcc-13 \
             -DCMAKE_CXX_COMPILER=g++-13 \
             -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
-            -DLLVM_DIR=/usr/lib/llvm-18/lib/cmake/llvm \
+            -DCMAKE_PREFIX_PATH=/usr/lib/llvm-18 \
             -DCMAKE_INSTALL_PREFIX="$HOME/.cache/genmc/install"
           cmake --build /tmp/genmc-build --parallel
           cmake --install /tmp/genmc-build
+          # Verify GenMC actually linked LLVM 18 (not LLVM 17 if co-installed on the runner).
+          "$HOME/.cache/genmc/install/bin/genmc/genmc" --version | grep -q "LLVM 18"
           # GenMC v0.17.0's cmake --install omits extensionless C++ runtime headers
           # (atomic, cassert, cstdio, cstdlib, thread); install them explicitly so the
           # cached prefix is completely self-contained without /tmp/genmc-src.
@@ -444,6 +446,47 @@ jobs:
       - name: Run CBMC bounded symbolic codec proofs and negative self-tests
         if: env.RUN_FULL_CI == 'true'
         run: bash formal/cbmc/run.sh --self-test
+
+  formal-tla:
+    name: ${{ github.event_name == 'push' && 'push / formal-tla' || 'formal-tla' }}
+    needs: changes
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CC: gcc-13
+      CXX: g++-13
+      RUN_FULL_CI: ${{ needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true' }}
+    steps:
+      - name: Acknowledge documentation-only change
+        if: env.RUN_FULL_CI == 'false'
+        run: echo "Documentation-only change; TLA+/TLC formal verification is not required."
+      - uses: actions/checkout@v4
+        if: env.RUN_FULL_CI == 'true'
+      - name: Cache TLA+ Tools v1.7.4
+        id: cache-tla
+        if: env.RUN_FULL_CI == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/tla
+          key: tla2tools-v1.7.4-936a2620
+      - name: Ensure Java runtime and pinned TLA+ Tools v1.7.4
+        if: env.RUN_FULL_CI == 'true'
+        run: |
+          if ! command -v java >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends openjdk-21-jre-headless
+          fi
+          mkdir -p "$HOME/.cache/tla"
+          JAR="$HOME/.cache/tla/tla2tools-v1.7.4.jar"
+          if [ ! -f "$JAR" ]; then
+            curl -fsSL -o "$JAR" \
+              https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          fi
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $JAR" | sha256sum -c -
+      - name: Run TLA+/TLC proofs, real C++ engine trace validation, and negative self-tests
+        if: env.RUN_FULL_CI == 'true'
+        run: bash formal/tla/run.sh --self-test
 
   benchmark:
     name: ${{ github.event_name == 'push' && 'push / benchmark' || 'benchmark' }}
