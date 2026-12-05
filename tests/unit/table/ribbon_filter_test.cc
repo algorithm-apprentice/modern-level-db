@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -107,7 +108,9 @@ TEST(RibbonFilterTest, ZeroFalseNegativesLowFprAndMemorySavingsVsFullBloom) {
             ribbon_builder.AddKey(AsBytes(key));
             ASSERT_TRUE(full_builder.AddKey(AsBytes(key)).has_value());
         }
-        // Duplicate keys are deduplicated without inflating slot count.
+        // Adjacent duplicate keys are deduplicated in O(1); non-adjacent duplicates
+        // still solve cleanly with zero false negatives.
+        ribbon_builder.AddKey(AsBytes(MakeKey("k:", kNumKeys - 1)));
         ribbon_builder.AddKey(AsBytes(MakeKey("k:", 0)));
         ribbon_builder.AddKey(AsBytes(MakeKey("k:", 1)));
 
@@ -526,6 +529,100 @@ TEST(RibbonFilterTest, TableAndDatabaseIntegrationInlineCachedPrefixAndCorruptio
         EXPECT_TRUE(db.Get(AsBytes(MakeKey("r:", 42))).value().has_value());
         EXPECT_FALSE(db.Get(AsBytes("r:888888")).value().has_value());
         ASSERT_TRUE(db.Close().has_value());
+    }
+}
+
+namespace {
+
+std::atomic<std::size_t> RibbonDetectorCalls{0};
+
+ribbon_filter_detail::Probe CountingRibbonScalarDetector() noexcept {
+    RibbonDetectorCalls.fetch_add(1, std::memory_order_relaxed);
+    return &ribbon_filter_detail::ScalarMayMatch;
+}
+
+}  // namespace
+
+TEST(RibbonFilterTest, AdaptiveSlackTiersAndSimdProbeDispatchParity) {
+    using namespace ribbon_filter_detail;
+
+    // 1. Cover all 4 adaptive initial-slack size tiers and all 4 retry-widening tiers.
+    EXPECT_EQ(InitialSlackPercent(1'000U), 5U);
+    EXPECT_EQ(InitialSlackPercent(32'768U), 5U);
+    EXPECT_EQ(InitialSlackPercent(32'769U), 8U);
+    EXPECT_EQ(InitialSlackPercent(131'072U), 8U);
+    EXPECT_EQ(InitialSlackPercent(131'073U), 10U);
+    EXPECT_EQ(InitialSlackPercent(524'288U), 10U);
+    EXPECT_EQ(InitialSlackPercent(524'289U), 12U);
+
+    const std::uint32_t s0 = NumStartsForAttempt(50'000U, 0U);
+    const std::uint32_t s4 = NumStartsForAttempt(50'000U, 4U);
+    const std::uint32_t s8 = NumStartsForAttempt(50'000U, 8U);
+    const std::uint32_t s12 = NumStartsForAttempt(50'000U, 12U);
+    EXPECT_LT(s0, s4);
+    EXPECT_LT(s4, s8);
+    EXPECT_LT(s8, s12);
+
+    // 2. Dispatch selection & cached one-time detection.
+    EXPECT_EQ(SelectProbe(false), &ScalarMayMatch);
+    const Probe runtime = RuntimeProbe();
+    EXPECT_TRUE(runtime == &ScalarMayMatch || runtime == SelectProbe(true));
+    EXPECT_EQ(runtime, RuntimeProbe());
+
+    RibbonDetectorCalls.store(0, std::memory_order_relaxed);
+    std::atomic<Probe> cache{nullptr};
+    for (int i = 0; i < 8; ++i) {
+        EXPECT_EQ(CachedProbe(cache, &CountingRibbonScalarDetector), &ScalarMayMatch);
+    }
+    EXPECT_EQ(RibbonDetectorCalls.load(std::memory_order_relaxed), 1U);
+
+    // 3. Exhaustive bit-level parity between ScalarMayMatch and RuntimeProbe (AVX2)
+    //    across EVERY result_bits in 1..16, both hi_mask==0 and hi_mask!=0,
+    //    unaligned offsets 0..31, exact matches, and single-plane mismatches in
+    //    EVERY individual plane 0..result_bits-1.
+    const Probe scalar = SelectProbe(false);
+    for (std::uint8_t r = 1; r <= 16; ++r) {
+        const std::size_t stride = std::size_t{r} * sizeof(std::uint64_t);
+        for (std::size_t align : {0ULL, 1ULL, 7ULL, 15ULL, 24ULL, 31ULL}) {
+            std::vector<std::byte> storage(align + 2U * stride);
+            for (std::size_t i = 0; i < 2U * stride; ++i) {
+                storage[align + i] = static_cast<std::byte>((i * 73U + r * 19U + align) & 0xFFU);
+            }
+            const std::byte* const base0 = storage.data() + align;
+            const std::byte* const base1 = base0 + stride;
+
+            for (const bool with_hi : {false, true}) {
+                const std::uint64_t lo_mask = 0xD5A3'71C9'4B2E'8F01ULL;
+                const std::uint64_t hi_mask = with_hi ? 0x6E1B'C492'A0F5'387DULL : 0ULL;
+
+                // Compute ground-truth expected parity nibble-by-bit across all `r` planes.
+                std::uint16_t expected = 0;
+                for (std::uint8_t b = 0; b < r; ++b) {
+                    const std::size_t off = std::size_t{b} * sizeof(std::uint64_t);
+                    std::uint64_t bits =
+                        DecodeFixed64(std::span<const std::byte, 8>(base0 + off, 8)) & lo_mask;
+                    if (with_hi) {
+                        bits ^=
+                            DecodeFixed64(std::span<const std::byte, 8>(base1 + off, 8)) & hi_mask;
+                    }
+                    if ((std::popcount(bits) & 1) != 0) {
+                        expected = static_cast<std::uint16_t>(expected | (1U << b));
+                    }
+                }
+                ASSERT_TRUE(scalar(base0, base1, lo_mask, hi_mask, expected, r));
+                EXPECT_TRUE(runtime(base0, base1, lo_mask, hi_mask, expected, r))
+                    << "r=" << unsigned(r) << " align=" << align << " with_hi=" << with_hi;
+
+                // Flipping EVERY individual expected bit `b` MUST reject on both scalar & AVX2!
+                for (std::uint8_t b = 0; b < r; ++b) {
+                    const auto flipped = static_cast<std::uint16_t>(expected ^ (1U << b));
+                    ASSERT_FALSE(scalar(base0, base1, lo_mask, hi_mask, flipped, r));
+                    EXPECT_FALSE(runtime(base0, base1, lo_mask, hi_mask, flipped, r))
+                        << "missed bit plane b=" << unsigned(b) << " r=" << unsigned(r)
+                        << " with_hi=" << with_hi;
+                }
+            }
+        }
     }
 }
 

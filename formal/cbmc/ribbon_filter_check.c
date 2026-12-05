@@ -110,6 +110,30 @@ int main(void) {
         }
     }
 
+    /* 1b. AVX2 4-plane vector windowing & overlapping final window safety:
+     * for ALL result_bits in [4, 16], every 32-byte vector load stays strictly
+     * within [0, stride) (and combined with Proof 1 above, within [base0, base0+stride)
+     * and [base1, base1+stride) <= data_size), and the union of windows covers
+     * EVERY bit-plane 0..result_bits-1 without exception. */
+    {
+        uint8_t result_bits = nondet_uint8();
+        __CPROVER_assume(result_bits >= 4U && result_bits <= MAX_RESULT_BITS);
+        uint32_t stride = (uint32_t)result_bits * 8U;
+        uint32_t covered = 0U;
+        for (uint8_t b = 0U; b + 4U <= result_bits; b = (uint8_t)(b + 4U)) {
+            uint32_t off = (uint32_t)b * 8U;
+            assert(off + 32U <= stride);
+            covered |= (0xFU << b);
+        }
+        if ((result_bits & 3U) != 0U) {
+            uint8_t tail_b = (uint8_t)(result_bits - 4U);
+            uint32_t off = (uint32_t)tail_b * 8U;
+            assert(off + 32U <= stride);
+            covered |= (0xFU << tail_b);
+        }
+        assert(covered == ((1U << result_bits) - 1U));
+    }
+
     /* 2. Symbolic zero-false-negative soundness of elimination + back-substitution + query. */
     {
         uint8_t num_starts = nondet_uint8();
@@ -181,24 +205,26 @@ int main(void) {
                 state[b] = 0U;
             }
 
-            /* Reverse back-substitution into bit-sliced W-slot blocks. */
+            /* Reverse back-substitution directly into bit-sliced W-slot blocks
+             * (writing each block once at its block boundary s % W == 0). */
             for (unsigned idx = active_slots; idx > 0U; --idx) {
                 unsigned s = idx - 1U;
                 for (unsigned b = 0; b < result_bits; ++b) {
                     state[b] = (uint8_t)((state[b] << 1U) & W_MASK);
                 }
                 uint8_t coeff = row_coeff[s];
-                uint8_t rhs = row_rhs[s];
-                unsigned block_base = (s / W) * result_bits;
-                uint8_t bit_mask = (uint8_t)(1U << (s % W));
-                for (unsigned b = 0; b < result_bits; ++b) {
-                    if (coeff != 0U) {
+                if (coeff != 0U) {
+                    uint8_t rhs = row_rhs[s];
+                    for (unsigned b = 0; b < result_bits; ++b) {
                         unsigned parity = PopcountW((uint8_t)(coeff & state[b])) & 1U;
                         unsigned target = (rhs >> b) & 1U;
-                        if ((parity ^ target) != 0U) {
-                            state[b] |= 1U;
-                            words[block_base + b] |= bit_mask;
-                        }
+                        state[b] |= (uint8_t)(parity ^ target);
+                    }
+                }
+                if ((s % W) == 0U) {
+                    unsigned block_base = (s / W) * result_bits;
+                    for (unsigned b = 0; b < result_bits; ++b) {
+                        words[block_base + b] = state[b];
                     }
                 }
             }

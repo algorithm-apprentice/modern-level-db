@@ -41,9 +41,11 @@ bool HardwareHasAvx2() noexcept {
 #endif
 }
 
-Probe DetectRuntimeProbe() noexcept { return SelectProbe(HardwareHasAvx2()); }
+Probe DetectRuntimeProbe() noexcept { return SelectProbe(RuntimeAvx2Supported()); }
 
 }  // namespace
+
+bool RuntimeAvx2Supported() noexcept { return HardwareHasAvx2(); }
 
 bool SupportsAvx2(Avx2Features features) noexcept {
     return features.maximum_leaf >= 7 &&

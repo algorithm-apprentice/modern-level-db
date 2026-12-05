@@ -945,5 +945,186 @@ TEST(WriteQueueTest, PipelinedWritesOverlapWalWithParallelInsertAndPublishInOrde
     EXPECT_EQ(Lookup(memtable, "k4", 4), "v4");
 }
 
+TEST(WriteQueueTest, RefillsErrorSlotAcrossConsecutiveGroupFailures) {
+    // Exercises EnsureErrorSlot() refill after error_slot_in_use_ == true so
+    // consecutive multi-writer group failures each report their own Error cleanly.
+    std::mutex mutex;
+    std::condition_variable cv;
+    WriteQueue queue;
+
+    for (int round = 0; round < 2; ++round) {
+        const std::string expected_msg = round == 0 ? "first wal failure" : "second wal failure";
+        bool leader_entered = false;
+        bool release_leader = false;
+        EncodedWriteBatch b1 = Batch({{"a", "1"}});
+        EncodedWriteBatch b2 = Batch({{"b", "2"}});
+        Status s1, s2;
+
+        auto run = [&](EncodedWriteBatch& b) -> Status {
+            std::unique_lock lock(mutex);
+            return queue.Write(
+                lock, b, false,
+                [&](std::unique_lock<std::mutex>& owned, bool) -> Status {
+                    leader_entered = true;
+                    cv.notify_all();
+                    cv.wait(owned, [&] { return release_leader; });
+                    return {};
+                },
+                [&](std::unique_lock<std::mutex>&, EncodedWriteBatch&, bool) -> Status {
+                    return std::unexpected(Error::Io(expected_msg));
+                });
+        };
+
+        std::thread t1([&] { s1 = run(b1); });
+        {
+            std::unique_lock lock(mutex);
+            cv.wait(lock, [&] { return leader_entered; });
+        }
+        std::thread t2([&] { s2 = run(b2); });
+        while (queue.size() < 2U) {
+            std::this_thread::yield();
+        }
+        {
+            std::lock_guard lock(mutex);
+            release_leader = true;
+        }
+        cv.notify_all();
+        t1.join();
+        t2.join();
+
+        ASSERT_FALSE(s1.has_value());
+        ASSERT_FALSE(s2.has_value());
+        EXPECT_EQ(s1.error().message(), expected_msg);
+        EXPECT_EQ(s2.error().message(), expected_msg);
+    }
+
+    // Also verify two simultaneously in-flight pipelined multi-writer groups
+    // that both fail during publication share the pre-allocated sticky error slot
+    // without allocating after WAL.
+    {
+        struct FakeRes {
+            SequenceNumber first_sequence;
+            SequenceNumber last_sequence;
+            WalWriter* log;
+            MemTable* memtable;
+        };
+        MemoryFileSystem fs;
+        auto wf = fs.OpenWritable(std::filesystem::path("db") / "pipe_err.log");
+        ASSERT_TRUE(wf.has_value());
+        WalWriter log(std::move(*wf));
+        MemTable mt(BytewiseComparator());
+        WriteQueue pqueue;
+        SequenceNumber seq = 0;
+        bool g1_in_wal = false;
+        bool allow_g1_wal = false;
+        bool g1_in_mt = false;
+        bool allow_g1_mt = false;
+        bool g2_in_wal = false;
+        bool allow_g2_wal = false;
+        bool g2_in_mt = false;
+
+        auto run_p = [&](EncodedWriteBatch& b, int grp) -> Status {
+            std::unique_lock lock(mutex, std::defer_lock);
+            return pqueue.WritePipelined(
+                lock, b, false,
+                [&](std::unique_lock<std::mutex>& owned, bool) -> Status {
+                    if (grp == 1) {
+                        g1_in_wal = true;
+                        cv.notify_all();
+                        cv.wait(owned, [&] { return allow_g1_wal; });
+                    } else if (grp == 2) {
+                        g2_in_wal = true;
+                        cv.notify_all();
+                        cv.wait(owned, [&] { return allow_g2_wal; });
+                    }
+                    return {};
+                },
+                [](const EncodedWriteBatch&, SequenceNumber, MemTable&) {},
+                [&](std::uint32_t c) noexcept -> FakeRes {
+                    SequenceNumber f = seq + 1;
+                    seq += c;
+                    return {f, seq, &log, &mt};
+                },
+                [](std::unique_lock<std::mutex>& owned, const EncodedWriteBatch& g, bool s,
+                   WalWriter& w) -> Status {
+                    owned.unlock();
+                    return PersistGroup(g, s, w);
+                },
+                []() noexcept { return false; },
+                []() -> Status { return std::unexpected(Error::Io("sticky")); },
+                [&](const EncodedWriteBatch&, SequenceNumber, MemTable&) {
+                    if (grp == 1) {
+                        std::unique_lock g(mutex);
+                        g1_in_mt = true;
+                        cv.notify_all();
+                        cv.wait(g, [&] { return allow_g1_mt; });
+                    } else {
+                        std::lock_guard g(mutex);
+                        g2_in_mt = true;
+                        cv.notify_all();
+                    }
+                },
+                []() noexcept {},
+                [](Status& out, SequenceNumber, std::uint32_t, bool) noexcept {
+                    out = std::unexpected(Error::Io("shared sticky publish failure"));
+                },
+                /*parallel_insert_min_entries=*/16U);
+        };
+
+        EncodedWriteBatch a1 = Batch({{"a1", "1"}}), a2 = Batch({{"a2", "2"}});
+        EncodedWriteBatch c1 = Batch({{"c1", "1"}}), c2 = Batch({{"c2", "2"}});
+        Status sa1, sa2, sc1, sc2;
+        std::thread ta1([&] { sa1 = run_p(a1, 1); });
+        {
+            std::unique_lock lk(mutex);
+            cv.wait(lk, [&] { return g1_in_wal; });
+        }
+        std::thread ta2([&] { sa2 = run_p(a2, 1); });
+        while (pqueue.size() < 2U) {
+            std::this_thread::yield();
+        }
+        {
+            std::lock_guard lk(mutex);
+            allow_g1_wal = true;
+        }
+        cv.notify_all();
+        {
+            std::unique_lock lk(mutex);
+            cv.wait(lk, [&] { return g1_in_mt; });
+        }
+        std::thread tc1([&] { sc1 = run_p(c1, 2); });
+        {
+            std::unique_lock lk(mutex);
+            cv.wait(lk, [&] { return g2_in_wal; });
+        }
+        std::thread tc2([&] { sc2 = run_p(c2, 2); });
+        while (pqueue.size() < 2U) {
+            std::this_thread::yield();
+        }
+        {
+            std::lock_guard lk(mutex);
+            allow_g2_wal = true;
+        }
+        cv.notify_all();
+        {
+            std::unique_lock lk(mutex);
+            cv.wait(lk, [&] { return g2_in_mt; });
+        }
+        {
+            std::lock_guard lk(mutex);
+            allow_g1_mt = true;
+        }
+        cv.notify_all();
+        ta1.join();
+        ta2.join();
+        tc1.join();
+        tc2.join();
+        EXPECT_FALSE(sa1.has_value());
+        EXPECT_FALSE(sa2.has_value());
+        EXPECT_FALSE(sc1.has_value());
+        EXPECT_FALSE(sc2.has_value());
+    }
+}
+
 }  // namespace
 }  // namespace modern_leveldb

@@ -18,6 +18,7 @@ struct Avx2Features {
 };
 
 [[nodiscard]] bool SupportsAvx2(Avx2Features features) noexcept;
+[[nodiscard]] bool RuntimeAvx2Supported() noexcept;
 // A true argument must represent both CPU and OS YMM-state support.
 [[nodiscard]] Probe SelectProbe(bool avx2_supported) noexcept;
 [[nodiscard]] Probe RuntimeProbe() noexcept;

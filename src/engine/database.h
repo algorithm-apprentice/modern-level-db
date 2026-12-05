@@ -356,6 +356,7 @@ private:
     // The last seed of an iterator's read sampling (updated lock-free by NewIterator).
     std::atomic<std::uint32_t> seed_{0};
     TerminalError sticky_error_;
+    std::atomic<bool> has_sticky_error_{false};
     bool flush_scheduled_ = false;
     bool compaction_scheduled_ = false;
     bool flush_running_ = false;

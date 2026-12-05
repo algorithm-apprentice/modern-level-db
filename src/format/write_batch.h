@@ -1,6 +1,7 @@
 #ifndef MODERN_LEVELDB_FORMAT_WRITE_BATCH_H_
 #define MODERN_LEVELDB_FORMAT_WRITE_BATCH_H_
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -90,12 +91,12 @@ private:
 // starting sequence at the commit boundary and restores it before returning.
 class EncodedWriteBatch final {
 public:
-    EncodedWriteBatch();
+    EncodedWriteBatch() noexcept;
 
-    EncodedWriteBatch(const EncodedWriteBatch&) = default;
-    EncodedWriteBatch& operator=(const EncodedWriteBatch&) = default;
-    EncodedWriteBatch(EncodedWriteBatch&& source);
-    EncodedWriteBatch& operator=(EncodedWriteBatch&& source);
+    EncodedWriteBatch(const EncodedWriteBatch& source);
+    EncodedWriteBatch& operator=(const EncodedWriteBatch& source);
+    EncodedWriteBatch(EncodedWriteBatch&& source) noexcept;
+    EncodedWriteBatch& operator=(EncodedWriteBatch&& source) noexcept;
     ~EncodedWriteBatch() = default;
 
     // Inputs are copied and must not refer to this batch's private encoding.
@@ -105,8 +106,7 @@ public:
     void Append(const EncodedWriteBatch& source);
     // Stores the caller-reserved starting sequence without an exhaustion policy.
     void SetSequence(SequenceNumber sequence) noexcept {
-        MutableByteView bytes = AsWritableBytes(std::span<char>(encoded_.data(), encoded_.size()));
-        EncodeFixedTrusted(bytes.first<sizeof(SequenceNumber)>(), sequence);
+        EncodeFixedTrusted(writable_bytes().first<sizeof(SequenceNumber)>(), sequence);
     }
     void Clear() noexcept;
 
@@ -117,16 +117,32 @@ public:
         return DecodeFixedTrusted<std::uint32_t>(
             encoded().subspan<sizeof(SequenceNumber), sizeof(std::uint32_t)>());
     }
-    [[nodiscard]] ByteView encoded() const noexcept { return AsBytes(encoded_); }
-
-private:
-    void AppendRecord(ValueKind kind, ByteView key, ByteView value);
-    void SetCount(std::uint32_t count) noexcept {
-        MutableByteView bytes = AsWritableBytes(std::span<char>(encoded_.data(), encoded_.size()));
-        EncodeFixedTrusted(bytes.subspan<sizeof(SequenceNumber), sizeof(std::uint32_t)>(), count);
+    [[nodiscard]] ByteView encoded() const noexcept {
+        if (using_heap()) {
+            return AsBytes(heap_);
+        }
+        return AsBytes(std::string_view(inline_.data(), inline_size_));
     }
 
-    std::string encoded_;
+private:
+    static constexpr std::size_t InlineCapacity = 256;
+
+    [[nodiscard]] bool using_heap() const noexcept { return !heap_.empty(); }
+    [[nodiscard]] MutableByteView writable_bytes() noexcept {
+        if (using_heap()) {
+            return AsWritableBytes(std::span<char>(heap_.data(), heap_.size()));
+        }
+        return AsWritableBytes(std::span<char>(inline_.data(), inline_size_));
+    }
+    void AppendRecord(ValueKind kind, ByteView key, ByteView value);
+    void SetCount(std::uint32_t count) noexcept {
+        EncodeFixedTrusted(writable_bytes().subspan<sizeof(SequenceNumber), sizeof(std::uint32_t)>(),
+                           count);
+    }
+
+    std::array<char, InlineCapacity> inline_;
+    std::size_t inline_size_ = WriteBatchHeaderSize;
+    std::string heap_;
 };
 
 }  // namespace modern_leveldb

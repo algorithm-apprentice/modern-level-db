@@ -22,7 +22,7 @@ void WriteBufferState::InstallLogGeneration(std::unique_ptr<WalWriter> log,
 
 void WriteBufferState::InstallMutableGeneration(std::shared_ptr<MemTable> mutable_table) noexcept {
     mutable_ = std::move(mutable_table);
-    published_mutable_bytes_ = mutable_->memory_usage();
+    published_mutable_bytes_.store(mutable_->memory_usage(), std::memory_order_relaxed);
 }
 
 void WriteBufferState::InstallRotation(std::unique_ptr<WalWriter> log, std::uint64_t log_number,
