@@ -101,6 +101,11 @@ WriteBatchReader WriteBatchReader::OpenTrusted(const EncodedWriteBatch& batch) n
                             batch.count());
 }
 
+WriteBatchReader WriteBatchReader::OpenTrusted(const EncodedWriteBatch& batch,
+                                               SequenceNumber sequence) noexcept {
+    return WriteBatchReader(batch.encoded().subspan(WriteBatchHeaderSize), sequence, batch.count());
+}
+
 std::optional<WriteBatchEntry> WriteBatchReader::Next() noexcept {
     if (index_ == count_) {
         return std::nullopt;

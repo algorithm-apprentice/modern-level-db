@@ -47,11 +47,13 @@ binding. Metadata cannot select a weaker checker mode.
 
 The `benchmarks` and `windows-benchmarks` presets also build
 `modern_leveldb_multicore_bench` and run `benchmark.multicore_smoke` via CTest
-([ADR-0102](../adr/0102-offline-summary-expanded-verification-and-multicore-benchmarks.md)).
+([ADR-0102](../adr/0102-offline-summary-expanded-verification-and-multicore-benchmarks.md),
+[ADR-0107](../adr/0107-concurrent-memtable-and-pipelined-writes.md)).
 The executable measures aggregate throughput across configurable reader/writer
 thread counts (`--entries`, `--threads`, `--batch`, `--trials`) for
-point `Get`, batched `MultiGet`, mixed read/write, and `PrefixBloom1`
-prefix-pruned scan workloads.
+point `Get`, batched `MultiGet`, single-key `Put`, batched `WriteExclusive`,
+mixed read/write with subcompactions, and `PrefixBloom1` prefix-pruned scan
+workloads.
 
 ## Selected workloads
 

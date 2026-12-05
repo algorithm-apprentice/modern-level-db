@@ -166,6 +166,7 @@ Status DatabaseEngine::Close() {
     background_stop_.request_stop();
     background_finished_.notify_all();
     Status close_status;
+    write_queue_.WaitForPipelineDrain(lock);
     if (!log_closed_ && write_buffers_.has_log()) {
         log_closed_ = true;
         try {
@@ -232,6 +233,7 @@ Status DatabaseEngine::Recover(const DatabaseEngineOptions& options) {
     std::unique_lock lock(mutex_);
     lock_ = std::move(recovered->lock);
     versions_ = std::move(recovered->versions);
+    allocated_sequence_ = versions_->last_sequence();
     versions_->SetMaxManifestFileSize(policy_.max_manifest_file_size);
     write_buffers_.InstallRecovered(std::move(recovered->log), recovered->log_number,
                                     std::make_shared<MemTable>(comparator_.user_comparator()));

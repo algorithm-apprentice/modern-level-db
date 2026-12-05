@@ -53,6 +53,35 @@ public:
         InsertAfterSearch(entry, predecessors);
     }
 
+    // Lock-free concurrent insertion for multi-writer memtable commits. Requires
+    // a unique entry (guaranteed by disjoint reserved sequence intervals) and
+    // thread-safe Compare. Verified under C++23 RC11 by formal/genmc/concurrent_skiplist_check.cc.
+    void InsertConcurrently(Entry entry) {
+        const int height = RandomHeightConcurrent();
+        Node* node = NewNodeConcurrent(entry, height);
+        GrowMaxHeightConcurrent(height);
+
+        std::array<Node*, MaxHeight> predecessors;
+        std::array<Node*, MaxHeight> successors;
+        FindSpliceForConcurrentInsert(entry, height, predecessors, successors);
+
+        // Link bottom-up (level 0 first) so concurrent readers never observe a
+        // higher-level shortcut ahead of its level-0 presence.
+        for (int level = 0; level < height; ++level) {
+            SplicePosition pos{
+                .pred = predecessors[static_cast<std::size_t>(level)],
+                .succ = successors[static_cast<std::size_t>(level)],
+            };
+            while (true) {
+                node->SetNextRelaxed(level, pos.succ);
+                if (pos.pred->CasNext(level, pos.succ, node)) {  // GCOVR_EXCL_BR_LINE: CAS race
+                    break;
+                }
+                pos = AdvanceAtLevel(entry, pos.pred, level, nullptr);  // GCOVR_EXCL_LINE: CAS race
+            }
+        }
+    }
+
     [[nodiscard]] bool Contains(const Entry& entry) const {
         Node* node = FindGreaterOrEqual(entry, nullptr);
         return node != nullptr && Equal(node->entry, entry);
@@ -119,6 +148,11 @@ private:
 
         void SetNextRelaxed(int level, Node* node) noexcept {
             LinkAt(level).store(node, std::memory_order_relaxed);
+        }
+
+        [[nodiscard]] bool CasNext(int level, Node*& expected, Node* desired) noexcept {
+            return LinkAt(level).compare_exchange_strong(
+                expected, desired, std::memory_order_release, std::memory_order_relaxed);
         }
 
         [[nodiscard]] Link& LinkAt(int level) const noexcept {
@@ -201,6 +235,79 @@ private:
         Node* node = std::construct_at(reinterpret_cast<Node*>(storage), entry);
         InitializeLinks(storage, height);
         return node;
+    }
+
+    [[nodiscard]] Node* NewNodeConcurrent(Entry entry, int height) {
+        std::byte* storage = arena_.AllocateAlignedConcurrent(NodeStorageSize(height));
+        Node* node = std::construct_at(reinterpret_cast<Node*>(storage), entry);
+        InitializeLinks(storage, height);
+        return node;
+    }
+
+    void GrowMaxHeightConcurrent(int height) noexcept {
+        int prev = max_height_.load(std::memory_order_relaxed);
+        while (height > prev) {
+            if (max_height_.compare_exchange_weak(  // GCOVR_EXCL_BR_LINE: CAS race retry
+                    prev, height, std::memory_order_relaxed, std::memory_order_relaxed)) {
+                break;
+            }
+        }
+    }
+
+    [[nodiscard]] static int RandomHeightConcurrent() noexcept {
+        static std::atomic<std::uint32_t> seed_counter{1};
+        thread_local std::uint32_t seed = 0;
+        if (seed == 0U) {
+            const std::uint32_t mixed =
+                0xdeadbeefU ^ (seed_counter.fetch_add(1, std::memory_order_relaxed) * 0x9e3779b9U);
+            seed = (mixed % (RandomModulus - 1U)) + 1U;
+        }
+        int height = 1;
+        while (height < MaxHeight) {  // GCOVR_EXCL_BR_LINE: 4^-11 max-height cap
+            const std::uint64_t product = seed * RandomMultiplier;
+            const std::uint32_t folded =
+                static_cast<std::uint32_t>((product >> 31U) + (product & RandomModulus));
+            seed = (folded & RandomModulus) + (folded >> 31U);
+            if (seed % Branching != 0U) {
+                break;
+            }
+            ++height;
+        }
+        return height;
+    }
+
+    struct SplicePosition {
+        Node* pred;
+        Node* succ;
+    };
+
+    [[nodiscard]] SplicePosition AdvanceAtLevel(const Entry& entry, Node* cur, int level,
+                                                Node* last_not_less) const {
+        while (true) {
+            Node* nxt = cur->Next(level);
+            if (nxt != nullptr && nxt != last_not_less && compare_(nxt->entry, entry) < 0) {
+                cur = nxt;
+            } else {
+                return {.pred = cur, .succ = nxt};
+            }
+        }
+    }
+
+    void FindSpliceForConcurrentInsert(const Entry& entry, int height,
+                                       std::array<Node*, MaxHeight>& predecessors,
+                                       std::array<Node*, MaxHeight>& successors) const {
+        const int top = CurrentHeight();
+        Node* cur = head_;
+        Node* last_not_less = nullptr;
+        for (int level = top - 1; level >= 0; --level) {
+            const SplicePosition pos = AdvanceAtLevel(entry, cur, level, last_not_less);
+            cur = pos.pred;
+            last_not_less = pos.succ;
+            if (level < height) {
+                predecessors[static_cast<std::size_t>(level)] = pos.pred;
+                successors[static_cast<std::size_t>(level)] = pos.succ;
+            }
+        }
     }
 
     [[nodiscard]] std::uint32_t NextRandom() noexcept {

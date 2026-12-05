@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <exception>
 #include <iomanip>
 #include <iostream>
@@ -220,6 +221,12 @@ struct TrialMetrics {
     double multiget_nt_ops_per_sec = 0.0;
     double prefix_scan_hit_ops_per_sec = 0.0;
     double prefix_scan_miss_ops_per_sec = 0.0;
+    double put_1t_ops_per_sec = 0.0;
+    double put_nt_ops_per_sec = 0.0;
+    double put_scaling = 0.0;
+    double batch_put_1t_ops_per_sec = 0.0;
+    double batch_put_nt_ops_per_sec = 0.0;
+    double batch_put_scaling = 0.0;
     double mixed_rw_subcompaction_ops_per_sec = 0.0;
 };
 
@@ -347,7 +354,83 @@ TrialMetrics RunTrial(std::size_t entries, std::size_t threads, std::size_t batc
             }
         });
 
-    // 4. Mixed concurrent readers + writers + parallel subcompactions.
+    // 4. Single-threaded vs N-threaded pipelined concurrent Put() (large memtable, no flush stall).
+    {
+        const std::size_t write_ops = std::max<std::size_t>(256, entries);
+        auto run_put_bench = [&](std::size_t active_threads) {
+            modern_leveldb::test_support::TemporaryDirectory wtemp;
+            modern_leveldb::Options wopts = MulticoreOptions(std::size_t{8} << 20U);
+            wopts.write_buffer_size = std::size_t{64} << 20U;
+            wopts.max_write_buffer_number = 4;
+            wopts.sync_wal_creation = false;
+            modern_leveldb::Database wdb =
+                Take(modern_leveldb::Database::Open(wopts, wtemp.path()));
+            const std::size_t per_thread = std::max<std::size_t>(64, write_ops / active_threads);
+            const double rate = MeasureParallelOpsPerSec(
+                active_threads, active_threads * per_thread, [&](std::size_t tid) {
+                    const std::string val(100, static_cast<char>('a' + (tid % 26)));
+                    for (std::size_t i = 0; i < per_thread; ++i) {
+                        const std::string key =
+                            "w" + std::to_string(tid) + ":" + std::to_string(i + 1'000'000U);
+                        Check(wdb.Put(modern_leveldb::AsBytes(key), modern_leveldb::AsBytes(val)));
+                    }
+                });
+            Check(wdb.Close());
+            return rate;
+        };
+        metrics.put_1t_ops_per_sec = run_put_bench(1);
+        metrics.put_nt_ops_per_sec = run_put_bench(threads);
+        metrics.put_scaling = metrics.put_nt_ops_per_sec / metrics.put_1t_ops_per_sec;
+
+        // Batched WriteBatch commits (batch_size random keys per Write) exercise
+        // parallel intra-group follower MemTable insertion across all cores.
+        auto run_batch_put_bench = [&](std::size_t active_threads) {
+            modern_leveldb::test_support::TemporaryDirectory btemp;
+            modern_leveldb::Options bopts = MulticoreOptions(std::size_t{8} << 20U);
+            bopts.write_buffer_size = std::size_t{64} << 20U;
+            bopts.max_write_buffer_number = 4;
+            bopts.sync_wal_creation = false;
+            modern_leveldb::Database bdb =
+                Take(modern_leveldb::Database::Open(bopts, btemp.path()));
+            const std::size_t keys_per_batch = std::max<std::size_t>(16, batch_size);
+            const std::size_t total_keys = std::max<std::size_t>(write_ops * 8U, 16'384U);
+            const std::size_t write_batches_per_thread =
+                std::max<std::size_t>(8, total_keys / (active_threads * keys_per_batch));
+            const std::size_t actual_keys =
+                active_threads * write_batches_per_thread * keys_per_batch;
+            std::vector<std::vector<modern_leveldb::WriteBatch>> per_thread_batches(active_threads);
+            const std::string val(100, 'v');
+            for (std::size_t tid = 0; tid < active_threads; ++tid) {
+                per_thread_batches[tid].resize(write_batches_per_thread);
+                std::mt19937_64 batch_rng(0x517cc1b727220a95ULL ^ (tid * 0x9e3779b97f4a7c15ULL));
+                for (std::size_t b = 0; b < write_batches_per_thread; ++b) {
+                    for (std::size_t k = 0; k < keys_per_batch; ++k) {
+                        const std::uint64_t r = batch_rng();
+                        char key_buf[24];
+                        std::snprintf(key_buf, sizeof(key_buf), "r%016llx",
+                                      static_cast<unsigned long long>(r));
+                        Check(per_thread_batches[tid][b].Put(
+                            modern_leveldb::AsBytes(std::string_view(key_buf, 17)),
+                            modern_leveldb::AsBytes(val)));
+                    }
+                }
+            }
+            const double rate = MeasureParallelOpsPerSec(
+                active_threads, actual_keys, [&](std::size_t tid) {
+                    for (auto& wb : per_thread_batches[tid]) {
+                        Check(bdb.WriteExclusive(wb));
+                    }
+                });
+            Check(bdb.Close());
+            return rate;
+        };
+        metrics.batch_put_1t_ops_per_sec = run_batch_put_bench(1);
+        metrics.batch_put_nt_ops_per_sec = run_batch_put_bench(threads);
+        metrics.batch_put_scaling =
+            metrics.batch_put_nt_ops_per_sec / metrics.batch_put_1t_ops_per_sec;
+    }
+
+    // 5. Mixed concurrent readers + writers + parallel subcompactions.
     const std::size_t ops_per_thread = std::max<std::size_t>(64, entries / 4);
     const std::size_t writer_threads = std::max<std::size_t>(1, threads / 2);
     metrics.mixed_rw_subcompaction_ops_per_sec =
@@ -422,6 +505,12 @@ int main(int argc, char** argv) {
                       << ",\"multiget_nt_ops_per_sec\":" << m.multiget_nt_ops_per_sec
                       << ",\"prefix_scan_hit_ops_per_sec\":" << m.prefix_scan_hit_ops_per_sec
                       << ",\"prefix_scan_miss_ops_per_sec\":" << m.prefix_scan_miss_ops_per_sec
+                      << ",\"put_1t_ops_per_sec\":" << m.put_1t_ops_per_sec
+                      << ",\"put_nt_ops_per_sec\":" << m.put_nt_ops_per_sec
+                      << ",\"put_scaling\":" << m.put_scaling
+                      << ",\"batch_put_1t_ops_per_sec\":" << m.batch_put_1t_ops_per_sec
+                      << ",\"batch_put_nt_ops_per_sec\":" << m.batch_put_nt_ops_per_sec
+                      << ",\"batch_put_scaling\":" << m.batch_put_scaling
                       << ",\"mixed_rw_subcompaction_ops_per_sec\":"
                       << m.mixed_rw_subcompaction_ops_per_sec << '}';
         }

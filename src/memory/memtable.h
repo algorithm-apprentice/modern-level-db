@@ -66,6 +66,8 @@ public:
     // Requires a validated batch entry with representable lengths, a reserved
     // sequence, a supported kind, and a unique internal key.
     void Add(SequenceNumber sequence, ValueKind kind, ByteView key, ByteView value);
+    // Thread-safe concurrent insertion for multi-writer memtable commits.
+    void AddConcurrent(SequenceNumber sequence, ValueKind kind, ByteView key, ByteView value);
     [[nodiscard]] MemTableLookup Lookup(const LookupKey& key) const;
     [[nodiscard]] std::size_t memory_usage() const noexcept { return arena_.memory_usage(); }
 

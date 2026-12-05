@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -163,6 +164,59 @@ TEST(ArenaTest, CountsOwnedBlockCapacityAndOwnerPointers) {
 
     EXPECT_EQ(arena.memory_usage(),
               BlockCharge(4'096U) + BlockCharge(1'025U) + BlockCharge(2'000U));
+}
+
+TEST(ArenaTest, ConcurrentAllocationsStayAlignedDisjointAndAccounted) {
+    struct Entry {
+        MutableByteView bytes;
+        std::byte pattern;
+    };
+
+    Arena arena;
+    constexpr std::size_t ThreadCount = 8;
+    constexpr std::size_t PerThread = 200;
+    std::vector<std::vector<Entry>> per_thread(ThreadCount);
+    std::vector<std::thread> threads;
+    threads.reserve(ThreadCount);
+    for (std::size_t tid = 0; tid < ThreadCount; ++tid) {
+        threads.emplace_back([&, tid] {
+            auto& out = per_thread[tid];
+            out.reserve(PerThread);
+            for (std::size_t i = 0; i < PerThread; ++i) {
+                // Mix small shard allocations, refill boundaries, and dedicated >1 KiB requests.
+                const std::size_t size = (i % 40U == 0U) ? 1'500U : ((i % 97U) + 1U);
+                std::byte* raw =
+                    (i % 2U == 0U) ? arena.AllocateConcurrent(size) : arena.AllocateAlignedConcurrent(size);
+                ASSERT_NE(raw, nullptr);
+                EXPECT_EQ(reinterpret_cast<std::uintptr_t>(raw) % Arena::Alignment, 0U);
+                const auto pattern = static_cast<std::byte>((tid * 29U + i) % 251U);
+                MutableByteView view(raw, size);
+                std::ranges::fill(view, pattern);
+                out.push_back({view, pattern});
+            }
+        });
+    }
+    for (std::thread& t : threads) {
+        t.join();
+    }
+
+    std::size_t total_payload = 0;
+    for (const auto& list : per_thread) {
+        for (const Entry& entry : list) {
+            total_payload += entry.bytes.size();
+            EXPECT_TRUE(std::ranges::all_of(
+                entry.bytes, [&](std::byte byte) { return byte == entry.pattern; }));
+        }
+    }
+    EXPECT_GE(arena.memory_usage(), total_payload);
+
+    // Exercise adaptive shard block growth past both 64 KiB and 512 KiB thresholds.
+    for (int i = 0; i < 700; ++i) {
+        std::byte* raw = arena.AllocateConcurrent(900);
+        ASSERT_NE(raw, nullptr);
+        EXPECT_EQ(reinterpret_cast<std::uintptr_t>(raw) % Arena::Alignment, 0U);
+    }
+    EXPECT_GE(arena.memory_usage(), std::size_t{600} << 10U);
 }
 
 }  // namespace

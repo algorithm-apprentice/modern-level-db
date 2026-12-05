@@ -578,5 +578,218 @@ TEST_F(DatabaseTest, WriteAndFlushReturnAbortedAfterCloseAndRotationHandlesUnloc
     }
 }
 
+TEST_F(DatabaseTest, PipelinedConcurrentWritesAndMixedReadsRemainLinearizableThroughRotations) {
+    DatabaseEngineOptions opts = options_;
+    opts.executor = nullptr;  // real background flush + compaction threads
+    opts.max_write_buffer_number = 4;
+    opts.memtable_size_threshold = 64 * 1024;
+    auto opened = DatabaseEngine::Open(opts, directory_ / "pipelined-rw");
+    ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+    const auto database = std::move(*opened);
+
+    constexpr int WriterCount = 8;
+    constexpr int WritesPerThread = 40;
+    constexpr int ReaderCount = 4;
+    std::atomic<bool> writers_done{false};
+    std::atomic<int> read_errors{0};
+
+    std::vector<std::thread> readers;
+    for (int r = 0; r < ReaderCount; ++r) {
+        readers.emplace_back([&, r] {
+            while (!writers_done.load(std::memory_order_acquire)) {
+                for (int w = 0; w < WriterCount; ++w) {
+                    const std::string key =
+                        "pw_" + std::to_string(w) + "_" + std::to_string((r * 7) % WritesPerThread);
+                    std::vector<std::byte> val;
+                    const auto res = database->Get(AsBytes(key), val);
+                    if (!res.has_value()) {
+                        read_errors.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+        });
+    }
+
+    std::vector<std::thread> writers;
+    for (int w = 0; w < WriterCount; ++w) {
+        writers.emplace_back([&, w] {
+            for (int i = 0; i < WritesPerThread; ++i) {
+                EncodedWriteBatch batch;
+                if (i % 10 == 0) {
+                    // Exercise empty batch inside concurrent pipelined groups.
+                    EXPECT_TRUE(database->Write(batch, false).has_value());
+                }
+                const std::string key = "pw_" + std::to_string(w) + "_" + std::to_string(i);
+                const std::string val(1024, static_cast<char>('a' + ((w + i) % 26)));
+                batch.Put(AsBytes(key), AsBytes(val));
+                EXPECT_TRUE(database->Write(batch, i % 8 == 0).has_value());
+            }
+        });
+    }
+
+    for (std::thread& t : writers) {
+        t.join();
+    }
+    writers_done.store(true, std::memory_order_release);
+    for (std::thread& t : readers) {
+        t.join();
+    }
+
+    EXPECT_EQ(read_errors.load(std::memory_order_relaxed), 0);
+    ASSERT_TRUE(database->WaitForBackgroundWork().has_value());
+    for (int w = 0; w < WriterCount; ++w) {
+        for (int i = 0; i < WritesPerThread; ++i) {
+            const std::string key = "pw_" + std::to_string(w) + "_" + std::to_string(i);
+            const std::string expected(1024, static_cast<char>('a' + ((w + i) % 26)));
+            EXPECT_EQ(Get(*database, key), expected);
+        }
+    }
+    EXPECT_TRUE(database->Close().has_value());
+}
+
+TEST_F(DatabaseTest, PipelinedGroupWalFailureAndExceptionsLatchStickyErrorAndWakeFollowers) {
+    // 1. WAL I/O failure on a multi-writer group wakes all followers with the WAL error.
+    {
+        auto opened = DatabaseEngine::Open(options_, directory_ / "pipe-wal-fail");
+        ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+        const auto database = std::move(*opened);
+
+        Gate first_write;
+        first_write.Close([](std::string_view op) {
+            return op.starts_with("append ") && op.ends_with(".log");
+        });
+        file_system_.SetOperationHook(std::ref(first_write));
+
+        std::thread t0([&] { EXPECT_TRUE(Put(*database, "seed", "0").has_value()); });
+        first_write.WaitUntilReached();
+
+        Status s1, s2;
+        std::thread t1([&] { s1 = Put(*database, "g1", "1"); });
+        std::thread t2([&] { s2 = Put(*database, "g2", "2"); });
+        while (database->GetState()->write_queue_depth < 3U) {
+            std::this_thread::yield();
+        }
+
+        bool t0_flushed = false;
+        file_system_.SetOperationHook([&](std::string_view op) -> Status {
+            if (!t0_flushed && op.starts_with("flush ") && op.ends_with(".log")) {
+                t0_flushed = true;
+                return {};
+            }
+            if (t0_flushed && op.starts_with("append ") && op.ends_with(".log")) {
+                return std::unexpected(Error::Io("injected group wal failure"));
+            }
+            return {};
+        });
+        first_write.Open();
+
+        t0.join();
+        t1.join();
+        t2.join();
+        file_system_.SetOperationHook({});
+
+        ASSERT_FALSE(s1.has_value());
+        ASSERT_FALSE(s2.has_value());
+        EXPECT_EQ(s1.error().message(), "injected group wal failure");
+        EXPECT_EQ(s2.error().message(), "injected group wal failure");
+    }
+
+    // 2. WAL exception on a multi-writer group latches sticky error and wakes followers.
+    {
+        auto opened = DatabaseEngine::Open(options_, directory_ / "pipe-wal-throw");
+        ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+        const auto database = std::move(*opened);
+
+        Gate first_write;
+        first_write.Close([](std::string_view op) {
+            return op.starts_with("append ") && op.ends_with(".log");
+        });
+        file_system_.SetOperationHook(std::ref(first_write));
+
+        std::thread t0([&] { EXPECT_TRUE(Put(*database, "seed", "0").has_value()); });
+        first_write.WaitUntilReached();
+
+        bool threw = false;
+        Status follower_status;
+        std::thread t1([&] {
+            try {
+                static_cast<void>(Put(*database, "g1", "1"));
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+        });
+        std::thread t2([&] {
+            try {
+                follower_status = Put(*database, "g2", "2");
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+        });
+        while (database->GetState()->write_queue_depth < 3U) {
+            std::this_thread::yield();
+        }
+
+        bool t0_flushed = false;
+        file_system_.SetOperationHook([&](std::string_view op) -> Status {
+            if (!t0_flushed && op.starts_with("flush ") && op.ends_with(".log")) {
+                t0_flushed = true;
+                return {};
+            }
+            if (t0_flushed && op.starts_with("append ") && op.ends_with(".log")) {
+                throw std::runtime_error("injected group wal throw");
+            }
+            return {};
+        });
+        first_write.Open();
+
+        t0.join();
+        t1.join();
+        t2.join();
+        file_system_.SetOperationHook({});
+
+        EXPECT_TRUE(threw);
+        EXPECT_FALSE(Put(*database, "after", "x").has_value());
+    }
+
+    // 3. Empty-batch multi-writer group exercises total_count == 0 path cleanly.
+    {
+        auto opened = DatabaseEngine::Open(options_, directory_ / "pipe-empty-group");
+        ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+        const auto database = std::move(*opened);
+
+        Gate first_write;
+        first_write.Close([](std::string_view op) {
+            return op.starts_with("append ") && op.ends_with(".log");
+        });
+        file_system_.SetOperationHook(std::ref(first_write));
+
+        std::thread t0([&] { EXPECT_TRUE(Put(*database, "seed", "0").has_value()); });
+        first_write.WaitUntilReached();
+
+        Status s1, s2;
+        std::thread t1([&] {
+            EncodedWriteBatch empty;
+            s1 = database->Write(empty, false);
+        });
+        std::thread t2([&] {
+            EncodedWriteBatch empty;
+            s2 = database->Write(empty, false);
+        });
+        while (database->GetState()->write_queue_depth < 3U) {
+            std::this_thread::yield();
+        }
+        first_write.Open();
+
+        t0.join();
+        t1.join();
+        t2.join();
+        file_system_.SetOperationHook({});
+
+        EXPECT_TRUE(s1.has_value());
+        EXPECT_TRUE(s2.has_value());
+        EXPECT_EQ(database->GetState()->last_sequence, 1U);
+    }
+}
+
 }  // namespace database_test
 }  // namespace modern_leveldb

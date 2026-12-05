@@ -61,8 +61,11 @@ std::size_t EncodedMemTableEntrySize(ByteView key, ByteView value) noexcept {
 }
 
 const std::byte* EncodeMemTableEntry(Arena& arena, SequenceNumber sequence, ValueKind kind,
-                                     ByteView key, ByteView value, std::size_t encoded_size) {
-    MutableByteView output(arena.Allocate(encoded_size), encoded_size);
+                                     ByteView key, ByteView value, std::size_t encoded_size,
+                                     bool concurrent) {
+    std::byte* storage =
+        concurrent ? arena.AllocateConcurrent(encoded_size) : arena.Allocate(encoded_size);
+    MutableByteView output(storage, encoded_size);
     const std::byte* const entry = output.data();
     const std::size_t internal_key_size = key.size() + InternalKeyTrailerSize;
     EncodeVarint32Trusted(output, static_cast<std::uint32_t>(internal_key_size));
@@ -79,9 +82,16 @@ MemTable::MemTable(const Comparator& user_comparator)
     : entry_comparator_(user_comparator), table_(entry_comparator_, arena_) {}
 
 void MemTable::Add(SequenceNumber sequence, ValueKind kind, ByteView key, ByteView value) {
-    const std::byte* const entry = EncodeMemTableEntry(arena_, sequence, kind, key, value,
-                                                       EncodedMemTableEntrySize(key, value));
+    const std::byte* const entry = EncodeMemTableEntry(
+        arena_, sequence, kind, key, value, EncodedMemTableEntrySize(key, value), false);
     table_.Insert(entry);
+}
+
+void MemTable::AddConcurrent(SequenceNumber sequence, ValueKind kind, ByteView key,
+                             ByteView value) {
+    const std::byte* const entry = EncodeMemTableEntry(
+        arena_, sequence, kind, key, value, EncodedMemTableEntrySize(key, value), true);
+    table_.InsertConcurrently(entry);
 }
 
 MemTableLookup MemTable::Lookup(const LookupKey& key) const {

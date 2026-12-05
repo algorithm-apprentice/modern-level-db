@@ -16,13 +16,31 @@ namespace modern_leveldb {
 
 Status DatabaseEngine::Write(EncodedWriteBatch& batch, bool sync) {
     std::unique_lock lock(mutex_);
-    return write_queue_.Write(
+    return write_queue_.WritePipelined(
         lock, batch, sync,
         [this](std::unique_lock<std::mutex>& owned_lock, bool force) {
             return MakeRoomForWrite(owned_lock, force);
         },
-        [this](std::unique_lock<std::mutex>& owned_lock, EncodedWriteBatch& group,
-               bool group_sync) { return CommitWrite(owned_lock, group, group_sync); });
+        [](const EncodedWriteBatch& item, SequenceNumber first_sequence, MemTable& memtable) {
+            WriteBatchReader entries = WriteBatchReader::OpenTrusted(item, first_sequence);
+            InsertBatch(entries, memtable);
+        },
+        [this](std::uint32_t total_count) noexcept { return ReservePipelinedGroup(total_count); },
+        [this](std::unique_lock<std::mutex>& owned_lock, const EncodedWriteBatch& group,
+               bool group_sync,
+               WalWriter& log) { return PersistWalUnlocked(owned_lock, group, group_sync, log); },
+        [this]() noexcept { return sticky_error_.has_value(); },
+        [this]() { return StickyError(); },
+        [](const EncodedWriteBatch& item, SequenceNumber first_sequence, MemTable& memtable) {
+            InsertBatchConcurrent(item, first_sequence, memtable);
+        },
+        [this]() noexcept {
+            RecordException("a write stopped with an exception while inserting into memtable");
+        },
+        [this](Status& out_status, SequenceNumber last_sequence, std::uint32_t total_count,
+               bool insert_failed) noexcept {
+            PublishPipelinedGroup(out_status, last_sequence, total_count, insert_failed);
+        });
 }
 
 Status DatabaseEngine::MakeRoomForWrite(std::unique_lock<std::mutex>& lock, bool force) {
@@ -53,6 +71,10 @@ Status DatabaseEngine::MakeRoomForWrite(std::unique_lock<std::mutex>& lock, bool
             level0_files >= WriteStallLevel0FileCountThreshold) {
             stats_.RecordWriteStall();
             background_finished_.wait(lock);
+            continue;
+        }
+        if (write_queue_.has_in_flight_pipeline()) {
+            write_queue_.WaitForPipelineDrain(lock);
             continue;
         }
         const Status switched = SwitchMemTable(lock);
@@ -134,34 +156,51 @@ void DatabaseEngine::CloseOldLogForRotation(std::unique_lock<std::mutex>& lock) 
     }
 }
 
-Status DatabaseEngine::CommitWrite(std::unique_lock<std::mutex>& lock, EncodedWriteBatch& group,
-                                   bool sync) {
-    const SequenceNumber first = versions_->last_sequence() + 1;
-    group.SetSequence(first);
-    const std::uint32_t count = group.count();
-    // Only the front writer switches the log and the memtable, so they stay.
-    WalWriter& log = write_buffers_.log();
-    MemTable& memtable = write_buffers_.mutable_table();
+DatabaseEngine::PipelinedReservation DatabaseEngine::ReservePipelinedGroup(
+    std::uint32_t total_count) noexcept {
+    const SequenceNumber first = allocated_sequence_ + 1;
+    const SequenceNumber last = total_count > 0 ? first + total_count - 1 : allocated_sequence_;
+    allocated_sequence_ = last;
+    return {.first_sequence = first,
+            .last_sequence = last,
+            .log = &write_buffers_.log(),
+            .memtable = &write_buffers_.mutable_table()};
+}
+
+Status DatabaseEngine::PersistWalUnlocked(std::unique_lock<std::mutex>& lock,
+                                          const EncodedWriteBatch& group, bool sync,
+                                          WalWriter& log) {
     lock.unlock();
-    Status committed;
+    Status persisted;
     try {
-        committed = CommitGroup(group, sync, log, memtable);
+        persisted = PersistGroup(group, sync, log);
     } catch (...) {
         lock.lock();
-        RecordException("a write stopped with an exception while it committed");
+        RecordException("a write stopped with an exception while persisting WAL");
         throw;
     }
     lock.lock();
-    if (!committed.has_value()) {
-        RecordStickyError(committed.error());
-        return committed;
+    if (!persisted.has_value()) {
+        RecordStickyError(persisted.error());
+    }
+    return persisted;
+}
+
+void DatabaseEngine::PublishPipelinedGroup(Status& out_status, SequenceNumber last_sequence,
+                                           std::uint32_t total_count,
+                                           bool insert_failed) noexcept {
+    if (insert_failed) {
+        pipeline_insert_failed_ = true;
+    }
+    if (pipeline_insert_failed_) {
+        out_status = StickyError();
+        return;
     }
     write_buffers_.PublishMutableMemoryUsage();
-    // Publish only after the complete group is in the memtable. Concurrent
-    // readers use the previous sequence and therefore hide partially inserted
-    // newer entries. An empty group leaves the sequence unchanged.
-    versions_->SetLastSequence(first + count - 1);
-    return {};
+    if (total_count > 0) {
+        versions_->SetLastSequence(last_sequence);
+    }
+    out_status = {};
 }
 
 Status DatabaseEngine::FlushMemTable() {
