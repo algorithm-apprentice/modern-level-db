@@ -591,15 +591,18 @@ Status WriteQueue::WritePipelined(std::unique_lock<std::mutex>& lock, EncodedWri
             if (!head->ready_to_publish) {
                 break;
             }
-            pipeline_head_.store(head->next, std::memory_order_release);
-            if (head->next == nullptr) {
-                pipeline_tail_ = nullptr;
-            }
             publish_group(*head->publish_result, head->last_sequence, head->total_count,
                           head->insert_failed.load(std::memory_order_acquire));
             if (head->has_followers && !head->publish_result->has_value()) {
                 head->shared_error = StoreGroupErrorLocked(*head->publish_result);
             }
+            PipelineGroup* const next_group = head->next;
+            if (next_group == nullptr) {
+                pipeline_tail_ = nullptr;
+            }
+            // Publish removal AFTER `publish_group` finishes so `has_in_flight_pipeline()`
+            // (acquire load) strictly orders `PublishMutableMemoryUsage()` before rotation.
+            pipeline_head_.store(next_group, std::memory_order_release);
             if (head == &pgroup) {
                 self_published = true;
             } else {
