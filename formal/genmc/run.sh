@@ -64,15 +64,19 @@ if [ "$SELF_TEST" = "1" ]; then
   for entry in "${NEGATIVE_CASES[@]}"; do
     IFS=':' read -r file scenario flag <<< "$entry"
     echo ">>> [Negative Self-Test $flag] $file (scenario $scenario)"
-    if "$GENMC_BIN" --rc11 --disable-estimation --disable-ipr --disable-sr -- \
+    set +e
+    out=$("$GENMC_BIN" --rc11 --disable-estimation --disable-ipr --disable-sr -- \
       -x c++ -std=c++23 "-DGENMC_SCENARIO=$scenario" "$flag" \
       -I"$ROOT_DIR/include" -I"$ROOT_DIR/src" \
-      "$ROOT_DIR/formal/genmc/$file" >/dev/null 2>&1; then
-      echo "ERROR: Negative self-test unexpectedly PASSED for $file ($flag)!" >&2
+      "$ROOT_DIR/formal/genmc/$file" 2>&1)
+    rc=$?
+    set -e
+    if [ "$rc" -ne 42 ]; then
+      echo "ERROR: Negative self-test for $file ($flag) did not return GenMC verification failure rc=42 (got rc=$rc)!" >&2
+      printf '%s\n' "$out" | tail -n 20 >&2
       exit 1
-    else
-      echo "    OK: GenMC caught injected weak-memory bug ($flag)"
     fi
+    echo "    OK: GenMC caught injected weak-memory bug ($flag, rc=42)"
   done
 fi
 

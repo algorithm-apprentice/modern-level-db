@@ -390,7 +390,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/genmc/install
-          key: genmc-v0.17.0-29b03a6-ubuntu-24.04-llvm18
+          key: genmc-v0.17.0-29b03a6-ubuntu-24.04-llvm18-v2
       - name: Install GenMC runtime dependencies
         if: env.RUN_FULL_CI == 'true'
         run: |
@@ -412,6 +412,12 @@ jobs:
             -DCMAKE_INSTALL_PREFIX="$HOME/.cache/genmc/install"
           cmake --build /tmp/genmc-build --parallel
           cmake --install /tmp/genmc-build
+          # GenMC v0.17.0's cmake --install omits extensionless C++ runtime headers
+          # (atomic, cassert, cstdio, cstdlib, thread); install them explicitly so the
+          # cached prefix is completely self-contained without /tmp/genmc-src.
+          cp -aL /tmp/genmc-src/lli/runtime-include/c/* \
+            "$HOME/.cache/genmc/install/include/genmc/runtime/"
+          rm -rf /tmp/genmc-src /tmp/genmc-build
       - name: Run GenMC weak-memory proofs and negative self-tests
         if: env.RUN_FULL_CI == 'true'
         run: bash formal/genmc/run.sh --self-test
