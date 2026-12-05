@@ -12,7 +12,8 @@ exceptions.
 |---|---|
 | `Database::Open` | Opens or creates one owned database directory |
 | `Put` / `Delete` | Applies one update, optionally with a WAL sync |
-| `Write` | Copies and atomically applies a `WriteBatch` |
+| `DeleteRange` | Atomically deletes all keys in the half-open interval `[begin, end)` (`begin >= end` is a no-op) with MVCC snapshot isolation and bottommost compaction space reclamation ([ADR-0108](../adr/0108-delete-range-and-fragmented-range-tombstones.md)) |
+| `Write` | Copies and atomically applies a `WriteBatch` (supporting `Put`, `Delete`, and `DeleteRange`) |
 | `WriteExclusive` | Exclusively borrows a batch during the call; no concurrent access to that batch |
 | `Get` | Returns presence plus reusable or owning value output |
 | `MultiGet` | Evaluates a batch of keys at one consistent sequence using sorted SSTable/data-block coalescing and a bounded read worker pool |
@@ -112,7 +113,7 @@ does not relax checked batch framing or replay sequence ordering.
 | `block_cache` | null | Retain a supplied decoded-block cache instead of creating an 8 MiB cache |
 | `clock` | null | Retain a supplied monotonic clock instead of using the system clock |
 | `executor` | null | Retain a supplied executor instead of creating separate Flush and Compaction serial workers |
-| `bloom_filter_layout` | Automatic | Full-table filtering for the known bytewise comparator; explicit BlockBased or FullTable selects the writer layout |
+| `bloom_filter_layout` | Automatic | Full-table filtering for the known bytewise comparator; explicit `BlockBased`, `FullTable`, or `Ribbon` (`FullRibbon1`, ~22-26% smaller filters) selects the writer layout; readers auto-detect all three ([ADR-0109](../adr/0109-range-scan-and-ribbon-filter-optimizations.md)) |
 | `reuse_table_readers` | `false` | Bounded weak point-read hints; false preserves ordinary table-cache maintenance |
 | `max_write_buffer_number` | `2` | Total write-buffer count (1 active mutable memtable plus queued immutables flushed FIFO); clipped to 2 through 64 |
 | `cache_index_and_filter_blocks` | `false` | Store heap-allocated SSTable index and filter blocks inside `block_cache` (subject to eviction) rather than pinning them inline per open `Table` |
@@ -236,9 +237,15 @@ requires `Options::prefix_extractor` (otherwise `NewIterator` returns
 `InvalidArgument`), restricts `Seek()` and subsequent `Next()`/`Prev()` steps to
 keys sharing an in-domain seek target's prefix, and prunes open SSTables via
 `PrefixBloom1` before iterator index or data-block seeks; out-of-domain seeks,
-`SeekToFirst()`, and `SeekToLast()` preserve total-order scanning. See
-[ADR-0096](../adr/0096-lockfree-iterators-range-bounds-and-runtime-stats.md) and
-[ADR-0099](../adr/0099-prefix-bloom-filters.md).
+`SeekToFirst()`, and `SeekToLast()` preserve total-order scanning. Setting
+`readahead_size` configures an explicit per-iterator sequential readahead
+window in bytes for non-mapped SSTable scans; leaving `readahead_size = 0`
+enables automatic exponential readahead (`8 KiB` up to `256 KiB` after two
+consecutive adjacent non-cached block reads, resetting on `Seek*`/`Prev()` and
+bypassed for zero-copy mmap or `BlockCache` hits). See
+[ADR-0096](../adr/0096-lockfree-iterators-range-bounds-and-runtime-stats.md),
+[ADR-0099](../adr/0099-prefix-bloom-filters.md), and
+[ADR-0109](../adr/0109-range-scan-and-ribbon-filter-optimizations.md).
 
 `WriteOptions::sync=true` flushes the committed WAL contents before the write
 is acknowledged. It does not turn the whole database into a transaction and
