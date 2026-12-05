@@ -83,6 +83,7 @@ Full CI includes:
 | Compatibility | Model, golden, differential, crash, and recovery evidence |
 | Windows compatibility | Native Debug/Release cross-open and process recovery |
 | ASan/UBSan and TSan | Memory/undefined diagnostics (`asan`) and Linux `clang-19` concurrency race detection (`tsan` over unit, public-API, and model suites) |
+| Formal GenMC (`formal-genmc`) | Exhaustive C++23 RC11 weak-memory model checking (`formal/genmc/run.sh --self-test`) across all 6 lock-free concurrency protocols plus 8 negative bug-injection self-tests ([ADR-0104](../adr/0104-genmc-weak-memory-formal-verification.md)) |
 | Fuzz | Bounded codec/parser and stateful engine campaigns |
 | Ordinary benchmarks | Severe-regression gate on POSIX plus `benchmark.multicore_smoke` |
 | Windows benchmark | Copied/mapped diagnostic baseline with bound policy plus `benchmark.multicore_smoke` |
