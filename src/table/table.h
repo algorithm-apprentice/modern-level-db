@@ -44,6 +44,9 @@ struct TableOptions {
     // When true, inspects the metaindex for `"modern_leveldb.range_del"` even
     // when filter_policy is nullopt.
     bool load_range_deletions = false;
+    // When true, inspects the metaindex for `"modern_leveldb.index_type"` even
+    // when filter_policy is nullopt and load_range_deletions is false.
+    bool load_partitioned_index = false;
 };
 
 struct TableReadOptions {
@@ -128,6 +131,14 @@ public:
     [[nodiscard]] Result<std::uint64_t> ApproximateOffsetOf(
         const ByteView& key, const TableReadOptions& options = {}) const;
 
+    // Returns whether this table uses a two-level partitioned index block.
+    [[nodiscard]] bool has_two_level_index() const noexcept { return two_level_index_; }
+
+    // Returns whether this table uses a partitioned whole-key filter.
+    [[nodiscard]] bool has_partitioned_filter() const noexcept {
+        return partitioned_filter_index_.has_value() || has_cached_partitioned_filter_index_;
+    }
+
     // Returns whether this table contains any range deletions.
     [[nodiscard]] bool has_range_deletions() const noexcept { return range_tombstones_ != nullptr; }
 
@@ -139,12 +150,15 @@ public:
     }
 
 private:
+    struct PartitionedFilterCursor;
+
     Table(std::unique_ptr<RandomAccessFile> file, std::uint64_t blocks_end,
           const InternalKeyComparator& comparator, BlockKeyFormat block_key_format,
-          std::optional<Block> index, BlockHandle index_handle,
+          bool two_level_index, std::optional<Block> index, BlockHandle index_handle,
           std::optional<FilterBlockReader> filter, std::optional<FullFilterReader> full_filter,
           std::optional<RibbonFilterReader> ribbon_filter,
-          std::optional<FullFilterReader> prefix_filter,
+          std::optional<Block> partitioned_filter_index, bool partitioned_filter_is_ribbon,
+          bool has_cached_partitioned_filter_index, std::optional<FullFilterReader> prefix_filter,
           std::optional<BlockHandle> cached_filter_handle,
           std::optional<FilterBlockMetadata> cached_filter_meta,
           std::optional<FullFilterMetadata> cached_full_filter_meta,
@@ -157,8 +171,18 @@ private:
     [[nodiscard]] SequenceNumber RangeTombstoneSeq(const LookupKey& key) const noexcept;
     [[nodiscard]] Result<bool> WholeTableFilterMayMatch(
         const ByteView& user_key, const TableReadOptions& options,
-        std::optional<BlockReference>& cached_filter) const;
+        std::optional<BlockReference>& cached_filter,
+        PartitionedFilterCursor& partitioned_cursor) const;
+    [[nodiscard]] Result<bool> PartitionedFilterMayMatch(
+        const ByteView& user_key, const TableReadOptions& options,
+        PartitionedFilterCursor& cursor) const;
+    [[nodiscard]] Result<const Block*> AcquirePartitionedFilterIndex(
+        const TableReadOptions& options, std::optional<BlockReference>& holder) const;
+    [[nodiscard]] Result<BlockReference> ReadPartitionedFilterBlock(
+        BlockHandle part_handle, const TableReadOptions& options) const;
     [[nodiscard]] Result<BlockReference> ReadIndexBlock(const TableReadOptions& options) const;
+    [[nodiscard]] Result<BlockReference> ReadLeafIndexBlock(
+        BlockHandle leaf_handle, const TableReadOptions& options) const;
     [[nodiscard]] Result<BlockReference> ReadCachedFullFilterBlock(
         std::uint64_t key_offset, BlockHandle handle, const FullFilterMetadata& expected_meta,
         const TableReadOptions& options) const;
@@ -186,11 +210,15 @@ private:
     const InternalKeyComparator* comparator_;
     const Comparator* block_comparator_;
     BlockKeyFormat block_key_format_;
+    bool two_level_index_;
     std::optional<Block> index_;
     BlockHandle index_handle_;
     std::optional<FilterBlockReader> filter_;
     std::optional<FullFilterReader> full_filter_;
     std::optional<RibbonFilterReader> ribbon_filter_;
+    std::optional<Block> partitioned_filter_index_;
+    bool partitioned_filter_is_ribbon_;
+    bool has_cached_partitioned_filter_index_;
     std::optional<FullFilterReader> prefix_filter_;
     std::optional<BlockHandle> cached_filter_handle_;
     std::optional<FilterBlockMetadata> cached_filter_meta_;
@@ -287,7 +315,12 @@ private:
     };
 
     void DetachData() noexcept;
+    void DetachLeafIndex() noexcept;
     [[nodiscard]] Status EnsureIndex();
+    [[nodiscard]] Block::Iterator& ActiveIndex() noexcept;
+    [[nodiscard]] Status LoadLeafIndex(std::optional<Edge> edge);
+    [[nodiscard]] Status AdvanceIndex();
+    [[nodiscard]] Status RetreatIndex();
     // Reads the data block at the index position, or leaves the iterator
     // invalid if the index is.
     [[nodiscard]] Status LoadBlock();
@@ -300,6 +333,11 @@ private:
     // Keeps a cached index block alive while index_ borrows it; declared before index_.
     std::optional<BlockReference> index_block_;
     std::optional<Block::Iterator> index_;
+    // For two-level partitioned index tables: leaf_index_block_ outlives leaf_index_.
+    ByteView leaf_index_handle_;
+    std::optional<BlockReference> leaf_index_block_;
+    std::optional<Block::Iterator> leaf_index_;
+    bool leaf_index_active_ = false;
     // Index values borrow immutable table or cached-index bytes, so this view survives moves.
     ByteView block_handle_;
     // The current data block outlives its iterator, which is declared after it.

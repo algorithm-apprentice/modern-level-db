@@ -28,7 +28,11 @@ TableBuilder::TableBuilder(std::unique_ptr<WritableFile> file,
       compression_(options.compression),
       zstd_compression_level_(options.zstd_compression_level),
       data_block_(options.restart_interval),
-      index_block_(1) {
+      index_block_(1),
+      top_index_block_(1),
+      filter_index_block_(1),
+      partition_filters_and_index_(options.partition_filters_and_index),
+      metadata_block_size_(std::max<std::size_t>(256U, options.metadata_block_size)) {
     if (file_ == nullptr) {
         first_error_ = Error::InvalidArgument("table builder has no file");
     }
@@ -44,12 +48,31 @@ TableBuilder::TableBuilder(std::unique_ptr<WritableFile> file,
         return;
     }
     if (options.filter_policy.has_value()) {
+        filter_policy_ = *options.filter_policy;
         if (options.filter_layout == FilterLayout::Ribbon) {
             ribbon_filter_.emplace(*options.filter_policy);
-            filter_key_.assign(FullRibbonMetaKey);
+            if (partition_filters_and_index_) {
+                partitioned_filter_ = true;
+                filter_key_.assign(PartitionedRibbonMetaKey);
+                const std::size_t eff_bits = std::max<std::size_t>(
+                    1U, (std::size_t{options.filter_policy->bits_per_key()} * 73U + 99U) / 100U);
+                partition_filter_key_limit_ =
+                    std::max<std::size_t>(1U, (metadata_block_size_ * 8U) / eff_bits);
+            } else {
+                filter_key_.assign(FullRibbonMetaKey);
+            }
         } else if (options.filter_layout == FilterLayout::FullTable) {
             full_filter_.emplace(*options.filter_policy);
-            filter_key_.assign(FullFilterMetaKey);
+            if (partition_filters_and_index_) {
+                partitioned_filter_ = true;
+                filter_key_.assign(PartitionedFullFilterMetaKey);
+                const std::size_t eff_bits =
+                    std::max<std::size_t>(1U, std::size_t{options.filter_policy->bits_per_key()});
+                partition_filter_key_limit_ =
+                    std::max<std::size_t>(1U, (metadata_block_size_ * 8U) / eff_bits);
+            } else {
+                filter_key_.assign(FullFilterMetaKey);
+            }
         } else {
             filter_block_.emplace(*options.filter_policy);
             static_cast<void>(filter_block_->StartBlock(0));
@@ -111,11 +134,23 @@ Status TableBuilder::AddRangeDeletion(ByteView begin, ByteView end, SequenceNumb
 }
 
 Status TableBuilder::AddValid(ByteView key, ByteView value) {
-    if (!AddFilterKey(key)) {
-        return FirstError();
+    bool same_user_key = false;
+    if (entry_count_ > 0 &&
+        (full_filter_.has_value() || ribbon_filter_.has_value() || prefix_filter_.has_value())) {
+        const ByteView user_key = key.first(key.size() - InternalKeyTrailerSize);
+        const ByteView previous_user_key =
+            ByteView(last_key_).first(last_key_.size() - InternalKeyTrailerSize);
+        same_user_key = std::ranges::equal(user_key, previous_user_key);
     }
 
     FinishPendingIndexEntry(key);
+    if (first_error_.has_value()) {
+        return FirstError();
+    }
+    if (!AddFilterKey(key, same_user_key)) {
+        return FirstError();
+    }
+
     AppendDataEntry(key, value);
     if (!FlushDataBlockIfNeeded()) {
         return FirstError();
@@ -123,27 +158,40 @@ Status TableBuilder::AddValid(ByteView key, ByteView value) {
     return {};
 }
 
-bool TableBuilder::AddFilterKey(ByteView key) {
+bool TableBuilder::AddFilterKey(ByteView key, bool same_user_key) {
     if (!full_filter_.has_value() && !ribbon_filter_.has_value() && !filter_block_.has_value()) {
         return true;
     }
     const ByteView user_key = key.first(key.size() - InternalKeyTrailerSize);
-    bool same_user_key = false;
-    if (entry_count_ > 0 &&
-        (full_filter_.has_value() || ribbon_filter_.has_value() || prefix_filter_.has_value())) {
-        const ByteView previous_user_key =
-            ByteView(last_key_).first(last_key_.size() - InternalKeyTrailerSize);
-        same_user_key = std::ranges::equal(user_key, previous_user_key);
-    }
     if (ribbon_filter_.has_value()) {
         if (!same_user_key) {
+            if (partitioned_filter_ && partition_filter_keys_ >= partition_filter_key_limit_) {
+                FlushFilterPartition();
+                if (first_error_.has_value()) {
+                    return false;
+                }
+            }
             ribbon_filter_->AddKey(user_key);
+            if (partitioned_filter_) {
+                ++partition_filter_keys_;
+                last_filter_user_key_.assign(user_key.begin(), user_key.end());
+            }
         }
     } else if (full_filter_.has_value()) {
         // Separate statements keep each Status temporary unconditional; see ADR-0019.
         if (!same_user_key) {
+            if (partitioned_filter_ && partition_filter_keys_ >= partition_filter_key_limit_) {
+                FlushFilterPartition();
+                if (first_error_.has_value()) {
+                    return false;
+                }
+            }
             if (!Record(full_filter_->AddKey(user_key))) {
                 return false;
+            }
+            if (partitioned_filter_) {
+                ++partition_filter_keys_;
+                last_filter_user_key_.assign(user_key.begin(), user_key.end());
             }
         }
     } else if (!Record(filter_block_->AddKey(user_key))) {
@@ -216,6 +264,50 @@ void TableBuilder::AddPendingIndexEntry() {
     AppendBlockHandle(handle, pending_handle_);
     index_block_.Add(last_key_, handle);
     pending_index_entry_ = false;
+    if (partition_filters_and_index_) {
+        last_index_key_ = last_key_;
+        if (index_block_.CurrentSizeEstimate() >= metadata_block_size_) {
+            FlushIndexPartition();
+        }
+    }
+}
+
+void TableBuilder::FlushIndexPartition() {
+    if (index_block_.empty()) {
+        return;
+    }
+    BlockHandle leaf_handle{};
+    WriteBlock(index_block_.Finish(), leaf_handle);
+    index_block_.Reset();
+    if (!first_error_.has_value()) {
+        std::vector<std::byte> encoded_handle;
+        AppendBlockHandle(encoded_handle, leaf_handle);
+        top_index_block_.Add(last_index_key_, encoded_handle);
+        if (filter_block_.has_value()) {
+            Record(filter_block_->StartBlock(file_size_));
+        }
+    }
+}
+
+void TableBuilder::FlushFilterPartition() {
+    if (partition_filter_keys_ == 0) {
+        return;
+    }
+    BlockHandle part_handle{};
+    const ByteView payload =
+        ribbon_filter_.has_value() ? ribbon_filter_->Finish() : full_filter_->Finish();
+    WriteRawBlock(payload, BlockCompression::None, part_handle);
+    if (!first_error_.has_value()) {
+        std::vector<std::byte> encoded_handle;
+        AppendBlockHandle(encoded_handle, part_handle);
+        filter_index_block_.Add(last_filter_user_key_, encoded_handle);
+    }
+    if (ribbon_filter_.has_value()) {
+        ribbon_filter_.emplace(*filter_policy_);
+    } else {
+        full_filter_.emplace(*filter_policy_);
+    }
+    partition_filter_keys_ = 0;
 }
 
 void TableBuilder::WriteDataBlock() {
@@ -255,7 +347,18 @@ void TableBuilder::WriteRawBlock(ByteView contents, BlockCompression type, Block
 }
 
 void TableBuilder::AddFilterIndexEntry(BlockBuilder& metaindex) {
-    if (filter_block_.has_value() || full_filter_.has_value() || ribbon_filter_.has_value()) {
+    if (partitioned_filter_) {
+        FlushFilterPartition();
+        if (!first_error_.has_value()) {
+            BlockHandle filter_index_handle{};
+            WriteBlock(filter_index_block_.Finish(), filter_index_handle);
+            if (!first_error_.has_value()) {
+                std::vector<std::byte> handle;
+                AppendBlockHandle(handle, filter_index_handle);
+                metaindex.Add(AsBytes(filter_key_), handle);
+            }
+        }
+    } else if (filter_block_.has_value() || full_filter_.has_value() || ribbon_filter_.has_value()) {
         BlockHandle filter_handle{};
         const ByteView payload = ribbon_filter_.has_value()
                                      ? ribbon_filter_->Finish()
@@ -267,7 +370,7 @@ void TableBuilder::AddFilterIndexEntry(BlockBuilder& metaindex) {
         metaindex.Add(AsBytes(filter_key_), handle);
     }
     // PrefixFilterMetaKeyPrefix ("filter.modern_leveldb.PrefixBloom1.") sorts
-    // strictly after BuiltinBloomFilter2, FullBloom1, and FullRibbon1 bytewise.
+    // strictly after BuiltinBloomFilter2, FullBloom1, FullRibbon1, PartBloom1, and PartRibbon1.
     if (!first_error_.has_value() && prefix_filter_.has_value()) {
         BlockHandle prefix_handle{};
         WriteRawBlock(prefix_filter_->Finish(), BlockCompression::None, prefix_handle);
@@ -309,6 +412,9 @@ void TableBuilder::AddRangeDeletionIndexEntry(BlockBuilder& metaindex) {
 BlockHandle TableBuilder::WriteMetaindex() {
     BlockBuilder metaindex(restart_interval_);
     AddFilterIndexEntry(metaindex);
+    if (!first_error_.has_value() && partition_filters_and_index_ && entry_count_ > 0) {
+        metaindex.Add(AsBytes(TwoLevelIndexMetaKey), AsBytes(TwoLevelIndexMetaValue));
+    }
     AddRangeDeletionIndexEntry(metaindex);
     BlockHandle handle{};
     WriteBlock(metaindex.Finish(), handle);
@@ -325,7 +431,12 @@ void TableBuilder::AddFinalIndexEntry() {
 BlockHandle TableBuilder::WriteIndex() {
     AddFinalIndexEntry();
     BlockHandle handle{};
-    WriteBlock(index_block_.Finish(), handle);
+    if (partition_filters_and_index_ && entry_count_ > 0) {
+        FlushIndexPartition();
+        WriteBlock(top_index_block_.Finish(), handle);
+    } else {
+        WriteBlock(index_block_.Finish(), handle);
+    }
     return handle;
 }
 

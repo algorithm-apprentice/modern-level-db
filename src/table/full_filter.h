@@ -16,6 +16,7 @@
 namespace modern_leveldb {
 
 inline constexpr std::string_view FullFilterMetaKey = "filter.modern_leveldb.FullBloom1";
+inline constexpr std::string_view PartitionedFullFilterMetaKey = "filter.modern_leveldb.PartBloom1";
 inline constexpr std::string_view PrefixFilterMetaKeyPrefix = "filter.modern_leveldb.PrefixBloom1.";
 
 [[nodiscard]] std::string PrefixFilterMetaKey(std::string_view extractor_name);
@@ -78,6 +79,8 @@ public:
     [[nodiscard]] bool KeyMayMatch(ByteView user_key) const noexcept;
     [[nodiscard]] static bool KeyMayMatch(ByteView data, const FullFilterMetadata& metadata,
                                           ByteView user_key) noexcept;
+    // Extracts metadata from already-validated FullFilter bytes (e.g., cached leaf partition).
+    [[nodiscard]] static FullFilterMetadata MetadataTrusted(ByteView data) noexcept;
     [[nodiscard]] FullFilterMetadata metadata() const noexcept {
         return {.regions = regions_, .probes = probes_, .probe = probe_};
     }

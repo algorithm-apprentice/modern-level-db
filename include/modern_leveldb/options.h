@@ -106,6 +106,14 @@ struct Options {
     // in bytes per second, paced via Options::clock. 0 disables rate limiting.
     // Foreground WAL writes are never throttled.
     std::uint64_t background_write_rate_bytes_per_sec = 0;
+    // Enables two-level partitioned SSTable index blocks and partitioned whole-key
+    // filter blocks (FullBloom or Ribbon per partition), bounding Table::Open
+    // memory and demand-caching individual partitions in BlockCache. Readers
+    // auto-detect both single-level and partitioned tables.
+    bool partition_filters_and_index = false;
+    // Target uncompressed size in bytes per index and filter partition block
+    // when partition_filters_and_index is true. Clamped to [256 B, 4 MiB].
+    std::size_t metadata_block_size = std::size_t{4} << 10U;
 };
 
 struct ReadOptions {

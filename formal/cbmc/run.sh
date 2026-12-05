@@ -29,6 +29,7 @@ CASES=(
   "table_format_and_internal_key_check.c|--unsigned-overflow-check --unwindset EncodeVarint64.0:11,ConsumeVarint64.0:11,DecodeFixed64.0:9,DecodeFooter.0:41,CompareBytewise.0:5,InitSymInternalKey.0:5,main.0:49"
   "range_tombstone_check.c|--unsigned-overflow-check --unwind 8"
   "ribbon_filter_check.c|--unsigned-overflow-check --unwind 9"
+  "partitioned_index_filter_check.c|--unsigned-overflow-check --unwind 6"
 )
 
 SELF_TEST=0
@@ -69,4 +70,4 @@ if [ "$SELF_TEST" = "1" ]; then
 fi
 
 echo ""
-echo "ALL CBMC BOUNDED SYMBOLIC VERIFICATION PROOFS PASSED (8/8 codecs)."
+echo "ALL CBMC BOUNDED SYMBOLIC VERIFICATION PROOFS PASSED (9/9 codecs)."

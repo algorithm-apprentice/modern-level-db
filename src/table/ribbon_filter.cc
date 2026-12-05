@@ -335,6 +335,16 @@ RibbonFilterReader::RibbonFilterReader(BlockContents contents,
                                        RibbonFilterMetadata metadata) noexcept
     : contents_(std::move(contents)), metadata_(metadata) {}
 
+RibbonFilterMetadata RibbonFilterReader::MetadataTrusted(ByteView data) noexcept {
+    return RibbonFilterMetadata{
+        .seed = DecodeFixed32(data.subspan<4, 4>()),
+        .num_starts = DecodeFixed32(data.subspan<8, 4>()),
+        .num_blocks = DecodeFixed32(data.subspan<12, 4>()),
+        .result_bits = std::to_integer<std::uint8_t>(data[16]),
+        .probe = ribbon_filter_detail::RuntimeProbe(),
+    };
+}
+
 bool RibbonFilterReader::KeyMayMatch(ByteView data, const RibbonFilterMetadata& metadata,
                                      ByteView user_key) noexcept {
     if (metadata.result_bits == 0) {

@@ -117,6 +117,14 @@ FullFilterReader::FullFilterReader(BlockContents contents, std::uint32_t regions
       probes_(probes),
       probe_(full_filter_detail::RuntimeProbe()) {}
 
+FullFilterMetadata FullFilterReader::MetadataTrusted(ByteView data) noexcept {
+    return FullFilterMetadata{
+        .regions = DecodeFixed32(data.subspan<8, 4>()),
+        .probes = std::to_integer<std::uint32_t>(data[4]),
+        .probe = full_filter_detail::RuntimeProbe(),
+    };
+}
+
 bool FullFilterReader::KeyMayMatch(ByteView data, const FullFilterMetadata& metadata,
                                    ByteView user_key) noexcept {
     const auto region = RegionOf(Hash32(user_key, BucketSeed), metadata.regions);
