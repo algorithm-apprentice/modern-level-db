@@ -83,7 +83,15 @@ Status Finish(std::optional<Error> first) {
     return {};
 }
 
-std::string KindText(ValueKind kind) { return kind == ValueKind::Deletion ? "deletion" : "value"; }
+std::string KindText(ValueKind kind) {
+    if (kind == ValueKind::Deletion) {
+        return "deletion";
+    }
+    if (kind == ValueKind::RangeDeletion) {
+        return "range_deletion";
+    }
+    return "value";
+}
 
 void AppendInternalKey(std::string& output, const InternalKey& key) {
     output += "{user_key='";
@@ -195,7 +203,13 @@ void AppendDiagnosticNumberField(std::string& output, std::string_view name, std
 
 std::string WriteBatchEntryPrefix(const WriteBatchEntry& entry) {
     std::string prefix = "  ";
-    prefix += entry.kind == ValueKind::Value ? "put" : "delete";
+    if (entry.kind == ValueKind::Value) {
+        prefix += "put";
+    } else if (entry.kind == ValueKind::RangeDeletion) {
+        prefix += "delete_range";
+    } else {
+        prefix += "delete";
+    }
     AppendDiagnosticNumberField(prefix, "sequence", entry.sequence);
     return prefix;
 }
@@ -216,7 +230,7 @@ void AppendDiagnosticKindField(std::string& output, ValueKind kind) {
 std::string FormatWriteBatchEntry(const WriteBatchEntry& entry) {
     std::string line = WriteBatchEntryPrefix(entry);
     AppendDiagnosticBytesField(line, "key", entry.key);
-    if (entry.kind == ValueKind::Value) {
+    if (ValueKindHasValuePayload(entry.kind)) {
         AppendDiagnosticBytesField(line, "value", entry.value);
     }
     return line;

@@ -23,6 +23,7 @@ extern size_t nondet_size_t(void);
 #define WRITE_BATCH_HEADER_SIZE 12U
 #define VALUE_KIND_DELETION 0U
 #define VALUE_KIND_VALUE 1U
+#define VALUE_KIND_RANGE_DELETION 7U
 
 static uint32_t DecodeFixed32(const uint8_t* p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8U) | ((uint32_t)p[2] << 16U) |
@@ -73,13 +74,14 @@ static bool ValidateBatchRecords(const uint8_t* rem, size_t rem_size, uint32_t c
         uint8_t kind = rem[0];
         rem += 1;
         rem_size -= 1;
-        if (kind != VALUE_KIND_DELETION && kind != VALUE_KIND_VALUE) {
+        if (kind != VALUE_KIND_DELETION && kind != VALUE_KIND_VALUE &&
+            kind != VALUE_KIND_RANGE_DELETION) {
             return false;
         }
         if (!ConsumeLengthPrefixedChecked(&rem, &rem_size)) {
             return false;
         }
-        if (kind == VALUE_KIND_VALUE) {
+        if (kind == VALUE_KIND_VALUE || kind == VALUE_KIND_RANGE_DELETION) {
             if (!ConsumeLengthPrefixedChecked(&rem, &rem_size)) {
                 return false;
             }
@@ -144,12 +146,13 @@ int main(void) {
         const uint8_t* cursor = body;
         for (uint32_t i = 0; i < count; ++i) {
             uint8_t kind = *cursor++;
-            assert(kind == VALUE_KIND_DELETION || kind == VALUE_KIND_VALUE);
+            assert(kind == VALUE_KIND_DELETION || kind == VALUE_KIND_VALUE ||
+                   kind == VALUE_KIND_RANGE_DELETION);
             const uint8_t* key = NULL;
             uint32_t key_len = 0;
             ConsumeLengthPrefixedTrusted(&cursor, &key, &key_len);
             assert(key >= body && key + key_len <= buf + len);
-            if (kind == VALUE_KIND_VALUE) {
+            if (kind == VALUE_KIND_VALUE || kind == VALUE_KIND_RANGE_DELETION) {
                 const uint8_t* val = NULL;
                 uint32_t val_len = 0;
                 ConsumeLengthPrefixedTrusted(&cursor, &val, &val_len);

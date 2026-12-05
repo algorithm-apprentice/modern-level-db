@@ -262,21 +262,17 @@ Status ReadNamedFullFilter(const RandomAccessFile& file, std::uint64_t blocks_en
 
 // Select one recognized whole-key filter layout and, when configured, the
 // matching prefix filter; unselected metadata is not decoded.
-Status ReadFilters(const RandomAccessFile& file, std::uint64_t blocks_end, BlockHandle metaindex,
-                   BloomFilterPolicy policy, const PrefixExtractor* prefix_extractor,
-                   TableFilters& filters) {
-    Result<Block> meta = ReadValidatedMetaindex(file, blocks_end, metaindex);
-    if (!meta.has_value()) {
-        return std::unexpected(std::move(meta).error());
-    }
-    Status full = ReadNamedFullFilter(file, blocks_end, *meta, FullFilterMetaKey, filters.handle,
+Status ReadFiltersFromMeta(const RandomAccessFile& file, std::uint64_t blocks_end,
+                           const Block& meta, BloomFilterPolicy policy,
+                           const PrefixExtractor* prefix_extractor, TableFilters& filters) {
+    Status full = ReadNamedFullFilter(file, blocks_end, meta, FullFilterMetaKey, filters.handle,
                                       filters.full);
     if (!full.has_value()) {
         return std::unexpected(std::move(full).error());
     }
     if (!filters.full.has_value()) {
         Result<std::optional<BlockHandle>> handle =
-            FindFilterHandle(*meta, FilterMetaindexKey(policy));
+            FindFilterHandle(meta, FilterMetaindexKey(policy));
         if (!handle.has_value()) {
             return std::unexpected(std::move(handle).error());
         }
@@ -291,7 +287,7 @@ Status ReadFilters(const RandomAccessFile& file, std::uint64_t blocks_end, Block
     }
     if (prefix_extractor != nullptr) {
         Status prefix =
-            ReadNamedFullFilter(file, blocks_end, *meta,
+            ReadNamedFullFilter(file, blocks_end, meta,
                                 PrefixFilterMetaKey(prefix_extractor->Name()),
                                 filters.prefix_handle, filters.prefix);
         if (!prefix.has_value()) {
@@ -299,6 +295,52 @@ Status ReadFilters(const RandomAccessFile& file, std::uint64_t blocks_end, Block
         }
     }
     return {};
+}
+
+struct RangeDelCollector {
+    std::vector<RangeTombstone>* raw;
+
+    Status operator()(ByteView key, ByteView value) const {
+        const Result<InternalKeyView> parsed = ParseInternalKey(key);
+        if (!parsed.has_value()) {
+            return std::unexpected(parsed.error());
+        }
+        if (parsed->kind != ValueKind::RangeDeletion) {
+            return std::unexpected(
+                Error::Corruption("range deletion block contains non-range-deletion entry"));
+        }
+        raw->push_back({.start = std::vector<std::byte>(parsed->user_key.begin(),
+                                                        parsed->user_key.end()),
+                        .end = std::vector<std::byte>(value.begin(), value.end()),
+                        .sequence = parsed->sequence});
+        return {};
+    }
+};
+
+Result<std::shared_ptr<const FragmentedRangeTombstoneList>> ReadRangeDeletionsFromMeta(
+    const RandomAccessFile& file, std::uint64_t blocks_end, const Block& meta,
+    const Comparator& user_comparator) {
+    Result<std::optional<BlockHandle>> handle = FindFilterHandle(meta, RangeDelMetaKey);
+    if (!handle.has_value()) {
+        return std::unexpected(std::move(handle).error());
+    }
+    if (!handle->has_value()) {
+        return std::shared_ptr<const FragmentedRangeTombstoneList>();
+    }
+    Result<Block> block = ReadBlock(file, blocks_end, **handle);
+    if (!block.has_value()) {
+        return std::unexpected(std::move(block).error());
+    }
+    std::vector<RangeTombstone> raw;
+    const Status valid = block->ValidateEntries(RangeDelCollector{&raw});
+    if (!valid.has_value()) {
+        return std::unexpected(valid.error());
+    }
+    auto list = std::make_shared<FragmentedRangeTombstoneList>(raw, user_comparator);
+    if (list->empty()) {
+        return std::shared_ptr<const FragmentedRangeTombstoneList>();
+    }
+    return std::shared_ptr<const FragmentedRangeTombstoneList>(std::move(list));
 }
 
 }  // namespace
@@ -329,12 +371,26 @@ Result<std::unique_ptr<Table>> Table::Open(std::unique_ptr<RandomAccessFile> fil
     }
 
     TableFilters filters;
-    if (options.filter_policy.has_value()) {
-        const Status loaded = ReadFilters(*file, blocks_end, footer->metaindex,
-                                          *options.filter_policy, options.prefix_extractor, filters);
-        if (!loaded.has_value()) {
-            return std::unexpected(loaded.error());
+    std::shared_ptr<const FragmentedRangeTombstoneList> range_tombstones;
+    if (options.filter_policy.has_value() || options.load_range_deletions) {
+        Result<Block> meta = ReadValidatedMetaindex(*file, blocks_end, footer->metaindex);
+        if (!meta.has_value()) {
+            return std::unexpected(std::move(meta).error());
         }
+        if (options.filter_policy.has_value()) {
+            const Status loaded = ReadFiltersFromMeta(*file, blocks_end, *meta,
+                                                      *options.filter_policy,
+                                                      options.prefix_extractor, filters);
+            if (!loaded.has_value()) {
+                return std::unexpected(loaded.error());
+            }
+        }
+        Result<std::shared_ptr<const FragmentedRangeTombstoneList>> loaded_rdel =
+            ReadRangeDeletionsFromMeta(*file, blocks_end, *meta, comparator.user_comparator());
+        if (!loaded_rdel.has_value()) {
+            return std::unexpected(std::move(loaded_rdel).error());
+        }
+        range_tombstones = std::move(*loaded_rdel);
     }
 
     const std::uint64_t cache_id =
@@ -400,7 +456,7 @@ Result<std::unique_ptr<Table>> Table::Open(std::unique_ptr<RandomAccessFile> fil
         footer->index, std::move(filters.legacy), std::move(filters.full),
         std::move(filters.prefix), cached_filter_handle, cached_filter_meta,
         cached_full_filter_meta, cached_prefix_filter_handle, cached_prefix_filter_meta,
-        options.block_cache, cache_id, meta_cache_id));
+        std::move(range_tombstones), options.block_cache, cache_id, meta_cache_id));
     // GCOVR_EXCL_STOP
     return table;
 }
@@ -415,8 +471,10 @@ Table::Table(std::unique_ptr<RandomAccessFile> file, std::uint64_t blocks_end,
              std::optional<FilterBlockMetadata> cached_filter_meta,
              std::optional<FullFilterMetadata> cached_full_filter_meta,
              std::optional<BlockHandle> cached_prefix_filter_handle,
-             std::optional<FullFilterMetadata> cached_prefix_filter_meta, BlockCache* block_cache,
-             std::uint64_t cache_id, std::uint64_t meta_cache_id) noexcept
+             std::optional<FullFilterMetadata> cached_prefix_filter_meta,
+             std::shared_ptr<const FragmentedRangeTombstoneList> range_tombstones,
+             BlockCache* block_cache, std::uint64_t cache_id,
+             std::uint64_t meta_cache_id) noexcept
     : file_(std::move(file)),
       blocks_end_(blocks_end),
       comparator_(&comparator),
@@ -434,16 +492,30 @@ Table::Table(std::unique_ptr<RandomAccessFile> file, std::uint64_t blocks_end,
       cached_full_filter_meta_(cached_full_filter_meta),
       cached_prefix_filter_handle_(cached_prefix_filter_handle),
       cached_prefix_filter_meta_(cached_prefix_filter_meta),
+      range_tombstones_(std::move(range_tombstones)),
       block_cache_(block_cache),
       cache_id_(cache_id),
       meta_cache_id_(meta_cache_id) {}
 // GCOVR_EXCL_STOP
 
+SequenceNumber Table::RangeTombstoneSeq(const LookupKey& key) const noexcept {
+    if (range_tombstones_ == nullptr) {
+        return 0;
+    }
+    const SequenceNumber snapshot =
+        DecodeInternalKeySequence(DecodeInternalKeyTrailer(key.internal_key()));
+    return range_tombstones_->MaxCoveringTombstoneSeq(key.user_key(), snapshot);
+}
+
 Result<TableLookupKind> Table::Get(const LookupKey& key, std::vector<std::byte>& value,
                                    const TableReadOptions& options) const {
+    const SequenceNumber tomb_seq = RangeTombstoneSeq(key);
+    const TableLookupKind miss_kind =
+        tomb_seq > 0 ? TableLookupKind::Deletion : TableLookupKind::Missing;
+
     if (full_filter_.has_value()) {
         if (!full_filter_->KeyMayMatch(key.user_key())) {
-            return TableLookupKind::Missing;
+            return miss_kind;
         }
     } else if (cached_full_filter_meta_.has_value()) {
         const Result<BlockReference> filter_block = ReadCachedFilterBlock(options);
@@ -452,7 +524,7 @@ Result<TableLookupKind> Table::Get(const LookupKey& key, std::vector<std::byte>&
         }
         if (!FullFilterReader::KeyMayMatch(filter_block->block().raw_contents(),
                                            *cached_full_filter_meta_, key.user_key())) {
-            return TableLookupKind::Missing;
+            return miss_kind;
         }
     }
 
@@ -469,12 +541,12 @@ Result<TableLookupKind> Table::Get(const LookupKey& key, std::vector<std::byte>&
     }
     // GCOVR_EXCL_STOP
     if (!index.valid()) {
-        return TableLookupKind::Missing;
+        return miss_kind;
     }
     const BlockHandle handle = IndexHandle(index.value());
     if (filter_.has_value()) {
         if (!filter_->KeyMayMatch(handle.offset, key.user_key())) {
-            return TableLookupKind::Missing;
+            return miss_kind;
         }
     } else if (cached_filter_meta_.has_value()) {
         const Result<BlockReference> filter_block = ReadCachedFilterBlock(options);
@@ -483,7 +555,7 @@ Result<TableLookupKind> Table::Get(const LookupKey& key, std::vector<std::byte>&
         }
         if (!FilterBlockReader::KeyMayMatch(filter_block->block().raw_contents(),
                                             *cached_filter_meta_, handle.offset, key.user_key())) {
-            return TableLookupKind::Missing;
+            return miss_kind;
         }
     }
 
@@ -491,7 +563,7 @@ Result<TableLookupKind> Table::Get(const LookupKey& key, std::vector<std::byte>&
     if (!block.has_value()) {
         return std::unexpected(block.error());
     }
-    return LookupDataBlock(block->block(), key, value);
+    return LookupDataBlock(block->block(), key, value, tomb_seq);
 }
 
 void Table::MultiGet(std::span<TableMultiGetItem> items, const TableReadOptions& options) const {
@@ -509,9 +581,12 @@ void Table::MultiGet(std::span<TableMultiGetItem> items, const TableReadOptions&
 
     for (TableMultiGetItem& item : items) {
         const LookupKey& key = *item.key;
+        const SequenceNumber tomb_seq = RangeTombstoneSeq(key);
+        const TableLookupKind miss_kind =
+            tomb_seq > 0 ? TableLookupKind::Deletion : TableLookupKind::Missing;
         if (full_filter_.has_value()) {
             if (!full_filter_->KeyMayMatch(key.user_key())) {
-                item.result = TableLookupKind::Missing;
+                item.result = miss_kind;
                 continue;
             }
         } else if (cached_full_filter_meta_.has_value()) {
@@ -525,12 +600,12 @@ void Table::MultiGet(std::span<TableMultiGetItem> items, const TableReadOptions&
             }
             if (!FullFilterReader::KeyMayMatch(cached_filter->block().raw_contents(),
                                                *cached_full_filter_meta_, key.user_key())) {
-                item.result = TableLookupKind::Missing;
+                item.result = miss_kind;
                 continue;
             }
         }
         if (index_past_end) {
-            item.result = TableLookupKind::Missing;
+            item.result = miss_kind;
             continue;
         }
         if (!index.has_value()) {
@@ -558,14 +633,14 @@ void Table::MultiGet(std::span<TableMultiGetItem> items, const TableReadOptions&
                 }
                 current_handle.reset();
                 current_block.reset();
-                item.result = TableLookupKind::Missing;
+                item.result = miss_kind;
                 continue;
             }
         }
         const BlockHandle handle = IndexHandle(index->value());
         if (filter_.has_value()) {
             if (!filter_->KeyMayMatch(handle.offset, key.user_key())) {
-                item.result = TableLookupKind::Missing;
+                item.result = miss_kind;
                 continue;
             }
         } else if (cached_filter_meta_.has_value()) {
@@ -580,7 +655,7 @@ void Table::MultiGet(std::span<TableMultiGetItem> items, const TableReadOptions&
             if (!FilterBlockReader::KeyMayMatch(cached_filter->block().raw_contents(),
                                                 *cached_filter_meta_, handle.offset,
                                                 key.user_key())) {
-                item.result = TableLookupKind::Missing;
+                item.result = miss_kind;
                 continue;
             }
         }
@@ -601,33 +676,37 @@ void Table::MultiGet(std::span<TableMultiGetItem> items, const TableReadOptions&
                 data_iter.emplace(current_block->block(), *block_comparator_, block_key_format_);
             }
         }
-        item.result = LookupInBlockIterator(*data_iter, key, *item.value);
+        item.result = LookupInBlockIterator(*data_iter, key, *item.value, tomb_seq);
     }
 }
 
 Result<TableLookupKind> Table::LookupDataBlock(const Block& block, const LookupKey& key,
-                                               std::vector<std::byte>& value) const {
+                                               std::vector<std::byte>& value,
+                                               SequenceNumber tomb_seq) const {
     Block::Iterator entry(block, *block_comparator_, block_key_format_);
-    return LookupInBlockIterator(entry, key, value);
+    return LookupInBlockIterator(entry, key, value, tomb_seq);
 }
 
 Result<TableLookupKind> Table::LookupInBlockIterator(Block::Iterator& entry, const LookupKey& key,
-                                                     std::vector<std::byte>& value) const {
+                                                     std::vector<std::byte>& value,
+                                                     SequenceNumber tomb_seq) const {
+    const TableLookupKind miss_kind =
+        tomb_seq > 0 ? TableLookupKind::Deletion : TableLookupKind::Missing;
     const Status data_sought = entry.Seek(key.internal_key());
     if (!data_sought.has_value()) {
         return std::unexpected(data_sought.error());
     }
     if (!entry.valid()) {
-        return TableLookupKind::Missing;
+        return miss_kind;
     }
     const Result<InternalKeyView> parsed = ParseInternalKey(entry.key());
     if (!parsed.has_value()) {
         return std::unexpected(parsed.error());
     }
     if (comparator_->user_comparator().Compare(parsed->user_key, key.user_key()) != 0) {
-        return TableLookupKind::Missing;
+        return miss_kind;
     }
-    if (parsed->kind == ValueKind::Deletion) {
+    if (parsed->kind == ValueKind::Deletion || tomb_seq > parsed->sequence) {
         return TableLookupKind::Deletion;
     }
     CopyLookupValue(entry.value(), value);

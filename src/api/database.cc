@@ -229,6 +229,16 @@ Status Database::Delete(ByteView key, const WriteOptions& options) {
     return state->engine().Write(batch, options.sync);
 }
 
+Status Database::DeleteRange(ByteView begin, ByteView end, const WriteOptions& options) {
+    detail::DatabaseState* const state = state_.get();
+    if (state == nullptr) {
+        return std::unexpected(MovedFromDatabase("DeleteRange"));
+    }
+    EncodedWriteBatch batch;
+    batch.DeleteRange(begin, end);
+    return state->engine().Write(batch, options.sync);
+}
+
 Status Database::Write(const WriteBatch& batch, const WriteOptions& options) {
     detail::DatabaseState* const state = state_.get();
     if (state == nullptr) {

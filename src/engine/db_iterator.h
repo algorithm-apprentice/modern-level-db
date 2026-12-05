@@ -26,6 +26,10 @@ struct ReadSampling {
     std::function<void(ByteView internal_key)> sample;
 };
 
+// Lazily returns the maximum range-tombstone sequence covering `user_key` at
+// the iterator's read sequence (or 0 if uncovered).
+using RangeDeletionProbe = std::function<Result<SequenceNumber>(const ByteView& user_key)>;
+
 // Presents the newest visible value of each user key at or before a fixed
 // sequence, hiding older versions and deletions. See docs/learning/06-reads-and-iterators.md.
 //
@@ -44,12 +48,14 @@ public:
                SequenceNumber sequence, ReadSampling sampling = {},
                std::optional<std::vector<std::byte>> lower_bound = std::nullopt,
                std::optional<std::vector<std::byte>> upper_bound = std::nullopt,
-               const PrefixExtractor* prefix_extractor = nullptr) noexcept;
+               const PrefixExtractor* prefix_extractor = nullptr,
+               RangeDeletionProbe range_del_probe = {}) noexcept;
     DbIterator(std::unique_ptr<InternalIterator> internal, const Comparator&& user_comparator,
                SequenceNumber sequence, ReadSampling sampling = {},
                std::optional<std::vector<std::byte>> lower_bound = std::nullopt,
                std::optional<std::vector<std::byte>> upper_bound = std::nullopt,
-               const PrefixExtractor* prefix_extractor = nullptr) = delete;
+               const PrefixExtractor* prefix_extractor = nullptr,
+               RangeDeletionProbe range_del_probe = {}) = delete;
 
     DbIterator(const DbIterator&) = delete;
     DbIterator& operator=(const DbIterator&) = delete;
@@ -76,8 +82,9 @@ private:
     [[nodiscard]] Status SeekInternal(ByteView target, bool use_active_prefix);
     [[nodiscard]] Status AdvanceForNext();
     [[nodiscard]] Result<bool> PositionBeforeCurrentUser();
-    [[nodiscard]] bool ConsiderNextEntry(const InternalKeyView& entry, bool& skipping);
-    [[nodiscard]] bool ConsiderPreviousEntry(const InternalKeyView& entry, ValueKind& kind);
+    [[nodiscard]] Result<bool> IsCoveredByRangeDeletion(const InternalKeyView& entry);
+    [[nodiscard]] Result<bool> ConsiderNextEntry(const InternalKeyView& entry, bool& skipping);
+    [[nodiscard]] Result<bool> ConsiderPreviousEntry(const InternalKeyView& entry, ValueKind& kind);
     void FinishReverseScan(ValueKind kind);
     [[nodiscard]] Status FindNextUserEntry(bool skipping);
     [[nodiscard]] Status FindPrevUserEntry();
@@ -103,6 +110,7 @@ private:
     std::vector<std::byte> active_prefix_;
     bool has_active_prefix_ = false;
     ReadSampling sampling_;
+    RangeDeletionProbe range_del_probe_;
     // The bytes to read before the next sample, once the first entry drew it.
     std::optional<std::uint64_t> bytes_until_sample_;
 };

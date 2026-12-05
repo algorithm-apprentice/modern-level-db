@@ -112,22 +112,38 @@ class Outputs {
 public:
     Outputs(FileSystem& file_system, const std::filesystem::path& directory,
             const InternalKeyComparator& comparator, const CompactionOptions& options,
-            TableCache& table_cache, const CompactionHooks& hooks,
-            std::stop_token stop_token) noexcept
+            TableCache& table_cache, const CompactionHooks& hooks, std::stop_token stop_token,
+            const FragmentedRangeTombstoneList* surviving_rdels = nullptr,
+            std::optional<ByteView> stream_lower = std::nullopt) noexcept
         : file_system_(file_system),
           directory_(directory),
           comparator_(comparator),
           options_(options),
           table_cache_(table_cache),
           hooks_(hooks),
-          stop_token_(std::move(stop_token)) {}
+          stop_token_(std::move(stop_token)),
+          surviving_rdels_(surviving_rdels) {
+        if (stream_lower.has_value()) {
+            next_rdel_lower_.emplace(stream_lower->begin(), stream_lower->end());
+        }
+    }
 
     [[nodiscard]] bool open() const noexcept { return builder_.has_value(); }
+    [[nodiscard]] bool has_surviving_rdels() const noexcept { return surviving_rdels_ != nullptr; }
     [[nodiscard]] std::vector<FileMetadata> TakeFinished() noexcept { return std::move(finished_); }
 
     // Adds the entry to the open output, opening one if there is none, and
     // finishes the output once it reaches the target file size.
-    [[nodiscard]] Status Add(ByteView key, ByteView value) {
+    [[nodiscard]] Status Add(ByteView key, ByteView value, ByteView user_key) {
+        const bool same_user_key =
+            has_last_user_key_ &&
+            comparator_.user_comparator().Compare(user_key, last_user_key_) == 0;
+        if (pending_rotate_ && !same_user_key) {
+            const Status finished = FinishWithRangeDelCut(user_key);
+            if (!finished.has_value()) {
+                return finished;
+            }
+        }
         if (!builder_.has_value()) {
             Status opened = Open(key);
             if (!opened.has_value()) {
@@ -138,7 +154,47 @@ public:
         if (!added.has_value()) {
             return added;
         }
+        last_user_key_.assign(user_key.begin(), user_key.end());
+        has_last_user_key_ = true;
         if (builder_->file_size() >= options_.target_file_size) {
+            if (has_surviving_rdels()) {
+                pending_rotate_ = true;
+                return {};
+            }
+            return Finish();
+        }
+        return {};
+    }
+
+    // Finishes the open output at a grandparent boundary before `next_user_key`.
+    [[nodiscard]] Status FinishBeforeBoundary(ByteView next_user_key) {
+        if (comparator_.user_comparator().Compare(next_user_key, last_user_key_) == 0) {
+            pending_rotate_ = true;
+            return {};
+        }
+        return FinishWithRangeDelCut(next_user_key);
+    }
+
+    // Flushes any open output and any remaining surviving range tombstones up to
+    // `stream_upper` (or unbounded when nullopt).
+    [[nodiscard]] Status FinishStream(std::optional<ByteView> stream_upper) {
+        if (has_surviving_rdels()) {
+            const std::optional<ByteView> lower =
+                next_rdel_lower_.has_value() ? std::optional<ByteView>(*next_rdel_lower_)
+                                             : std::nullopt;
+            const std::vector<RangeTombstone> remaining =
+                surviving_rdels_->ClipToRange(lower, stream_upper, 0, true);
+            if (!remaining.empty()) {
+                if (!builder_.has_value()) {
+                    const Status opened = Open(std::nullopt);
+                    if (!opened.has_value()) {
+                        return opened;
+                    }
+                }
+                AppendRangeDeletions(remaining);
+            }
+        }
+        if (builder_.has_value()) {
             return Finish();
         }
         return {};
@@ -146,6 +202,7 @@ public:
 
     // Finishes the open output and checks that its table opens.
     [[nodiscard]] Status Finish() {
+        pending_rotate_ = false;
         const Result<std::uint64_t> finished = FinishBuilder();
         if (!finished.has_value()) {
             return std::unexpected(finished.error());
@@ -161,7 +218,17 @@ public:
     }
 
 private:
-    [[nodiscard]] Status Open(ByteView key) {
+    [[nodiscard]] Status FinishWithRangeDelCut(ByteView cut_user_key) {
+        const std::optional<ByteView> lower =
+            next_rdel_lower_.has_value() ? std::optional<ByteView>(*next_rdel_lower_) : std::nullopt;
+        const std::vector<RangeTombstone> slice =
+            surviving_rdels_->ClipToRange(lower, cut_user_key, 0, true);
+        next_rdel_lower_.emplace(cut_user_key.begin(), cut_user_key.end());
+        AppendRangeDeletions(slice);
+        return Finish();
+    }
+
+    [[nodiscard]] Status Open(std::optional<ByteView> key) {
         number_ = hooks_.new_file_number();
         const std::filesystem::path path = TableFileName(directory_, number_);
         Result<std::unique_ptr<WritableFile>> file = file_system_.OpenWritable(path);
@@ -174,13 +241,36 @@ private:
                                                   stop_token_);
         }
         builder_.emplace(std::move(writable), comparator_, options_.table_options);
-        smallest_.assign(key.begin(), key.end());
+        if (key.has_value()) {
+            smallest_.assign(key->begin(), key->end());
+        } else {
+            smallest_.clear();
+        }
+        largest_.clear();
         return {};
     }
 
     [[nodiscard]] Status Append(ByteView key, ByteView value) {
         largest_.assign(key.begin(), key.end());
         return builder_->AddTrusted(key, value);
+    }
+
+    void AppendRangeDeletions(std::span<const RangeTombstone> tombstones) {
+        for (const RangeTombstone& t : tombstones) {
+            static_cast<void>(builder_->AddRangeDeletion(t.start, t.end, t.sequence));
+            const InternalKey start_bound = TakeTrusted(
+                InternalKey::Create(t.start, MaxSequenceNumber, SeekValueKind));
+            const InternalKey end_bound = TakeTrusted(
+                InternalKey::Create(t.end, MaxSequenceNumber, ValueKind::RangeDeletion));
+            if (smallest_.empty() || comparator_.Compare(start_bound.encoded(), smallest_) < 0) {
+                const ByteView enc = start_bound.encoded();
+                smallest_.assign(enc.begin(), enc.end());
+            }
+            if (largest_.empty() || comparator_.Compare(end_bound.encoded(), largest_) > 0) {
+                const ByteView enc = end_bound.encoded();
+                largest_.assign(enc.begin(), enc.end());
+            }
+        }
     }
 
     [[nodiscard]] Result<std::uint64_t> FinishBuilder() {
@@ -210,26 +300,39 @@ private:
     TableCache& table_cache_;
     const CompactionHooks& hooks_;
     std::stop_token stop_token_;
+    const FragmentedRangeTombstoneList* surviving_rdels_;
+    std::optional<std::vector<std::byte>> next_rdel_lower_;
     std::optional<TableBuilder> builder_;
     std::uint64_t number_ = 0;
     std::vector<std::byte> smallest_;
     std::vector<std::byte> largest_;
+    std::vector<std::byte> last_user_key_;
+    bool has_last_user_key_ = false;
+    bool pending_rotate_ = false;
     std::vector<FileMetadata> finished_;
 };
 
 class VisibleHistory {
 public:
-    explicit VisibleHistory(const Comparator& comparator) noexcept : comparator_(comparator) {}
+    explicit VisibleHistory(const Comparator& comparator,
+                            const FragmentedRangeTombstoneList* range_tombstones = nullptr) noexcept
+        : comparator_(comparator), range_tombstones_(range_tombstones) {}
 
     bool ShouldDrop(const InternalKeyView& entry, SequenceNumber smallest_snapshot,
                     BaseLevel& base_level) {
         StartUserKey(entry.user_key);
         // A visible preceding entry shadows either kind. An unshadowed deletion
         // needs its own snapshot visibility and no deeper value to hide.
-        const bool drop =
+        bool drop =
             (last_sequence_.has_value() && *last_sequence_ <= smallest_snapshot) ||
             (entry.kind == ValueKind::Deletion && entry.sequence <= smallest_snapshot &&
              base_level.IsBaseLevelForKey(entry.user_key));
+        if (!drop && range_tombstones_ != nullptr && entry.sequence <= smallest_snapshot) {
+            if (range_tombstones_->MaxCoveringTombstoneSeq(entry.user_key, smallest_snapshot) >
+                entry.sequence) {
+                drop = true;
+            }
+        }
         last_sequence_ = entry.sequence;
         return drop;
     }
@@ -244,10 +347,69 @@ private:
     }
 
     const Comparator& comparator_;
+    const FragmentedRangeTombstoneList* range_tombstones_;
     std::vector<std::byte> user_key_;
     bool has_user_key_ = false;
     std::optional<SequenceNumber> last_sequence_;
 };
+
+bool HasDeeperOverlap(const Version& version, std::uint32_t output_level,
+                      const Comparator& user_comparator, std::optional<ByteView> lower,
+                      std::optional<ByteView> upper) noexcept {
+    for (std::uint32_t level = output_level + 1; level < NumLevels; ++level) {
+        for (const Version::File& file : version.files(level)) {
+            if (lower.has_value() &&
+                user_comparator.Compare(file->largest.user_key(), *lower) < 0) {
+                continue;
+            }
+            if (upper.has_value() &&
+                user_comparator.Compare(file->smallest.user_key(), *upper) >= 0) {
+                continue;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+Result<std::optional<FragmentedRangeTombstoneList>> CollectRangeDeletionsForSubrange(
+    const Compaction& compaction, TableCache& table_cache, const Comparator& user_comparator,
+    std::optional<ByteView> lower_bound, std::optional<ByteView> upper_bound) {
+    std::vector<RangeTombstone> raw;
+    for (const auto& level_inputs : compaction.inputs) {
+        for (const Version::File& file : level_inputs) {
+            if (lower_bound.has_value() &&
+                user_comparator.Compare(file->largest.user_key(), *lower_bound) < 0) {
+                continue;
+            }
+            if (upper_bound.has_value() &&
+                user_comparator.Compare(file->smallest.user_key(), *upper_bound) >= 0) {
+                continue;
+            }
+            Result<TableCache::Handle> opened = table_cache.Find(file->number, file->file_size);
+            if (!opened.has_value()) {
+                return std::unexpected(std::move(opened).error());
+            }
+            const auto rdels = (**opened).range_tombstones();
+            if (rdels == nullptr) {
+                continue;
+            }
+            for (std::size_t i = 0; i < rdels->fragment_count(); ++i) {
+                const ByteView start = rdels->fragment_start(i);
+                const ByteView end = rdels->fragment_end(i);
+                for (const SequenceNumber seq : rdels->fragment_sequences(i)) {
+                    raw.push_back({.start = std::vector<std::byte>(start.begin(), start.end()),
+                                   .end = std::vector<std::byte>(end.begin(), end.end()),
+                                   .sequence = seq});
+                }
+            }
+        }
+    }
+    if (raw.empty()) {
+        return std::optional<FragmentedRangeTombstoneList>();
+    }
+    return std::optional<FragmentedRangeTombstoneList>(std::in_place, raw, user_comparator);
+}
 
 Status ProcessEntry(InternalIterator& input, SequenceNumber smallest_snapshot,
                     const CompactionHooks& hooks, const std::atomic<bool>* local_stop,
@@ -271,8 +433,9 @@ Status ProcessEntry(InternalIterator& input, SequenceNumber smallest_snapshot,
         }
     }
     const ByteView key = input.key();
+    const bool grandparent_stop = grandparents.ShouldStopBefore(key);
     // Overlap advances for every entry, including records history drops.
-    if (grandparents.ShouldStopBefore(key) && outputs.open()) {
+    if (grandparent_stop && outputs.open() && !outputs.has_surviving_rdels()) {
         const Status finished = outputs.Finish();
         if (!finished.has_value()) {
             return std::unexpected(finished.error());
@@ -282,8 +445,14 @@ Status ProcessEntry(InternalIterator& input, SequenceNumber smallest_snapshot,
     if (!parsed.has_value()) {
         return std::unexpected(parsed.error());
     }
+    if (grandparent_stop && outputs.open()) {
+        const Status finished = outputs.FinishBeforeBoundary(parsed->user_key);
+        if (!finished.has_value()) {
+            return std::unexpected(finished.error());
+        }
+    }
     if (!history.ShouldDrop(*parsed, smallest_snapshot, base_level)) {
-        const Status added = outputs.Add(key, input.value());
+        const Status added = outputs.Add(key, input.value(), parsed->user_key);
         if (!added.has_value()) {
             return std::unexpected(added.error());
         }
@@ -347,14 +516,27 @@ Result<std::vector<FileMetadata>> RunSubcompactionStream(
     TableCache& table_cache, const Compaction& compaction, InternalIterator& input,
     SequenceNumber smallest_snapshot, const CompactionHooks& hooks, std::stop_token stop_token,
     const std::atomic<bool>* local_stop, bool* sibling_cancelled,
-    std::optional<ByteView> lower_bound, std::optional<ByteView> upper_bound) {
+    std::optional<ByteView> lower_bound, std::optional<ByteView> upper_bound,
+    const FragmentedRangeTombstoneList* input_rdels) {
     const Comparator& user_comparator = comparator.user_comparator();
+    std::optional<FragmentedRangeTombstoneList> surviving_rdels;
+    if (input_rdels != nullptr) {
+        const bool keep_below_snapshot = HasDeeperOverlap(
+            *compaction.version, compaction.output_level, user_comparator, lower_bound,
+            upper_bound);
+        const std::vector<RangeTombstone> clipped = input_rdels->ClipToRange(
+            lower_bound, upper_bound, smallest_snapshot, keep_below_snapshot);
+        if (!clipped.empty()) {
+            surviving_rdels.emplace(clipped, user_comparator);
+        }
+    }
     GrandparentOverlap grandparents(comparator, compaction.grandparents,
                                     GrandparentOverlapFactor * options.target_file_size);
     BaseLevel base_level(*compaction.version, compaction.output_level, user_comparator);
     Outputs outputs(file_system, directory, comparator, options, table_cache, hooks,
-                    std::move(stop_token));
-    VisibleHistory history(user_comparator);
+                    std::move(stop_token), surviving_rdels ? &*surviving_rdels : nullptr,
+                    lower_bound);
+    VisibleHistory history(user_comparator, input_rdels);
 
     Status processed =
         RunInputEntries(input, comparator, smallest_snapshot, hooks, local_stop, sibling_cancelled,
@@ -362,11 +544,9 @@ Result<std::vector<FileMetadata>> RunSubcompactionStream(
     if (!processed.has_value()) {
         return std::unexpected(std::move(processed).error());
     }
-    if (outputs.open()) {
-        const Status finished = outputs.Finish();
-        if (!finished.has_value()) {
-            return std::unexpected(finished.error());
-        }
+    const Status finished = outputs.FinishStream(upper_bound);
+    if (!finished.has_value()) {
+        return std::unexpected(finished.error());
     }
     return outputs.TakeFinished();
 }
@@ -491,11 +671,12 @@ Result<VersionEdit> RunCompaction(FileSystem& file_system, const std::filesystem
                                   const InternalKeyComparator& comparator,
                                   const CompactionOptions& options, TableCache& table_cache,
                                   const Compaction& compaction, InternalIterator& input,
-                                  SequenceNumber smallest_snapshot, const CompactionHooks& hooks) {
-    Result<std::vector<FileMetadata>> finished =
-        RunSubcompactionStream(file_system, directory, comparator, options, table_cache, compaction,
-                               input, smallest_snapshot, hooks, hooks.stop_token, nullptr, nullptr,
-                               std::nullopt, std::nullopt);
+                                  SequenceNumber smallest_snapshot, const CompactionHooks& hooks,
+                                  const FragmentedRangeTombstoneList* range_tombstones) {
+    Result<std::vector<FileMetadata>> finished = RunSubcompactionStream(
+        file_system, directory, comparator, options, table_cache, compaction, input,
+        smallest_snapshot, hooks, hooks.stop_token, nullptr, nullptr, std::nullopt, std::nullopt,
+        range_tombstones);
     if (!finished.has_value()) {
         return std::unexpected(std::move(finished).error());
     }
@@ -512,10 +693,17 @@ Result<VersionEdit> RunParallelCompaction(FileSystem& file_system,
     const std::vector<SubcompactionRange> ranges =
         PlanSubcompactions(compaction, comparator.user_comparator(), options.max_subcompactions);
     if (ranges.size() == 1) {
+        Result<std::optional<FragmentedRangeTombstoneList>> input_rdels =
+            CollectRangeDeletionsForSubrange(compaction, table_cache, comparator.user_comparator(),
+                                             std::nullopt, std::nullopt);
+        if (!input_rdels.has_value()) {
+            return std::unexpected(std::move(input_rdels).error());
+        }
         const std::unique_ptr<InternalIterator> input =
             NewCompactionIterator(compaction, table_cache, comparator);
         return RunCompaction(file_system, directory, comparator, options, table_cache, compaction,
-                             *input, smallest_snapshot, hooks);
+                             *input, smallest_snapshot, hooks,
+                             input_rdels->has_value() ? &**input_rdels : nullptr);
     }
 
     const std::size_t count = ranges.size();
@@ -530,12 +718,22 @@ Result<VersionEdit> RunParallelCompaction(FileSystem& file_system,
     const auto run_worker = [&](std::size_t slot) noexcept {
         try {
             bool sibling_cancelled = false;
-            const std::unique_ptr<InternalIterator> input = NewCompactionIterator(
-                compaction, table_cache, comparator, ranges[slot].lower, ranges[slot].upper);
-            Result<std::vector<FileMetadata>> produced = RunSubcompactionStream(
-                file_system, directory, comparator, options, table_cache, compaction, *input,
-                smallest_snapshot, hooks, worker_stop.get_token(), &local_stop, &sibling_cancelled,
-                ranges[slot].lower, ranges[slot].upper);
+            Result<std::optional<FragmentedRangeTombstoneList>> input_rdels =
+                CollectRangeDeletionsForSubrange(compaction, table_cache,
+                                                 comparator.user_comparator(), ranges[slot].lower,
+                                                 ranges[slot].upper);
+            Result<std::vector<FileMetadata>> produced;
+            if (!input_rdels.has_value()) {
+                produced = std::unexpected(std::move(input_rdels).error());
+            } else {
+                const std::unique_ptr<InternalIterator> input = NewCompactionIterator(
+                    compaction, table_cache, comparator, ranges[slot].lower, ranges[slot].upper);
+                produced = RunSubcompactionStream(
+                    file_system, directory, comparator, options, table_cache, compaction, *input,
+                    smallest_snapshot, hooks, worker_stop.get_token(), &local_stop,
+                    &sibling_cancelled, ranges[slot].lower, ranges[slot].upper,
+                    input_rdels->has_value() ? &**input_rdels : nullptr);
+            }
             if (!produced.has_value()) {
                 // GCOVR_EXCL_START: sibling cancellation timing depends on thread scheduling
                 const bool cancelled_by_sibling =

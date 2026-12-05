@@ -49,6 +49,14 @@ Status WriteBatch::Delete(ByteView key) {
     return {};
 }
 
+Status WriteBatch::DeleteRange(ByteView begin, ByteView end) {
+    if (impl_ == nullptr) {
+        return MovedFromBatch();
+    }
+    impl_->batch().DeleteRange(begin, end);
+    return {};
+}
+
 Status WriteBatch::Append(const WriteBatch& source) {
     if (impl_ == nullptr || source.impl_ == nullptr) {
         return MovedFromBatch();

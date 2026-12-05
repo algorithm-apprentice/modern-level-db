@@ -266,6 +266,12 @@ int main(void) {
             /* At same sequence, SeekValueKind (Value=1) >= Deletion(0). */
             uint64_t seek_trailer = (seq << 8U) | (uint64_t)VALUE_KIND_VALUE;
             assert(seek_trailer >= trailer);
+            /* RangeDeletion boundary sentinel (MaxSequenceNumber, kind=7) sorts
+             * strictly BEFORE every point key and SeekValueKind at any sequence. */
+            uint64_t rdel_sentinel = (MAX_SEQUENCE_NUMBER << 8U) | 7ULL;
+            assert(rdel_sentinel > seek_trailer);
+            assert((rdel_sentinel >> 8U) == MAX_SEQUENCE_NUMBER);
+            assert((uint8_t)(rdel_sentinel & 0xffU) == 7U);
         }
     }
 

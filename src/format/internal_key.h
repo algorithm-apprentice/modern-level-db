@@ -30,12 +30,18 @@ inline constexpr std::size_t InternalKeyTrailerSize = 8;
 enum class ValueKind : std::uint8_t {
     Deletion = 0,
     Value = 1,
+    RangeDeletion = 7,
 };
 
 inline constexpr ValueKind SeekValueKind = ValueKind::Value;
 
 [[nodiscard]] constexpr bool IsValidValueKind(ValueKind kind) noexcept {
-    return kind == ValueKind::Deletion || kind == ValueKind::Value;
+    return kind == ValueKind::Deletion || kind == ValueKind::Value ||
+           kind == ValueKind::RangeDeletion;
+}
+
+[[nodiscard]] constexpr bool ValueKindHasValuePayload(ValueKind kind) noexcept {
+    return kind == ValueKind::Value || kind == ValueKind::RangeDeletion;
 }
 
 [[nodiscard]] constexpr ValueKind DecodeValueKind(std::byte encoded) noexcept {

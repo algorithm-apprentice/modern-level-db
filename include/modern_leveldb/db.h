@@ -55,6 +55,10 @@ public:
     // reached storage. Request sync for the backend's data barrier.
     [[nodiscard]] Status Put(ByteView key, ByteView value, const WriteOptions& options = {});
     [[nodiscard]] Status Delete(ByteView key, const WriteOptions& options = {});
+    // Deletes all keys in the half-open user-key range [begin, end) written before
+    // this operation. Empty or inverted ranges (begin >= end) are no-ops.
+    [[nodiscard]] Status DeleteRange(ByteView begin, ByteView end,
+                                     const WriteOptions& options = {});
     // Atomically publishes all batch operations. Copies the batch, so the caller
     // may share or inspect it during the call, but must not mutate it concurrently.
     [[nodiscard]] Status Write(const WriteBatch& batch, const WriteOptions& options = {});

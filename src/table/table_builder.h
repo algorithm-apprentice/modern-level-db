@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "format/internal_key.h"
+#include "format/range_tombstone.h"
 #include "modern_leveldb/base/bytes.h"
 #include "modern_leveldb/base/prefix_extractor.h"
 #include "modern_leveldb/base/result.h"
@@ -64,6 +65,10 @@ public:
     // The key must be a valid internal key that strictly follows every key
     // already added.
     [[nodiscard]] Status AddTrusted(ByteView internal_key, ByteView value);
+    // Records a range tombstone [begin, end) at `sequence` for emission into the
+    // optional `"modern_leveldb.range_del"` metablock at Finish(). Empty/inverted
+    // ranges (begin >= end) are ignored.
+    [[nodiscard]] Status AddRangeDeletion(ByteView begin, ByteView end, SequenceNumber sequence);
 
     // Writes the remaining blocks and the footer, then syncs and closes the
     // file. After an earlier error it only closes the file. Returns the first
@@ -71,6 +76,9 @@ public:
     [[nodiscard]] Status Finish();
 
     [[nodiscard]] std::uint64_t entry_count() const noexcept { return entry_count_; }
+    [[nodiscard]] std::uint64_t range_deletion_count() const noexcept {
+        return range_deletions_.size();
+    }
 
     // Bytes appended so far: the written data blocks before Finish, and the
     // whole table after it succeeds.
@@ -90,6 +98,7 @@ private:
     void WriteBlock(ByteView contents, BlockHandle& handle);
     void WriteRawBlock(ByteView contents, BlockCompression type, BlockHandle& handle);
     void AddFilterIndexEntry(BlockBuilder& metaindex);
+    void AddRangeDeletionIndexEntry(BlockBuilder& metaindex);
     void AddFinalIndexEntry();
     [[nodiscard]] BlockHandle WriteMetaindex();
     [[nodiscard]] BlockHandle WriteIndex();
@@ -117,6 +126,7 @@ private:
     ZstdCompressionContext zstd_context_;
     std::vector<std::byte> compressed_output_;
     std::vector<std::byte> last_key_;
+    std::vector<RangeTombstone> range_deletions_;
     // The last written data block, whose index entry waits for the next key.
     BlockHandle pending_handle_{};
     bool pending_index_entry_ = false;

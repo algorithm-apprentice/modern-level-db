@@ -1,11 +1,16 @@
 #ifndef MODERN_LEVELDB_MEMORY_MEMTABLE_H_
 #define MODERN_LEVELDB_MEMORY_MEMTABLE_H_
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <utility>
+#include <vector>
 
 #include "format/internal_key.h"
+#include "format/range_tombstone.h"
 #include "memory/arena.h"
 #include "memory/skiplist.h"
 #include "modern_leveldb/base/bytes.h"
@@ -69,7 +74,15 @@ public:
     // Thread-safe concurrent insertion for multi-writer memtable commits.
     void AddConcurrent(SequenceNumber sequence, ValueKind kind, ByteView key, ByteView value);
     [[nodiscard]] MemTableLookup Lookup(const LookupKey& key) const;
-    [[nodiscard]] std::size_t memory_usage() const noexcept { return arena_.memory_usage(); }
+    [[nodiscard]] bool has_range_deletions() const noexcept {
+        return has_range_deletions_.load(std::memory_order_acquire);
+    }
+    // Returns an immutable fragmented snapshot of all range tombstones currently
+    // in this memtable, or nullptr if none have been added.
+    [[nodiscard]] std::shared_ptr<const FragmentedRangeTombstoneList> GetRangeTombstoneList() const;
+    [[nodiscard]] std::size_t memory_usage() const noexcept {
+        return arena_.memory_usage() + range_del_bytes_.load(std::memory_order_relaxed);
+    }
 
     // Borrowing counter, not a shared owner. The engine retains a rotated table
     // while these pins exist; other callers must keep the table alive themselves.
@@ -120,9 +133,16 @@ public:
     };
 
 private:
+    void AddRangeDeletion(SequenceNumber sequence, ByteView begin, ByteView end);
+
     EntryComparator entry_comparator_;
     Arena arena_;
     Table table_;
+    std::atomic<bool> has_range_deletions_{false};
+    std::atomic<std::size_t> range_del_bytes_{0};
+    mutable std::mutex range_del_mutex_;
+    std::vector<RangeTombstone> range_tombstones_;
+    mutable std::shared_ptr<const FragmentedRangeTombstoneList> range_tombstone_cache_;
     mutable std::size_t read_pins_ = 0;
 };
 
