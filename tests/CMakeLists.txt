@@ -255,13 +255,19 @@ target_link_libraries(
     GTest::gtest_main
 )
 modern_leveldb_set_project_warnings(modern_leveldb_public_api_tests PRIVATE)
+set(public_api_test_timeout 10)
+if(MODERN_LEVELDB_HAVE_WINDOWS_FILE_SYSTEM)
+  # Native Windows FlushFileBuffers() tests run concurrently across parallel ctest workers.
+  set(public_api_test_timeout 30)
+endif()
 gtest_discover_tests(
   modern_leveldb_public_api_tests
   DISCOVERY_TIMEOUT "${modern_leveldb_gtest_discovery_timeout}"
   PROPERTIES
     LABELS unit
-    TIMEOUT 10
+    TIMEOUT "${public_api_test_timeout}"
 )
+unset(public_api_test_timeout)
 
 add_executable(
   modern_leveldb_compression_failure_tests
