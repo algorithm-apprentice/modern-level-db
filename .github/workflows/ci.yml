@@ -416,6 +416,29 @@ jobs:
         if: env.RUN_FULL_CI == 'true'
         run: bash formal/genmc/run.sh --self-test
 
+  formal-cbmc:
+    name: ${{ github.event_name == 'push' && 'push / formal-cbmc' || 'formal-cbmc' }}
+    needs: changes
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RUN_FULL_CI: ${{ needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true' }}
+    steps:
+      - name: Acknowledge documentation-only change
+        if: env.RUN_FULL_CI == 'false'
+        run: echo "Documentation-only change; CBMC bounded symbolic verification is not required."
+      - uses: actions/checkout@v4
+        if: env.RUN_FULL_CI == 'true'
+      - name: Install CBMC
+        if: env.RUN_FULL_CI == 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cbmc
+      - name: Run CBMC bounded symbolic codec proofs and negative self-tests
+        if: env.RUN_FULL_CI == 'true'
+        run: bash formal/cbmc/run.sh --self-test
+
   benchmark:
     name: ${{ github.event_name == 'push' && 'push / benchmark' || 'benchmark' }}
     needs: changes
