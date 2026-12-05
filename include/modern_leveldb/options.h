@@ -28,6 +28,7 @@ enum class BloomFilterLayout {
     Automatic,
     BlockBased,
     FullTable,
+    Ribbon,
 };
 
 struct Options {
@@ -123,6 +124,11 @@ struct ReadOptions {
     // prefix Bloom pruning across SSTables. Requires Options::prefix_extractor
     // to be set; ignored by Get and MultiGet.
     bool prefix_same_as_start = false;
+    // Explicit sequential readahead window in bytes for non-mapped SSTable
+    // scans via Database::NewIterator. 0 enables adaptive automatic readahead
+    // (starting at 8 KiB after consecutive sequential non-cached block reads
+    // and doubling up to 256 KiB). Ignored for mmap reads, Get, and MultiGet.
+    std::size_t readahead_size = 0;
 };
 
 struct MultiGetOptions {

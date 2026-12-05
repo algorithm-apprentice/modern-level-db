@@ -29,6 +29,7 @@ namespace {
 TableReadOptions ReadOptionsFor(const DatabaseEngineReadOptions& options) {
     TableReadOptions read_options;
     read_options.fill_cache = options.fill_cache;
+    read_options.readahead_size = options.readahead_size;
     return read_options;
 }
 

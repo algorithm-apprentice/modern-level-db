@@ -14,6 +14,7 @@ namespace modern_leveldb {
 enum class FilterLayout {
     BlockBased,
     FullTable,
+    Ribbon,
 };
 
 // Probabilistic exclusion for byte-equal keys: a valid filter can rule a key out,

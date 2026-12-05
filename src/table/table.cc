@@ -90,6 +90,18 @@ Result<Block> ReadBlock(const RandomAccessFile& file, std::uint64_t blocks_end,
     return Block::Create(std::move(*contents));
 }
 
+Result<Block> DecodeOwnedBlockFromSlice(ByteView stored) {
+    Result<BlockContents> contents = DecodeStoredBlock(stored);
+    if (!contents.has_value()) {
+        return std::unexpected(std::move(contents).error());
+    }
+    if (!contents->cacheable()) {
+        const ByteView data = contents->data();
+        return Block::Create(BlockContents::Owned(std::vector<std::byte>(data.begin(), data.end())));
+    }
+    return Block::Create(std::move(*contents));
+}
+
 // Decodes an index value, which Open validated.
 BlockHandle IndexHandle(ByteView value) {
     const std::byte* input = value.data();
@@ -228,10 +240,38 @@ Result<FilterBlockReader> ReadFilterBlock(const RandomAccessFile& file, std::uin
 struct TableFilters {
     std::optional<FilterBlockReader> legacy;
     std::optional<FullFilterReader> full;
+    std::optional<RibbonFilterReader> ribbon;
     std::optional<BlockHandle> handle;
     std::optional<FullFilterReader> prefix;
     std::optional<BlockHandle> prefix_handle;
 };
+
+Status ReadNamedRibbonFilter(const RandomAccessFile& file, std::uint64_t blocks_end,
+                             const Block& meta, std::string_view key,
+                             std::optional<BlockHandle>& handle_out,
+                             std::optional<RibbonFilterReader>& reader_out) {
+    Result<std::optional<BlockHandle>> handle = FindFilterHandle(meta, key);
+    if (!handle.has_value()) {
+        return std::unexpected(std::move(handle).error());
+    }
+    if (!handle->has_value()) {
+        return {};
+    }
+    if (!IsRibbonFilterBlockSize((**handle).size)) {
+        return std::unexpected(Error::Corruption("ribbon filter block size is invalid"));
+    }
+    Result<BlockContents> contents = ReadStoredBlock(file, blocks_end, **handle);
+    if (!contents.has_value()) {
+        return std::unexpected(std::move(contents).error());
+    }
+    Result<RibbonFilterReader> reader = RibbonFilterReader::Create(std::move(*contents));
+    if (!reader.has_value()) {
+        return std::unexpected(std::move(reader).error());
+    }
+    handle_out = **handle;
+    reader_out.emplace(std::move(*reader));
+    return {};
+}
 
 Status ReadNamedFullFilter(const RandomAccessFile& file, std::uint64_t blocks_end,
                            const Block& meta, std::string_view key,
@@ -265,12 +305,19 @@ Status ReadNamedFullFilter(const RandomAccessFile& file, std::uint64_t blocks_en
 Status ReadFiltersFromMeta(const RandomAccessFile& file, std::uint64_t blocks_end,
                            const Block& meta, BloomFilterPolicy policy,
                            const PrefixExtractor* prefix_extractor, TableFilters& filters) {
-    Status full = ReadNamedFullFilter(file, blocks_end, meta, FullFilterMetaKey, filters.handle,
-                                      filters.full);
-    if (!full.has_value()) {
-        return std::unexpected(std::move(full).error());
+    Status ribbon = ReadNamedRibbonFilter(file, blocks_end, meta, FullRibbonMetaKey, filters.handle,
+                                          filters.ribbon);
+    if (!ribbon.has_value()) {
+        return std::unexpected(std::move(ribbon).error());
     }
-    if (!filters.full.has_value()) {
+    if (!filters.ribbon.has_value()) {
+        Status full = ReadNamedFullFilter(file, blocks_end, meta, FullFilterMetaKey, filters.handle,
+                                          filters.full);
+        if (!full.has_value()) {
+            return std::unexpected(std::move(full).error());
+        }
+    }
+    if (!filters.ribbon.has_value() && !filters.full.has_value()) {
         Result<std::optional<BlockHandle>> handle =
             FindFilterHandle(meta, FilterMetaindexKey(policy));
         if (!handle.has_value()) {
@@ -413,10 +460,21 @@ Result<std::unique_ptr<Table>> Table::Open(std::unique_ptr<RandomAccessFile> fil
     std::optional<BlockHandle> cached_filter_handle;
     std::optional<FilterBlockMetadata> cached_filter_meta;
     std::optional<FullFilterMetadata> cached_full_filter_meta;
+    std::optional<RibbonFilterMetadata> cached_ribbon_filter_meta;
     std::optional<BlockHandle> cached_prefix_filter_handle;
     std::optional<FullFilterMetadata> cached_prefix_filter_meta;
     if (cache_meta) {
-        if (filters.full.has_value() && filters.full->cacheable()) {
+        if (filters.ribbon.has_value() && filters.ribbon->cacheable()) {
+            cached_filter_handle = filters.handle;
+            cached_ribbon_filter_meta = filters.ribbon->metadata();
+            Block raw = Block::CreateRaw(std::move(*filters.ribbon).ReleaseContents());
+            const std::size_t charge = raw.size();
+            auto owned = std::make_unique<const Block>(std::move(raw));
+            const auto key = BlockCacheKey(meta_cache_id, FilterCacheKeyOffset);
+            static_cast<void>(TakeTrusted(options.block_cache->InsertFixed(
+                BlockCache::FixedKey(key), std::move(owned), charge)));
+            filters.ribbon.reset();
+        } else if (filters.full.has_value() && filters.full->cacheable()) {
             cached_filter_handle = filters.handle;
             cached_full_filter_meta = filters.full->metadata();
             Block raw = Block::CreateRaw(std::move(*filters.full).ReleaseContents());
@@ -454,9 +512,10 @@ Result<std::unique_ptr<Table>> Table::Open(std::unique_ptr<RandomAccessFile> fil
     auto table = std::unique_ptr<Table>(new Table(
         std::move(file), blocks_end, comparator, options.block_key_format, std::move(inline_index),
         footer->index, std::move(filters.legacy), std::move(filters.full),
-        std::move(filters.prefix), cached_filter_handle, cached_filter_meta,
-        cached_full_filter_meta, cached_prefix_filter_handle, cached_prefix_filter_meta,
-        std::move(range_tombstones), options.block_cache, cache_id, meta_cache_id));
+        std::move(filters.ribbon), std::move(filters.prefix), cached_filter_handle,
+        cached_filter_meta, cached_full_filter_meta, cached_ribbon_filter_meta,
+        cached_prefix_filter_handle, cached_prefix_filter_meta, std::move(range_tombstones),
+        options.block_cache, cache_id, meta_cache_id));
     // GCOVR_EXCL_STOP
     return table;
 }
@@ -466,10 +525,12 @@ Table::Table(std::unique_ptr<RandomAccessFile> file, std::uint64_t blocks_end,
              const InternalKeyComparator& comparator, BlockKeyFormat block_key_format,
              std::optional<Block> index, BlockHandle index_handle,
              std::optional<FilterBlockReader> filter, std::optional<FullFilterReader> full_filter,
+             std::optional<RibbonFilterReader> ribbon_filter,
              std::optional<FullFilterReader> prefix_filter,
              std::optional<BlockHandle> cached_filter_handle,
              std::optional<FilterBlockMetadata> cached_filter_meta,
              std::optional<FullFilterMetadata> cached_full_filter_meta,
+             std::optional<RibbonFilterMetadata> cached_ribbon_filter_meta,
              std::optional<BlockHandle> cached_prefix_filter_handle,
              std::optional<FullFilterMetadata> cached_prefix_filter_meta,
              std::shared_ptr<const FragmentedRangeTombstoneList> range_tombstones,
@@ -486,10 +547,12 @@ Table::Table(std::unique_ptr<RandomAccessFile> file, std::uint64_t blocks_end,
       index_handle_(index_handle),
       filter_(std::move(filter)),
       full_filter_(std::move(full_filter)),
+      ribbon_filter_(std::move(ribbon_filter)),
       prefix_filter_(std::move(prefix_filter)),
       cached_filter_handle_(cached_filter_handle),
       cached_filter_meta_(cached_filter_meta),
       cached_full_filter_meta_(cached_full_filter_meta),
+      cached_ribbon_filter_meta_(cached_ribbon_filter_meta),
       cached_prefix_filter_handle_(cached_prefix_filter_handle),
       cached_prefix_filter_meta_(cached_prefix_filter_meta),
       range_tombstones_(std::move(range_tombstones)),
@@ -507,25 +570,46 @@ SequenceNumber Table::RangeTombstoneSeq(const LookupKey& key) const noexcept {
     return range_tombstones_->MaxCoveringTombstoneSeq(key.user_key(), snapshot);
 }
 
+Result<bool> Table::WholeTableFilterMayMatch(const ByteView& user_key,
+                                             const TableReadOptions& options,
+                                             std::optional<BlockReference>& cached_filter) const {
+    if (ribbon_filter_.has_value()) {
+        return ribbon_filter_->KeyMayMatch(user_key);
+    }
+    if (full_filter_.has_value()) {
+        return full_filter_->KeyMayMatch(user_key);
+    }
+    if (cached_ribbon_filter_meta_.has_value() || cached_full_filter_meta_.has_value()) {
+        if (!cached_filter.has_value()) {
+            Result<BlockReference> loaded = ReadCachedFilterBlock(options);
+            if (!loaded.has_value()) {
+                return std::unexpected(std::move(loaded).error());
+            }
+            cached_filter.emplace(std::move(*loaded));
+        }
+        if (cached_ribbon_filter_meta_.has_value()) {
+            return RibbonFilterReader::KeyMayMatch(cached_filter->block().raw_contents(),
+                                                   *cached_ribbon_filter_meta_, user_key);
+        }
+        return FullFilterReader::KeyMayMatch(cached_filter->block().raw_contents(),
+                                             *cached_full_filter_meta_, user_key);
+    }
+    return true;
+}
+
 Result<TableLookupKind> Table::Get(const LookupKey& key, std::vector<std::byte>& value,
                                    const TableReadOptions& options) const {
     const SequenceNumber tomb_seq = RangeTombstoneSeq(key);
     const TableLookupKind miss_kind =
         tomb_seq > 0 ? TableLookupKind::Deletion : TableLookupKind::Missing;
 
-    if (full_filter_.has_value()) {
-        if (!full_filter_->KeyMayMatch(key.user_key())) {
-            return miss_kind;
-        }
-    } else if (cached_full_filter_meta_.has_value()) {
-        const Result<BlockReference> filter_block = ReadCachedFilterBlock(options);
-        if (!filter_block.has_value()) {
-            return std::unexpected(filter_block.error());
-        }
-        if (!FullFilterReader::KeyMayMatch(filter_block->block().raw_contents(),
-                                           *cached_full_filter_meta_, key.user_key())) {
-            return miss_kind;
-        }
+    std::optional<BlockReference> cached_filter;
+    const Result<bool> may_match = WholeTableFilterMayMatch(key.user_key(), options, cached_filter);
+    if (!may_match.has_value()) {
+        return std::unexpected(may_match.error());
+    }
+    if (!*may_match) {
+        return miss_kind;
     }
 
     std::optional<BlockReference> cached_index;
@@ -584,25 +668,15 @@ void Table::MultiGet(std::span<TableMultiGetItem> items, const TableReadOptions&
         const SequenceNumber tomb_seq = RangeTombstoneSeq(key);
         const TableLookupKind miss_kind =
             tomb_seq > 0 ? TableLookupKind::Deletion : TableLookupKind::Missing;
-        if (full_filter_.has_value()) {
-            if (!full_filter_->KeyMayMatch(key.user_key())) {
-                item.result = miss_kind;
-                continue;
-            }
-        } else if (cached_full_filter_meta_.has_value()) {
-            if (!cached_filter.has_value()) {
-                Result<BlockReference> loaded = ReadCachedFilterBlock(options);
-                if (!loaded.has_value()) {
-                    item.result = std::unexpected(std::move(loaded).error());
-                    continue;
-                }
-                cached_filter.emplace(std::move(*loaded));
-            }
-            if (!FullFilterReader::KeyMayMatch(cached_filter->block().raw_contents(),
-                                               *cached_full_filter_meta_, key.user_key())) {
-                item.result = miss_kind;
-                continue;
-            }
+        const Result<bool> may_match =
+            WholeTableFilterMayMatch(key.user_key(), options, cached_filter);
+        if (!may_match.has_value()) {
+            item.result = std::unexpected(may_match.error());
+            continue;
+        }
+        if (!*may_match) {
+            item.result = miss_kind;
+            continue;
         }
         if (index_past_end) {
             item.result = miss_kind;
@@ -804,7 +878,38 @@ Result<Table::BlockReference> Table::ReadCachedFullFilterBlock(
     return BlockReference(std::move(block));
 }
 
+Result<Table::BlockReference> Table::ReadCachedRibbonFilterBlock(
+    BlockHandle handle, const RibbonFilterMetadata& expected_meta,
+    const TableReadOptions& options) const {
+    const auto cache_key = BlockCacheKey(meta_cache_id_, FilterCacheKeyOffset);
+    if (std::optional<BlockCache::Handle> cached =
+            block_cache_->LookupFixed(BlockCache::FixedKey(cache_key));
+        cached.has_value()) {
+        return BlockReference(std::move(*cached));
+    }
+    Result<BlockContents> contents = ReadStoredBlock(*file_, blocks_end_, handle);
+    if (!contents.has_value()) {
+        return std::unexpected(std::move(contents).error());
+    }
+    Result<RibbonFilterReader> reader = RibbonFilterReader::Create(std::move(*contents));
+    if (!reader.has_value() || !reader->metadata().SameLayout(expected_meta)) {
+        return std::unexpected(Error::Corruption("reloaded ribbon filter block is invalid"));
+    }
+    Block block = Block::CreateRaw(std::move(*reader).ReleaseContents());
+    if (CanCacheBlock(block_cache_, options, block)) {
+        const std::size_t charge = block.size();
+        auto owned = std::make_unique<const Block>(std::move(block));
+        return BlockReference(TakeTrusted(
+            block_cache_->InsertFixed(BlockCache::FixedKey(cache_key), std::move(owned), charge)));
+    }
+    return BlockReference(std::move(block));
+}
+
 Result<Table::BlockReference> Table::ReadCachedFilterBlock(const TableReadOptions& options) const {
+    if (cached_ribbon_filter_meta_.has_value()) {
+        return ReadCachedRibbonFilterBlock(*cached_filter_handle_, *cached_ribbon_filter_meta_,
+                                           options);
+    }
     if (cached_full_filter_meta_.has_value()) {
         return ReadCachedFullFilterBlock(FilterCacheKeyOffset, *cached_filter_handle_,
                                          *cached_full_filter_meta_, options);
@@ -848,7 +953,8 @@ Result<const Block*> Table::AcquireIndex(const TableReadOptions& options,
 }
 
 Result<Table::BlockReference> Table::ReadDataBlock(BlockHandle handle,
-                                                   const TableReadOptions& options) const {
+                                                   const TableReadOptions& options,
+                                                   ReadaheadState* readahead) const {
     std::array<std::byte, 2 * sizeof(std::uint64_t)> cache_key{};
     if (block_cache_ != nullptr) {
         cache_key = BlockCacheKey(cache_id_, handle.offset);
@@ -859,7 +965,58 @@ Result<Table::BlockReference> Table::ReadDataBlock(BlockHandle handle,
         }
     }
 
-    Result<Block> block = ReadBlock(*file_, blocks_end_, handle);
+    auto read_uncached = [&]() -> Result<Block> {
+        if (readahead == nullptr) {
+            return ReadBlock(*file_, blocks_end_, handle);
+        }
+        const std::size_t stored_size = static_cast<std::size_t>(handle.size) + BlockTrailerSize;
+        if (const std::optional<ByteView> view = file_->TryReadView(handle.offset, stored_size);
+            view.has_value()) {
+            Result<BlockContents> contents = DecodeStoredBlock(*view);
+            if (!contents.has_value()) {
+                return std::unexpected(std::move(contents).error());
+            }
+            return Block::Create(std::move(*contents));
+        }
+        if (const std::optional<ByteView> buffered =
+                readahead->TrySlice(handle.offset, stored_size);
+            buffered.has_value()) {
+            readahead->expected_offset = handle.offset + stored_size;
+            return DecodeOwnedBlockFromSlice(*buffered);
+        }
+        std::size_t target_window = options.readahead_size;
+        if (target_window == 0 && options.auto_readahead) {
+            if (handle.offset == readahead->expected_offset) {
+                ++readahead->consecutive_reads;
+                if (readahead->consecutive_reads >= ReadaheadState::SequentialTriggerCount) {
+                    readahead->window_size =
+                        readahead->window_size == 0
+                            ? ReadaheadState::InitialSize
+                            : std::min(readahead->window_size * 2U, ReadaheadState::MaxSize);
+                    target_window = readahead->window_size;
+                }
+            } else {
+                readahead->consecutive_reads = 1;
+                readahead->window_size = 0;
+            }
+        }
+        readahead->expected_offset = handle.offset + stored_size;
+        if (target_window > stored_size) {
+            const auto read_len = static_cast<std::size_t>(
+                std::min<std::uint64_t>(target_window, blocks_end_ - handle.offset));
+            readahead->buf.resize(read_len);
+            const Status read = ReadExactly(*file_, handle.offset, readahead->buf);
+            if (!read.has_value()) {
+                readahead->buf.clear();
+                return std::unexpected(read.error());
+            }
+            readahead->buf_offset = handle.offset;
+            return DecodeOwnedBlockFromSlice(ByteView(readahead->buf).first(stored_size));
+        }
+        return ReadBlock(*file_, blocks_end_, handle);
+    };
+
+    Result<Block> block = read_uncached();
     if (!block.has_value()) {
         return std::unexpected(std::move(block).error());
     }
@@ -902,6 +1059,7 @@ ByteView Table::Iterator::key() const noexcept { return data_->key(); }
 ByteView Table::Iterator::value() const noexcept { return data_->value(); }
 
 Status Table::Iterator::SeekToFirst() {
+    readahead_.Reset();
     if (const Status ready = EnsureIndex(); !ready.has_value()) {
         return Fail(ready.error());
     }
@@ -915,6 +1073,7 @@ Status Table::Iterator::SeekToFirst() {
 }
 
 Status Table::Iterator::SeekToLast() {
+    readahead_.Reset();
     if (const Status ready = EnsureIndex(); !ready.has_value()) {
         return Fail(ready.error());
     }
@@ -928,6 +1087,7 @@ Status Table::Iterator::SeekToLast() {
 }
 
 Status Table::Iterator::Seek(const ByteView& target) {
+    readahead_.Reset();
     if (table_->block_key_format_ == BlockKeyFormat::Internal) {
         const Result<InternalKeyView> parsed = ParseInternalKey(target);
         if (!parsed.has_value()) {
@@ -993,6 +1153,7 @@ Status Table::Iterator::Prev() {
     if (data_->valid()) {
         return {};
     }
+    readahead_.Reset();
     const Status retreated_index = index_->Prev();
     // GCOVR_EXCL_START: full physical index validation makes this move infallible
     if (!retreated_index.has_value()) {
@@ -1023,7 +1184,8 @@ Status Table::Iterator::LoadBlock() {
         return {};
     }
     DetachData();
-    Result<BlockReference> block = table_->ReadDataBlock(IndexHandle(handle), options_);
+    Result<BlockReference> block =
+        table_->ReadDataBlock(IndexHandle(handle), options_, &readahead_);
     if (!block.has_value()) {
         return std::unexpected(std::move(block).error());
     }

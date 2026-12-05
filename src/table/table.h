@@ -22,6 +22,7 @@
 #include "table/bloom_filter.h"
 #include "table/filter_block.h"
 #include "table/full_filter.h"
+#include "table/ribbon_filter.h"
 
 namespace modern_leveldb {
 
@@ -48,6 +49,11 @@ struct TableOptions {
 struct TableReadOptions {
     // Whether blocks read from the file enter the block cache.
     bool fill_cache = true;
+    // Explicit sequential readahead window in bytes for non-mapped Table::Iterator
+    // scans. 0 enables adaptive automatic readahead when auto_readahead is true.
+    std::size_t readahead_size = 0;
+    // Enables adaptive exponential sequential readahead on non-mapped scans.
+    bool auto_readahead = true;
 };
 
 enum class TableLookupKind {
@@ -72,6 +78,7 @@ struct TableMultiGetItem {
 class Table final {
 private:
     class BlockReference;
+    struct ReadaheadState;
 
 public:
     class Iterator;
@@ -136,26 +143,35 @@ private:
           const InternalKeyComparator& comparator, BlockKeyFormat block_key_format,
           std::optional<Block> index, BlockHandle index_handle,
           std::optional<FilterBlockReader> filter, std::optional<FullFilterReader> full_filter,
+          std::optional<RibbonFilterReader> ribbon_filter,
           std::optional<FullFilterReader> prefix_filter,
           std::optional<BlockHandle> cached_filter_handle,
           std::optional<FilterBlockMetadata> cached_filter_meta,
           std::optional<FullFilterMetadata> cached_full_filter_meta,
+          std::optional<RibbonFilterMetadata> cached_ribbon_filter_meta,
           std::optional<BlockHandle> cached_prefix_filter_handle,
           std::optional<FullFilterMetadata> cached_prefix_filter_meta,
           std::shared_ptr<const FragmentedRangeTombstoneList> range_tombstones,
           BlockCache* block_cache, std::uint64_t cache_id, std::uint64_t meta_cache_id) noexcept;
 
     [[nodiscard]] SequenceNumber RangeTombstoneSeq(const LookupKey& key) const noexcept;
+    [[nodiscard]] Result<bool> WholeTableFilterMayMatch(
+        const ByteView& user_key, const TableReadOptions& options,
+        std::optional<BlockReference>& cached_filter) const;
     [[nodiscard]] Result<BlockReference> ReadIndexBlock(const TableReadOptions& options) const;
     [[nodiscard]] Result<BlockReference> ReadCachedFullFilterBlock(
         std::uint64_t key_offset, BlockHandle handle, const FullFilterMetadata& expected_meta,
+        const TableReadOptions& options) const;
+    [[nodiscard]] Result<BlockReference> ReadCachedRibbonFilterBlock(
+        BlockHandle handle, const RibbonFilterMetadata& expected_meta,
         const TableReadOptions& options) const;
     [[nodiscard]] Result<BlockReference> ReadCachedFilterBlock(
         const TableReadOptions& options) const;
     [[nodiscard]] Result<const Block*> AcquireIndex(const TableReadOptions& options,
                                                     std::optional<BlockReference>& holder) const;
-    [[nodiscard]] Result<BlockReference> ReadDataBlock(BlockHandle handle,
-                                                       const TableReadOptions& options) const;
+    [[nodiscard]] Result<BlockReference> ReadDataBlock(
+        BlockHandle handle, const TableReadOptions& options,
+        ReadaheadState* readahead = nullptr) const;
     [[nodiscard]] Result<TableLookupKind> LookupDataBlock(const Block& block, const LookupKey& key,
                                                           std::vector<std::byte>& value,
                                                           SequenceNumber tomb_seq) const;
@@ -174,10 +190,12 @@ private:
     BlockHandle index_handle_;
     std::optional<FilterBlockReader> filter_;
     std::optional<FullFilterReader> full_filter_;
+    std::optional<RibbonFilterReader> ribbon_filter_;
     std::optional<FullFilterReader> prefix_filter_;
     std::optional<BlockHandle> cached_filter_handle_;
     std::optional<FilterBlockMetadata> cached_filter_meta_;
     std::optional<FullFilterMetadata> cached_full_filter_meta_;
+    std::optional<RibbonFilterMetadata> cached_ribbon_filter_meta_;
     std::optional<BlockHandle> cached_prefix_filter_handle_;
     std::optional<FullFilterMetadata> cached_prefix_filter_meta_;
     std::shared_ptr<const FragmentedRangeTombstoneList> range_tombstones_;
@@ -203,6 +221,36 @@ public:
 
 private:
     std::variant<BlockCache::Handle, Block> storage_;
+};
+
+// Per-iterator sequential readahead buffer for non-mapped SSTable scans.
+struct Table::ReadaheadState final {
+    static constexpr std::size_t InitialSize = 8 * 1024;
+    static constexpr std::size_t MaxSize = 256 * 1024;
+    static constexpr std::size_t SequentialTriggerCount = 2;
+
+    std::uint64_t expected_offset = 0;
+    std::size_t consecutive_reads = 0;
+    std::size_t window_size = 0;
+    std::uint64_t buf_offset = 0;
+    std::vector<std::byte> buf;
+
+    void Reset() noexcept {
+        expected_offset = 0;
+        consecutive_reads = 0;
+        window_size = 0;
+        buf_offset = 0;
+        buf.clear();
+    }
+
+    [[nodiscard]] std::optional<ByteView> TrySlice(std::uint64_t offset,
+                                                   std::size_t stored_size) const noexcept {
+        const std::uint64_t rel = offset - buf_offset;
+        if (rel > buf.size() || stored_size > buf.size() - rel) {
+            return std::nullopt;
+        }
+        return ByteView(buf).subspan(static_cast<std::size_t>(rel), stored_size);
+    }
 };
 
 // Reads a table, which must outlive the iterator. A new iterator is not
@@ -257,6 +305,7 @@ private:
     // The current data block outlives its iterator, which is declared after it.
     std::optional<BlockReference> block_;
     std::optional<Block::Iterator> data_;
+    ReadaheadState readahead_;
     bool data_active_ = false;
 };
 

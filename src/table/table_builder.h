@@ -20,6 +20,7 @@
 #include "table/compression.h"
 #include "table/filter_block.h"
 #include "table/full_filter.h"
+#include "table/ribbon_filter.h"
 
 namespace modern_leveldb {
 
@@ -115,6 +116,7 @@ private:
     BlockBuilder index_block_;
     std::optional<FilterBlockBuilder> filter_block_;
     std::optional<FullFilterBuilder> full_filter_;
+    std::optional<RibbonFilterBuilder> ribbon_filter_;
     // The metaindex key of the whole-key filter block.
     std::string filter_key_;
     const PrefixExtractor* prefix_extractor_ = nullptr;

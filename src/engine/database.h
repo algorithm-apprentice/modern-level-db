@@ -112,6 +112,7 @@ struct DatabaseEngineReadOptions {
     std::optional<SequenceNumber> snapshot{};
     bool fill_cache = true;
     bool prefix_same_as_start = false;
+    std::size_t readahead_size = 0;
 };
 
 struct ApproximateSizeRange {
