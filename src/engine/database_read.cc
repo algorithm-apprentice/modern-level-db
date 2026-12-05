@@ -87,6 +87,54 @@ Result<std::uint64_t> ApproximateOffsetInVersion(const Version& version, TableCa
     return result;
 }
 
+// Waiter-bit atomic completion protocol: when all helpers finish before the
+// caller enters Wait(), neither side locks mutex or touches cv; when the caller
+// waits, the last helper sees WaitingBit and signals under mutex, preventing
+// any stack use-after-return on destruction.
+struct HelperCompletion final {
+    static constexpr std::size_t WaitingBit = 1;
+    static constexpr std::size_t Unit = 2;
+
+    std::atomic<std::size_t> state;
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool signaled = false;
+    bool waited = false;
+
+    explicit HelperCompletion(std::size_t helpers) noexcept : state(helpers * Unit) {}
+
+    void HelperDone() noexcept {
+        const std::size_t prev = state.fetch_sub(Unit, std::memory_order_acq_rel);
+        if (prev == (Unit | WaitingBit)) {
+            const std::lock_guard lock(mutex);
+            signaled = true;
+            cv.notify_one();
+        }
+    }
+
+    // GCOVR_EXCL_START: called only on OOM during helper submission
+    void DropUnsubmitted(std::size_t unsubmitted) noexcept {
+        state.fetch_sub(unsubmitted * Unit, std::memory_order_acq_rel);
+    }
+    // GCOVR_EXCL_STOP
+
+    void Wait() noexcept {
+        if (waited) {
+            return;
+        }
+        waited = true;
+        std::size_t cur = state.load(std::memory_order_acquire);
+        while (cur >= Unit) {
+            if (state.compare_exchange_weak(  // GCOVR_EXCL_BR_LINE: timing-dependent CAS retry
+                    cur, cur | WaitingBit, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                std::unique_lock lock(mutex);
+                cv.wait(lock, [&] { return signaled; });
+                return;
+            }
+        }
+    }
+};
+
 }  // namespace
 
 // GCOVR_EXCL_START: GCC emits duplicate constructor/destructor ABI clones
@@ -153,7 +201,8 @@ Result<bool> DatabaseEngine::Get(const ByteView& key, std::vector<std::byte>& va
     const LookupKey lookup_key = LookupKey::CreateTrusted(key, sequence);
     Result<bool> read =
         LookupValue(*sources->mutable_memtable, sources->immutable_ptrs(), *sources->version,
-                    table_cache_, comparator_, lookup_key, value, seek, ReadOptionsFor(options));
+                    table_cache_, comparator_, lookup_key, value, seek, ReadOptionsFor(options),
+                    &sources->pinned_tables);
     if (seek.has_value()) {
         ChargeSeekLockFree(*sources->version, *seek);
     }
@@ -173,9 +222,10 @@ std::vector<Result<std::optional<std::vector<std::byte>>>> DatabaseEngine::Multi
     }
     stats_.RecordMultiGet(keys.size());
 
-    // Sort batches by user key so each worker slice preserves SSTable and
-    // data-block locality for coalesced LookupValues / Table::MultiGet scans.
-    constexpr std::size_t InlineOrderCapacity = 16;
+    // Sort batches by user key (breaking ties by original index to preserve
+    // stable duplicate order without std::stable_sort's heap allocation) so each
+    // worker slice preserves SSTable and data-block locality.
+    constexpr std::size_t InlineOrderCapacity = 64;
     std::array<std::size_t, InlineOrderCapacity> inline_order{};
     std::vector<std::size_t> overflow_order;
     std::span<std::size_t> order;
@@ -188,8 +238,9 @@ std::vector<Result<std::optional<std::vector<std::byte>>>> DatabaseEngine::Multi
     std::iota(order.begin(), order.end(), std::size_t{0});
     if (keys.size() > 1) {
         const Comparator& user_comparator = comparator_.user_comparator();
-        std::ranges::stable_sort(order, [&](std::size_t left, std::size_t right) {
-            return user_comparator.Compare(keys[left], keys[right]) < 0;
+        std::ranges::sort(order, [&](std::size_t left, std::size_t right) {
+            const int cmp = user_comparator.Compare(keys[left], keys[right]);
+            return cmp != 0 ? cmp < 0 : left < right;
         });
     }
 
@@ -202,9 +253,24 @@ std::vector<Result<std::optional<std::vector<std::byte>>>> DatabaseEngine::Multi
     const MemTable& mutable_memtable = *sources->mutable_memtable;
     const std::span<const MemTable* const> immutable_memtables = sources->immutable_ptrs();
     const Version& version = *sources->version;
+    const PinnedTableCache* const pinned_tables = &sources->pinned_tables;
 
-    std::vector<std::optional<SeekCharge>> worker_seeks(concurrency);
-    std::vector<std::exception_ptr> worker_exceptions(concurrency);
+    constexpr std::size_t InlineWorkerCapacity = ReadWorkerPool::MaxWorkers + 1;
+    std::array<std::optional<SeekCharge>, InlineWorkerCapacity> inline_worker_seeks{};
+    std::array<std::exception_ptr, InlineWorkerCapacity> inline_worker_exceptions{};
+    std::vector<std::optional<SeekCharge>> overflow_worker_seeks;
+    std::vector<std::exception_ptr> overflow_worker_exceptions;
+    std::span<std::optional<SeekCharge>> worker_seeks;
+    std::span<std::exception_ptr> worker_exceptions;
+    if (concurrency <= InlineWorkerCapacity) {
+        worker_seeks = std::span(inline_worker_seeks.data(), concurrency);
+        worker_exceptions = std::span(inline_worker_exceptions.data(), concurrency);
+    } else {
+        overflow_worker_seeks.resize(concurrency);
+        overflow_worker_exceptions.resize(concurrency);
+        worker_seeks = overflow_worker_seeks;
+        worker_exceptions = overflow_worker_exceptions;
+    }
     std::atomic<bool> stopped{false};
 
     auto record_result = [&](std::size_t slot, std::size_t key_index, Result<bool> found,
@@ -238,21 +304,39 @@ std::vector<Result<std::optional<std::vector<std::byte>>>> DatabaseEngine::Multi
                 const LookupKey lookup_key = LookupKey::CreateTrusted(keys[key_index], sequence);
                 Result<bool> found =
                     LookupValue(mutable_memtable, immutable_memtables, version, table_cache_,
-                                comparator_, lookup_key, value, seek, table_options);
+                                comparator_, lookup_key, value, seek, table_options, pinned_tables);
                 record_result(slot, key_index, std::move(found), value, seek);
                 return;
             }
-            std::vector<LookupKey> lookup_keys;
-            lookup_keys.reserve(count);
-            std::vector<std::vector<std::byte>> values(count);
-            std::vector<BatchLookupRequest> requests(count);
+            constexpr std::size_t InlineSliceCapacity = 32;
+            std::array<std::optional<LookupKey>, InlineSliceCapacity> inline_lookup_keys;
+            std::array<std::vector<std::byte>, InlineSliceCapacity> inline_values;
+            std::array<BatchLookupRequest, InlineSliceCapacity> inline_requests;
+            std::vector<std::optional<LookupKey>> overflow_lookup_keys;
+            std::vector<std::vector<std::byte>> overflow_values;
+            std::vector<BatchLookupRequest> overflow_requests;
+            std::span<std::optional<LookupKey>> lookup_keys;
+            std::span<std::vector<std::byte>> values;
+            std::span<BatchLookupRequest> requests;
+            if (count <= InlineSliceCapacity) {
+                lookup_keys = std::span(inline_lookup_keys.data(), count);
+                values = std::span(inline_values.data(), count);
+                requests = std::span(inline_requests.data(), count);
+            } else {
+                overflow_lookup_keys.resize(count);
+                overflow_values.resize(count);
+                overflow_requests.resize(count);
+                lookup_keys = overflow_lookup_keys;
+                values = overflow_values;
+                requests = overflow_requests;
+            }
             for (std::size_t i = 0; i < count; ++i) {
-                lookup_keys.push_back(LookupKey::CreateTrusted(keys[order[begin + i]], sequence));
-                requests[i].key = &lookup_keys.back();
+                lookup_keys[i].emplace(LookupKey::CreateTrusted(keys[order[begin + i]], sequence));
+                requests[i].key = &*lookup_keys[i];
                 requests[i].value = &values[i];
             }
             LookupValues(mutable_memtable, immutable_memtables, version, table_cache_, comparator_,
-                         requests, table_options, &stopped);
+                         requests, table_options, &stopped, pinned_tables);
             // GCOVR_EXCL_START: timing-dependent sibling cancellation on worker exception
             if (stopped.load(std::memory_order_acquire)) {
                 return;
@@ -274,20 +358,21 @@ std::vector<Result<std::optional<std::vector<std::byte>>>> DatabaseEngine::Multi
         const std::size_t helper_count = concurrency - 1;
         read_pool_.EnsureWorkers(helper_count);
 
-        std::mutex completion_mutex;
-        std::condition_variable completion_cv;
-        std::size_t remaining_helpers = helper_count;
-
         struct HelperWaiter {
-            std::mutex& mutex;
-            std::condition_variable& cv;
-            std::size_t& remaining;
+            HelperCompletion& completion;
             std::atomic<bool>& stopped_flag;
             ~HelperWaiter() {
                 stopped_flag.store(true, std::memory_order_release);
-                std::unique_lock wait_lock(mutex);
-                cv.wait(wait_lock, [&] { return remaining == 0; });
+                completion.Wait();
             }
+        };
+
+        struct SliceTask {
+            decltype(run_slice)* runner = nullptr;
+            HelperCompletion* completion = nullptr;
+            std::size_t slot = 0;
+            std::size_t begin = 0;
+            std::size_t end = 0;
         };
 
         // Partition into contiguous slices so each worker preserves sorted
@@ -300,27 +385,40 @@ std::vector<Result<std::optional<std::vector<std::byte>>>> DatabaseEngine::Multi
             return std::pair<std::size_t, std::size_t>{begin, end};
         };
 
-        HelperWaiter waiter{completion_mutex, completion_cv, remaining_helpers, stopped};
+        HelperCompletion completion(helper_count);
+        std::array<SliceTask, ReadWorkerPool::MaxWorkers> inline_tasks{};
+        std::vector<SliceTask> overflow_tasks;
+        std::span<SliceTask> tasks;
+        if (helper_count <= ReadWorkerPool::MaxWorkers) {
+            tasks = std::span(inline_tasks.data(), helper_count);
+        } else {
+            overflow_tasks.resize(helper_count);
+            tasks = overflow_tasks;
+        }
+
+        // Declared after `completion` and `tasks` so all helpers join before either destroys.
+        HelperWaiter waiter{completion, stopped};
         std::size_t submitted = 0;
         try {
             for (std::size_t helper = 0; helper < helper_count; ++helper) {
                 const std::size_t slot = helper + 1;
                 const auto [begin, end] = slice_bounds(slot);
-                read_pool_.Submit([&, slot, begin, end] {
-                    run_slice(slot, begin, end);
-                    const std::lock_guard done_lock(completion_mutex);
-                    if (--remaining_helpers == 0) {
-                        completion_cv.notify_one();
-                    }
+                tasks[helper] = SliceTask{
+                    .runner = &run_slice,
+                    .completion = &completion,
+                    .slot = slot,
+                    .begin = begin,
+                    .end = end,
+                };
+                // Single-pointer capture fits std::function SBO on MSVC, GCC, and Clang.
+                read_pool_.Submit([task = &tasks[helper]] {
+                    (*task->runner)(task->slot, task->begin, task->end);
+                    task->completion->HelperDone();
                 });
                 ++submitted;
             }
         } catch (...) {  // GCOVR_EXCL_START: OOM during helper submission
-            const std::lock_guard done_lock(completion_mutex);
-            remaining_helpers -= (helper_count - submitted);
-            if (remaining_helpers == 0) {
-                completion_cv.notify_one();
-            }
+            completion.DropUnsubmitted(helper_count - submitted);
             throw;
         }  // GCOVR_EXCL_STOP
 
@@ -328,10 +426,7 @@ std::vector<Result<std::optional<std::vector<std::byte>>>> DatabaseEngine::Multi
         run_slice(0, caller_begin, caller_end);
 
         // Wait for all submitted helpers before releasing SuperVersionGuard.
-        {
-            std::unique_lock wait_lock(completion_mutex);
-            completion_cv.wait(wait_lock, [&] { return remaining_helpers == 0; });
-        }
+        completion.Wait();
     }
 
     for (const auto& seek : worker_seeks) {

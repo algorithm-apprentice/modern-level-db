@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "engine/build_table.h"
+#include "engine/super_version.h"
 #include "engine/table_cache.h"
 #include "format/internal_key.h"
 #include "memory/memtable.h"
@@ -984,6 +985,114 @@ TEST(LookupTest, LookupValuesCoalescesPerTableAndPreservesSeekChargesAndErrors) 
         EXPECT_EQ(AsStringView(rev_vals[2]), "m0");
         EXPECT_EQ(AsStringView(rev_vals[3]), "c1");
         EXPECT_EQ(AsStringView(rev_vals[4]), "a1");
+    }
+}
+
+TEST(LookupTest, LookupValueAndLookupValuesUsePinnedTableCacheFallbackOverflowAndErrors) {
+    const InternalKeyComparator comparator(BytewiseComparator());
+    DatabaseEngine database(BytewiseComparator(), {}, /*lookup_capacity=*/64);
+
+    // Find 3 colliding file numbers mapping to the same primary slot in PinnedTableCache.
+    std::vector<std::uint64_t> colliding;
+    for (std::uint64_t n = 1; colliding.size() < 3; ++n) {
+        if (PinnedTableCache::SlotIndex(n) == 11U) {
+            colliding.push_back(n);
+        }
+    }
+    const FileMetadata f1 = database.WriteTable(colliding[0], {{"a00", 10, "v1"}, {"a10", 10, "v1b"}});
+    const FileMetadata f2 = database.WriteTable(colliding[1], {{"b00", 10, "v2"}, {"b10", 10, "v2b"}});
+    const FileMetadata f3 = database.WriteTable(colliding[2], {{"c00", 10, "v3"}, {"c10", 10, "v3b"}});
+    FileMetadata missing = database.WriteTable(777, {{"d00", 10, "v4"}});
+    missing.number = 888;  // Does not exist on disk.
+
+    const Version version = database.MakeVersion({{1, f1}, {1, f2}, {1, f3}, {1, missing}});
+    MemTable empty_mem(BytewiseComparator());
+
+    PinnedTableCache pinned;
+    pinned.Configure(4, database.lookup_cache().capacity());
+    ASSERT_TRUE(pinned.enabled());
+
+    // 1. LookupValue exercises primary pin, secondary collision pin, triple-collision
+    //    fallback (*pinned == nullptr -> TableCache), and open error (!pinned.has_value()).
+    {
+        std::vector<std::byte> val;
+        std::optional<SeekCharge> seek;
+        const LookupKey k1 = LookupKey::CreateTrusted(AsBytes("a00"), 20);
+        const LookupKey k2 = LookupKey::CreateTrusted(AsBytes("b00"), 20);
+        const LookupKey k3 = LookupKey::CreateTrusted(AsBytes("c00"), 20);
+        const LookupKey k4 = LookupKey::CreateTrusted(AsBytes("d00"), 20);
+
+        auto r1 = LookupValue(empty_mem, nullptr, version, database.lookup_cache(), comparator, k1,
+                              val, seek, {}, &pinned);
+        ASSERT_TRUE(r1.has_value() && *r1);
+        EXPECT_EQ(AsStringView(val), "v1");
+
+        auto r2 = LookupValue(empty_mem, nullptr, version, database.lookup_cache(), comparator, k2,
+                              val, seek, {}, &pinned);
+        ASSERT_TRUE(r2.has_value() && *r2);
+        EXPECT_EQ(AsStringView(val), "v2");
+
+        // f3 falls back to TableCache when both primary & secondary slots are occupied.
+        auto r3 = LookupValue(empty_mem, nullptr, version, database.lookup_cache(), comparator, k3,
+                              val, seek, {}, &pinned);
+        ASSERT_TRUE(r3.has_value() && *r3);
+        EXPECT_EQ(AsStringView(val), "v3");
+
+        // Missing table fails once through PinnedTableCache without double-opening.
+        const std::size_t ops_before = database.file_system().operations().size();
+        auto r4 = LookupValue(empty_mem, nullptr, version, database.lookup_cache(), comparator, k4,
+                              val, seek, {}, &pinned);
+        ASSERT_FALSE(r4.has_value());
+        EXPECT_EQ(r4.error().code(), ErrorCode::NotFound);
+        std::size_t open_attempts = 0;
+        const auto& ops = database.file_system().operations();
+        for (std::size_t i = ops_before; i < ops.size(); ++i) {
+            if (ops[i].starts_with("open_random_access ")) {
+                ++open_attempts;
+            }
+        }
+        EXPECT_EQ(open_attempts, 1U);
+    }
+
+    // 2. LookupValues overflow path (> 32 keys) with pinned hits, triple-collision fallback,
+    //    and missing-table error propagation.
+    {
+        constexpr std::size_t BatchSize = 40;
+        std::vector<std::string> key_strings;
+        key_strings.reserve(BatchSize);
+        for (std::size_t i = 0; i < 12; ++i) {
+            key_strings.push_back(i % 2 == 0 ? "a00" : "a10");
+        }
+        for (std::size_t i = 0; i < 12; ++i) {
+            key_strings.push_back(i % 2 == 0 ? "b00" : "b10");
+        }
+        for (std::size_t i = 0; i < 12; ++i) {
+            key_strings.push_back(i % 2 == 0 ? "c00" : "c10");
+        }
+        for (std::size_t i = 0; i < 4; ++i) {
+            key_strings.push_back("d00");
+        }
+        std::ranges::sort(key_strings);
+
+        std::vector<LookupKey> lks;
+        lks.reserve(BatchSize);
+        std::vector<std::vector<std::byte>> vals(BatchSize);
+        std::vector<BatchLookupRequest> reqs(BatchSize);
+        for (std::size_t i = 0; i < BatchSize; ++i) {
+            lks.push_back(LookupKey::CreateTrusted(AsBytes(key_strings[i]), 20));
+            reqs[i].key = &lks.back();
+            reqs[i].value = &vals[i];
+        }
+        LookupValues(empty_mem, {}, version, database.lookup_cache(), comparator, reqs, {}, nullptr,
+                     &pinned);
+        for (std::size_t i = 0; i < BatchSize; ++i) {
+            if (key_strings[i] == "d00") {
+                ASSERT_FALSE(reqs[i].result.has_value());
+                EXPECT_EQ(reqs[i].result.error().code(), ErrorCode::NotFound);
+            } else {
+                ASSERT_TRUE(reqs[i].result.has_value() && *reqs[i].result) << key_strings[i];
+            }
+        }
     }
 }
 

@@ -26,8 +26,9 @@ struct DatabaseStateSnapshot {
 
     // The sequence published to latest reads.
     std::uint64_t last_sequence = 0;
-    // All registered read-sequence pins: public snapshots/retaining iterators
-    // and temporary implicit MultiGet registrations. Duplicates count separately.
+    // Active explicit Snapshot registrations (and test-hook implicit batch pins).
+    // Production implicit Get, MultiGet, and NewIterator retain lock-free read
+    // sources without creating a registry entry. Duplicates count separately.
     std::size_t snapshot_count = 0;
     std::optional<std::uint64_t> oldest_snapshot_sequence;
 

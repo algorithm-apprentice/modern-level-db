@@ -5,16 +5,92 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
 
+#include "engine/table_cache.h"
 #include "memory/memtable.h"
 #include "metadata/version.h"
+#include "modern_leveldb/base/result.h"
 
 namespace modern_leveldb {
+
+// Bounded, wait-free write-once pin cache of TableCache::Handles owned by one
+// SuperVersion. Enabled only when 0 < live_files <= table_cache_capacity / 2
+// so at most half of the TableCache target capacity can be pinned per
+// SuperVersion. Every TableCache from which handles are pinned must outlive
+// this cache.
+class PinnedTableCache final {
+public:
+    static constexpr std::size_t SlotCount = 128;
+    static constexpr std::size_t SlotMask = SlotCount - 1;
+    static_assert((SlotCount & SlotMask) == 0);
+
+    PinnedTableCache() = default;
+    PinnedTableCache(const PinnedTableCache&) = delete;
+    PinnedTableCache& operator=(const PinnedTableCache&) = delete;
+    PinnedTableCache(PinnedTableCache&&) = delete;
+    PinnedTableCache& operator=(PinnedTableCache&&) = delete;
+    ~PinnedTableCache() = default;
+
+    // Configures eligibility before the owning SuperVersion is published.
+    void Configure(std::size_t live_files, std::size_t table_cache_capacity) noexcept {
+        enabled_ = live_files > 0 && live_files <= table_cache_capacity / 2;
+    }
+
+    [[nodiscard]] bool enabled() const noexcept { return enabled_; }
+
+    // Wait-free steady-state lookup; on miss, claims an empty primary or
+    // secondary slot to pin the table via `table_cache.Find()`.
+    // Returns:
+    // - non-null `const Table*`: pinned table valid for the SuperVersion lifetime
+    // - `nullptr`: cache disabled, slot contended, invalid sentinel file number,
+    //              or both probe slots occupied by other files (caller falls back)
+    // - `Error`: `table_cache.Find()` failed (not cached; slot restored to Empty)
+    [[nodiscard]] Result<const Table*> FindOrPin(TableCache& table_cache,
+                                                 std::uint64_t file_number,
+                                                 std::uint64_t file_size) const {
+        if (!enabled_ || file_number == Empty || file_number == Claiming) {
+            return nullptr;
+        }
+        const std::size_t primary = SlotIndex(file_number);
+        const std::uint64_t state = entries_[primary].state.load(std::memory_order_acquire);
+        if (state == file_number) {
+            return entries_[primary].table;
+        }
+        return FindOrPinSlow(table_cache, file_number, file_size, primary, state);
+    }
+
+    [[nodiscard]] static constexpr std::size_t SlotIndex(std::uint64_t file_number) noexcept {
+        return static_cast<std::size_t>((file_number * 0x9e3779b97f4a7c15ULL) >> 57U);
+    }
+
+private:
+    static constexpr std::uint64_t Empty = 0;
+    static constexpr std::uint64_t Claiming = std::numeric_limits<std::uint64_t>::max();
+
+    struct Entry {
+        std::atomic<std::uint64_t> state{Empty};
+        const Table* table = nullptr;
+    };
+
+    [[nodiscard]] Result<const Table*> FindOrPinSlow(TableCache& table_cache,
+                                                     std::uint64_t file_number,
+                                                     std::uint64_t file_size, std::size_t primary,
+                                                     std::uint64_t observed) const;
+    [[nodiscard]] Result<const Table*> ClaimAndPin(TableCache& table_cache, std::size_t slot,
+                                                   std::uint64_t file_number,
+                                                   std::uint64_t file_size) const;
+
+    bool enabled_ = false;
+    mutable std::array<Entry, SlotCount> entries_{};
+    mutable std::array<std::optional<TableCache::Handle>, SlotCount> handles_{};
+};
 
 // Immutable read snapshot of the active mutable memtable, queued immutable
 // memtables (newest-to-oldest), and current Version. Shared across readers via
@@ -30,6 +106,9 @@ struct SuperVersion final {
     std::vector<std::shared_ptr<const MemTable>> overflow_immutables;
     std::vector<const MemTable*> overflow_immutable_ptrs;
     std::shared_ptr<const Version> version;
+    // Declared after `version` so pinned TableCache::Handles release before
+    // dropping the Version reference (preserving LiveFiles() liveness).
+    PinnedTableCache pinned_tables;
     std::uint64_t version_number = 0;
 
     std::atomic<std::uint32_t> refs{1};
@@ -75,6 +154,9 @@ struct alignas(64) SuperVersionSlot final {
     std::atomic<void*> ptr{nullptr};
     std::atomic<bool> detached{false};
     std::atomic<bool> db_destroyed{false};
+    // Serializes ~ThreadSlotRegistry() slot teardown with SuperVersionCache::Shutdown()
+    // so SuperVersion::pinned_tables never outlive DatabaseEngine::table_cache_.
+    std::mutex teardown_mutex;
 };
 #if defined(_MSC_VER)
 #pragma warning(pop)

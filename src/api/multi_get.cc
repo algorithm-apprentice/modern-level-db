@@ -95,13 +95,18 @@ std::vector<OwningReadResult> ReadBatch(std::shared_ptr<DatabaseState> state,
     if (keys.empty()) {
         return {};
     }
+    // Production MultiGet pins one SuperVersionGuard and sequence lock-free for
+    // the entire batch; only explicit snapshots register in SnapshotRegistry.
+    if (!runtime.read && !runtime.start) {
+        if (snapshot != nullptr) {
+            options.snapshot = snapshot->sequence();
+        }
+        return state->engine().MultiGet(keys, options, max_concurrency);
+    }
     if (snapshot == nullptr) {
         snapshot = std::make_shared<SnapshotRegistration>(state);
     }
     options.snapshot = snapshot->sequence();
-    if (!runtime.read && !runtime.start) {
-        return state->engine().MultiGet(keys, options, max_concurrency);
-    }
     MultiGetRuntime effective_runtime = runtime;
     if (!effective_runtime.read) {
         effective_runtime.read = &ReadBatchKey;

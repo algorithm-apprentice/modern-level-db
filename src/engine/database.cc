@@ -210,6 +210,11 @@ void DatabaseEngine::InstallSuperVersion(std::unique_ptr<SuperVersion> storage) 
         }
     }
     storage->version = versions_->current();
+    std::size_t live_files = 0;
+    for (std::uint32_t level = 0; level < NumLevels; ++level) {
+        live_files += storage->version->files(level).size();
+    }
+    storage->pinned_tables.Configure(live_files, table_cache_.capacity());
     super_versions_.Install(std::move(storage));
 }
 

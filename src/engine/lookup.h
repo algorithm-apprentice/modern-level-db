@@ -18,6 +18,8 @@
 
 namespace modern_leveldb {
 
+class PinnedTableCache;
+
 // A file that a point read searched without deciding the read before it
 // searched another: repeated multi-file probes spend this file's seek budget
 // and can trigger compaction even when its level is not full.
@@ -44,13 +46,15 @@ struct SeekCharge {
                                        const InternalKeyComparator& comparator,
                                        const LookupKey& key, std::vector<std::byte>& value,
                                        std::optional<SeekCharge>& seek,
-                                       const TableReadOptions& options = {});
+                                       const TableReadOptions& options = {},
+                                       const PinnedTableCache* pinned_tables = nullptr);
 Result<bool> LookupValue(const MemTable& mutable_memtable,
                          std::span<const MemTable* const> immutable_memtables,
                          const Version& version, TableCache& table_cache,
                          const InternalKeyComparator&& comparator, const LookupKey& key,
                          std::vector<std::byte>& value, std::optional<SeekCharge>& seek,
-                         const TableReadOptions& options = {}) = delete;
+                         const TableReadOptions& options = {},
+                         const PinnedTableCache* pinned_tables = nullptr) = delete;
 
 [[nodiscard]] Result<bool> LookupValue(const MemTable& mutable_memtable,
                                        const MemTable* immutable_memtable, const Version& version,
@@ -58,12 +62,14 @@ Result<bool> LookupValue(const MemTable& mutable_memtable,
                                        const InternalKeyComparator& comparator,
                                        const LookupKey& key, std::vector<std::byte>& value,
                                        std::optional<SeekCharge>& seek,
-                                       const TableReadOptions& options = {});
+                                       const TableReadOptions& options = {},
+                                       const PinnedTableCache* pinned_tables = nullptr);
 Result<bool> LookupValue(const MemTable& mutable_memtable, const MemTable* immutable_memtable,
                          const Version& version, TableCache& table_cache,
                          const InternalKeyComparator&& comparator, const LookupKey& key,
                          std::vector<std::byte>& value, std::optional<SeekCharge>& seek,
-                         const TableReadOptions& options = {}) = delete;
+                         const TableReadOptions& options = {},
+                         const PinnedTableCache* pinned_tables = nullptr) = delete;
 
 // One entry in a sorted LookupValues batch. `key` and `value` must be non-null;
 // `result` and `seek` are overwritten with the per-key lookup outcome and seek charge.
@@ -83,12 +89,14 @@ void LookupValues(const MemTable& mutable_memtable,
                   std::span<const MemTable* const> immutable_memtables, const Version& version,
                   TableCache& table_cache, const InternalKeyComparator& comparator,
                   std::span<BatchLookupRequest> requests, const TableReadOptions& options = {},
-                  const std::atomic<bool>* stop = nullptr);
+                  const std::atomic<bool>* stop = nullptr,
+                  const PinnedTableCache* pinned_tables = nullptr);
 void LookupValues(const MemTable& mutable_memtable,
                   std::span<const MemTable* const> immutable_memtables, const Version& version,
                   TableCache& table_cache, const InternalKeyComparator&& comparator,
                   std::span<BatchLookupRequest> requests, const TableReadOptions& options = {},
-                  const std::atomic<bool>* stop = nullptr) = delete;
+                  const std::atomic<bool>* stop = nullptr,
+                  const PinnedTableCache* pinned_tables = nullptr) = delete;
 
 // Returns the first file, with its level, that a point read at the internal
 // key would search in the version, if it would search at least two, as

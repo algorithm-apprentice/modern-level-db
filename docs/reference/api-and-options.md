@@ -256,20 +256,21 @@ foreign/moved snapshot use the outer Result.
 
 `MultiGetOptions` contains `read_options` and `max_concurrency`, default four,
 accepted from one through sixteen. Every nonempty batch pins one `SuperVersion`
-for the whole call and, when `keys.size() > 8`, sorts probe indices by the user
-comparator for SSTable and block locality before scattering results back into
-caller order. One executes inline on the caller without touching the read worker
-pool; higher values dispatch helper slices onto a lazily started, database-owned
-bounded read worker pool (capped at 15 helper workers database-wide, so at most
-16 concurrent readers including the caller, preventing unbounded thread creation
-across concurrent callers). A valid empty batch creates no worker or implicit
-registration, but configuration and a supplied snapshot are still validated.
+for the whole call and, when `keys.size() > 1`, sorts probe indices by the user
+comparator (preserving duplicate order) for SSTable and block locality before
+scattering results back into caller order. One executes inline on the caller
+without touching the read worker pool; higher values dispatch helper slices onto
+a lazily started, database-owned bounded read worker pool (capped at 15 helper
+workers database-wide, scaling smoothly on demand across concurrent callers). A
+valid empty batch creates no worker or implicit registration, but configuration
+and a supplied snapshot are still validated.
 
-Every key uses one retained registered sequence and one `SuperVersion` lease
-for the batch. With no supplied Snapshot the batch creates one temporary
-registration; explicit batches retain their supplied registration. State
-inspection includes this implicit pin while it is active. Compaction preserves
-its history even between keys.
+Every key in a batch reads from one consistent `SuperVersion` and sequence.
+Explicit batches retain their supplied `Snapshot` registration; implicit batches
+acquire a lock-free `SuperVersion` lease (matching `Get` and `NewIterator`
+without an explicit `Snapshot`), keeping every referenced memtable and `Version`
+live until all helper slices finish without acquiring `DatabaseEngine::mutex_`
+or incrementing `DatabaseStateSnapshot::snapshot_count`.
 
 The call is synchronous: inputs stay alive and unchanged until return, all
 submitted helper slices complete before publishing results or propagating an
@@ -279,8 +280,10 @@ exceptions stop sibling slices and are rethrown after helper completion.
 
 `max_concurrency` bounds parallelism per call within the database-owned worker
 pool; it is not a cancellation deadline, result-byte limit, or retained-history
-limit. See [ADR-0089](../adr/0089-bounded-snapshot-consistent-multiget.md) and
-[ADR-0095](../adr/0095-multi-core-read-and-background-scalability.md).
+limit. See [ADR-0089](../adr/0089-bounded-snapshot-consistent-multiget.md),
+[ADR-0095](../adr/0095-multi-core-read-and-background-scalability.md),
+[ADR-0097](../adr/0097-table-multiget-coalescing-and-cached-metadata-blocks.md),
+and [ADR-0103](../adr/0103-waitfree-superversion-table-pins-and-lockfree-multiget.md).
 
 ## Comparator and Bloom requirements
 

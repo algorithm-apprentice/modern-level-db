@@ -92,7 +92,8 @@ TableCache::TableCache(FileSystem& file_system, std::filesystem::path directory,
     : file_system_(&file_system),
       directory_(std::move(directory)),
       comparator_(&comparator),
-      options_(options) {
+      options_(options),
+      capacity_(capacity) {
     if (reuse_readers) {
         tables_.emplace<SharedTables>(capacity);
     } else {

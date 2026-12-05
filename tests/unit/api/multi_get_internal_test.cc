@@ -240,7 +240,9 @@ TEST_F(InternalMultiGetTest, PositionedReadsReallyOverlapWithinTheBoundWithDisti
                          [&] { return detail::ReadBatch(state_, keys, {}, nullptr, 2); });
     entered.wait();
     EXPECT_EQ(active.load(), 2);
-    EXPECT_EQ(engine().GetState().value().snapshot_count, 1U);
+    // Production implicit MultiGet retains one lock-free SuperVersion without
+    // creating a SnapshotRegistry entry (ADR-0103).
+    EXPECT_EQ(engine().GetState().value().snapshot_count, 0U);
     finish.Open();
     const auto results = reading.get();
     ASSERT_EQ(results.size(), keys.size());
@@ -514,6 +516,86 @@ TEST_F(InternalMultiGetTest, StartupFailureJoinsBlockedIoWithoutHoldingTheEngine
         EXPECT_EQ(reads.load(), 1);
         EXPECT_EQ(engine().GetState().value().snapshot_count, 0U);
     }
+}
+
+TEST_F(InternalMultiGetTest,
+       ImplicitProductionMultiGetPreservesConsistentViewAcrossConcurrentFlushAndCompaction) {
+    Put("a", "A0");
+    Put("b", "B0");
+    Flush();
+
+    std::filesystem::path old_table;
+    const auto directory = file_system_.ListDirectory("batch-db").value();
+    for (const auto& path : directory) {
+        const auto parsed = ParseNativeFileName(path);
+        if (parsed.has_value() && parsed->type == FileType::Table) {
+            old_table = std::filesystem::path("batch-db") / path;
+        }
+    }
+    ASSERT_FALSE(old_table.empty());
+    // Warm table handle so the hook blocks inside the data-block read mid-batch.
+    std::vector<std::byte> warmed;
+    ASSERT_TRUE(engine().Get(AsBytes("a"), warmed).value());
+
+    std::latch blocked(1);
+    std::latch release(1);
+    std::atomic<int> hits = 0;
+    file_system_.Observe([&](MutableByteView) {
+        if (hits.fetch_add(1, std::memory_order_acq_rel) == 0) {
+            blocked.count_down();
+            release.wait();
+        }
+    });
+
+    const std::array keys{AsBytes("a"), AsBytes("b")};
+    std::future<std::vector<OwningReadResult>> reading;
+    ReleaseBatchLatch finish(release);
+    ResetBatchObserver reset(file_system_);
+    reading = std::async(std::launch::async,
+                         [&] { return detail::ReadBatch(state_, keys, {}, nullptr, 2); });
+    blocked.wait();
+
+    // Production implicit MultiGet holds a lock-free SuperVersionGuard rather than
+    // registering in SnapshotRegistry.
+    EXPECT_EQ(engine().GetState().value().snapshot_count, 0U);
+
+    // Overwrite "a", delete "b", flush, and force rewrite compaction while MultiGet is paused.
+    Put("a", "A1");
+    Delete("b");
+    Flush();
+    std::vector<std::byte> missing;
+    for (int charge = 0; charge < 110; ++charge) {
+        EXPECT_FALSE(engine().Get(AsBytes("aa"), missing).value());
+    }
+    ASSERT_GT(executor_.queued(), 0U);
+    executor_.RunAll();
+
+    // The paused SuperVersion keeps the old Version's SSTable live until MultiGet finishes.
+    EXPECT_TRUE(file_system_.FileExists(old_table).value());
+
+    finish.Open();
+    const auto results = reading.get();
+    ASSERT_EQ(results.size(), 2U);
+    EXPECT_EQ(Value(results[0]), "A0");
+    EXPECT_EQ(Value(results[1]), "B0");
+    EXPECT_EQ(engine().GetState().value().snapshot_count, 0U);
+
+    // Once MultiGet releases its SuperVersion, the next maintenance cycle removes the old SSTable.
+    Put("c", "C1");
+    Flush();
+    EXPECT_FALSE(file_system_.FileExists(old_table).value());
+
+    // Explicit snapshot on the production path still retains its registration and sequence.
+    auto explicit_snap = std::make_shared<detail::SnapshotRegistration>(state_);
+    Put("a", "A2");
+    const auto snap_results = detail::ReadBatch(state_, keys, {}, explicit_snap, 2);
+    ASSERT_EQ(snap_results.size(), 2U);
+    EXPECT_EQ(Value(snap_results[0]), "A1");
+    ASSERT_TRUE(snap_results[1].has_value());
+    EXPECT_FALSE(snap_results[1]->has_value());
+    EXPECT_EQ(engine().GetState().value().snapshot_count, 1U);
+    explicit_snap.reset();
+    EXPECT_EQ(engine().GetState().value().snapshot_count, 0U);
 }
 
 }  // namespace
