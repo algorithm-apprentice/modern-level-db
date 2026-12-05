@@ -782,6 +782,76 @@ void WaitForWriters(DatabaseEngine& database, std::size_t count) {
     std::exit(0);
 }
 
+[[noreturn]] void PipelinedGroupMemtableFailure() {
+    Fault fault;
+    fault.target = FileKind::Log;
+    fault.mode = FaultMode::ExhaustAfterFlush;
+    FaultFileSystem files(fault);
+    FaultExecutor executor;
+    auto database = Open(files, executor);
+
+    database_test::Gate gate;
+    gate.Close([](std::string_view op) { return op.starts_with("append ") && op.ends_with(".log"); });
+    files.SetOperationHook(std::ref(gate));
+
+    std::array<EncodedWriteBatch, 3> batches;
+    batches[0].Put(AsBytes("k0"), AsBytes(std::string(2048, 'v')));
+    batches[0].SetSequence(77);
+    for (std::size_t i = 1; i < batches.size(); ++i) {
+        for (int k = 0; k < 10; ++k) {
+            batches[i].Put(AsBytes("k" + std::to_string(i) + "_" + std::to_string(k)),
+                           AsBytes(std::string(1200, 'v')));
+        }
+        batches[i].SetSequence(77);
+    }
+
+    enum class Outcome { Unset, Success, Failure, Threw };
+    std::array<Outcome, 3> outcomes{};
+    auto write = [&](std::size_t index) {
+        try {
+            AllocationReset reset;
+            const Status status = database->Write(batches[index], false);
+            outcomes[index] = status.has_value() ? Outcome::Success : Outcome::Failure;
+        } catch (const std::bad_alloc&) {
+            outcomes[index] = Outcome::Threw;
+        }
+    };
+
+    std::thread first(write, 0);
+    gate.WaitUntilReached();
+    std::thread leader(write, 1);
+    WaitForWriters(*database, 2);
+    std::thread follower(write, 2);
+    WaitForWriters(*database, 3);
+
+    // Let `first` flush, then arm ExhaustAfterFlush on the 2-writer group's WAL
+    // append so the group's Flush() exhausts allocations right before parallel
+    // InsertBatchConcurrent!
+    bool first_flushed = false;
+    files.SetOperationHook([&](std::string_view op) -> Status {
+        if (!first_flushed && op.starts_with("flush ") && op.ends_with(".log")) {
+            first_flushed = true;
+        } else if (first_flushed && op.starts_with("append ") && op.ends_with(".log")) {
+            fault.armed = true;
+        }
+        return {};
+    });
+    gate.Open();
+
+    first.join();
+    leader.join();
+    follower.join();
+    files.SetOperationHook({});
+
+    RequireOrExit(outcomes[0] == Outcome::Success, "preceding single writer did not succeed");
+    RequireOrExit(outcomes[1] == Outcome::Threw, "group leader did not hit memtable OOM");
+    RequireOrExit(outcomes[2] == Outcome::Failure, "follower did not observe terminal failure");
+    RequireTerminal(*database, files);
+    RequireOrExit(database->GetState()->last_sequence == 1, "failed pipelined group was published");
+    database.reset();
+    std::exit(0);
+}
+
 TEST(WriteFailureDeathTest, PartialWalExceptionLatchesBeforeAllocatingDiagnostics) {
     EXPECT_EXIT(ForegroundFailure(FaultMode::ThrowAppend), ::testing::ExitedWithCode(0), "");
 }
@@ -852,6 +922,9 @@ TEST(WriteFailureDeathTest, RecoveredManifestPublishesAfterItsFinalCurrentNamesp
 }
 TEST(WriteFailureDeathTest, ExhaustedGroupLeaderWakesItsAdmittedFollower) {
     EXPECT_EXIT(GroupedFailure(), ::testing::ExitedWithCode(0), "");
+}
+TEST(WriteFailureDeathTest, PipelinedGroupMemtableAllocationFailureRemainsTerminal) {
+    EXPECT_EXIT(PipelinedGroupMemtableFailure(), ::testing::ExitedWithCode(0), "");
 }
 TEST(WriteFailureDeathTest, ExhaustedReschedulingEpilogueSettlesTheAcceptedTask) {
     EXPECT_EXIT(ReschedulingFailure(), ::testing::ExitedWithCode(0), "");

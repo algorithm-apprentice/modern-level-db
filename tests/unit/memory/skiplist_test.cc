@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <latch>
 #include <set>
 #include <string_view>
@@ -667,6 +668,152 @@ TEST(SkipListTest, ConcurrentReadersObserveOnlyInitializedOrderedNodes) {
     EXPECT_FALSE(list.Contains(MakeConcurrentKey(missing)));
     EXPECT_FALSE(list.Contains(MakeConcurrentKey(Modulus + 1U)));
     EXPECT_GT(arena.memory_usage(), 0U);
+}
+
+TEST(SkipListTest, ConcurrentWritersAndReadersPreserveStrictOrderAndLinearizability) {
+    Arena arena;
+    ConcurrentKeyCompare compare;
+    SkipList<ConcurrentKey, ConcurrentKeyCompare> list(compare, arena);
+
+    constexpr std::uint64_t WriterCount = 8;
+    constexpr std::uint64_t PerWriter = 400;
+    constexpr std::uint64_t TotalKeys = WriterCount * PerWriter;
+    constexpr int ReaderCount = 4;
+
+    std::atomic<bool> writers_done{false};
+    std::atomic<int> failures{0};
+    std::latch start_gate(static_cast<std::ptrdiff_t>(WriterCount + ReaderCount));
+
+    std::vector<std::jthread> readers;
+    for (int r = 0; r < ReaderCount; ++r) {
+        readers.emplace_back([&, r] {
+            start_gate.arrive_and_wait();
+            std::uint64_t probe = static_cast<std::uint64_t>(r) * 131U;
+            while (!writers_done.load(std::memory_order_acquire)) {
+                SkipList<ConcurrentKey, ConcurrentKeyCompare>::Iterator it(list);
+                probe = (probe * 1'664'525U + 1'013'904'223U) % (TotalKeys + 16U);
+                it.Seek(MakeConcurrentKey(probe));
+                std::uint64_t prev = 0;
+                bool has_prev = false;
+                for (int step = 0; step < 8 && it.valid(); ++step) {
+                    const ConcurrentKey& key = it.entry();
+                    if (!IsValidConcurrentKey(key) || (has_prev && key.order <= prev)) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    }
+                    prev = key.order;
+                    has_prev = true;
+                    it.Next();
+                }
+                if (it.valid()) {
+                    it.Prev();
+                    if (it.valid() && !IsValidConcurrentKey(it.entry())) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+        });
+    }
+
+    std::vector<std::jthread> writers;
+    for (std::uint64_t w = 0; w < WriterCount; ++w) {
+        writers.emplace_back([&, w] {
+            start_gate.arrive_and_wait();
+            // Insert descending interleaved keys so all writers heavily contend
+            // on head_->next[level] CAS splices and exercise forward re-walk.
+            for (std::uint64_t i = 0; i < PerWriter; ++i) {
+                const std::uint64_t order = TotalKeys - (i * WriterCount + w);
+                list.InsertConcurrently(MakeConcurrentKey(order));
+            }
+        });
+    }
+
+    writers.clear();
+    writers_done.store(true, std::memory_order_release);
+    readers.clear();
+
+    EXPECT_EQ(failures.load(std::memory_order_relaxed), 0);
+
+    SkipList<ConcurrentKey, ConcurrentKeyCompare>::Iterator it(list);
+    it.SeekToFirst();
+    std::uint64_t expected = 1;
+    while (it.valid()) {
+        ASSERT_TRUE(IsValidConcurrentKey(it.entry()));
+        EXPECT_EQ(it.entry().order, expected);
+        ++expected;
+        it.Next();
+    }
+    EXPECT_EQ(expected, TotalKeys + 1U);
+}
+
+TEST(SkipListTest, ConcurrentInsertRecoversFromDeterministicSpliceRaces) {
+    struct SpliceRaceCompare {
+        std::function<void(std::uint64_t, std::uint64_t)> on_compare;
+
+        [[nodiscard]] int operator()(std::uint64_t a, std::uint64_t b) const {
+            if (on_compare) {
+                on_compare(a, b);
+            }
+            return a < b ? -1 : (a > b ? 1 : 0);
+        }
+    };
+
+    Arena arena;
+    SpliceRaceCompare compare;
+    SkipList<std::uint64_t, SpliceRaceCompare> list(compare, arena);
+
+    // Case 1: Force a level-0 CAS race where a concurrent insert lands between
+    // head_ and successor 30, exercising RecomputeSpliceAtLevel advancing past 10
+    // and stopping before 30.
+    list.Insert(30);
+    bool injected_mid = false;
+    compare.on_compare = [&](std::uint64_t a, std::uint64_t b) {
+        if (!injected_mid && a == 30U && b == 20U) {
+            injected_mid = true;
+            list.InsertConcurrently(10);
+        }
+    };
+    list.InsertConcurrently(20);
+    compare.on_compare = {};
+    EXPECT_TRUE(injected_mid);
+    EXPECT_TRUE(list.Contains(10));
+    EXPECT_TRUE(list.Contains(20));
+    EXPECT_TRUE(list.Contains(30));
+
+    // Case 2: Force a higher-level CAS race with succ == nullptr so
+    // RecomputeSpliceAtLevel walks past newly linked higher-level nodes and stops
+    // at nxt == nullptr.
+    Arena arena2;
+    SpliceRaceCompare compare2;
+    SkipList<std::uint64_t, SpliceRaceCompare> list2(compare2, arena2);
+    list2.Insert(1);
+    for (std::uint64_t round = 0; round < 48; ++round) {
+        const std::uint64_t base = (round + 1U) * 1'000U;
+        const std::uint64_t sentinel = base + 1U;
+        const std::uint64_t target = base + 500U;
+        list2.Insert(sentinel);
+        bool injected_tail = false;
+        compare2.on_compare = [&](std::uint64_t a, std::uint64_t b) {
+            if (!injected_tail && a == sentinel && b == target) {
+                injected_tail = true;
+                for (std::uint64_t k = base + 10U; k < base + 40U; ++k) {
+                    list2.InsertConcurrently(k);
+                }
+            }
+        };
+        list2.InsertConcurrently(target);
+        compare2.on_compare = {};
+        EXPECT_TRUE(injected_tail);
+    }
+
+    for (std::uint64_t round = 0; round < 48; ++round) {
+        const std::uint64_t base = (round + 1U) * 1'000U;
+        EXPECT_TRUE(list2.Contains(base + 1U));
+        EXPECT_TRUE(list2.Contains(base + 500U));
+        for (std::uint64_t k = base + 10U; k < base + 40U; ++k) {
+            EXPECT_TRUE(list2.Contains(k));
+        }
+    }
 }
 
 }  // namespace

@@ -278,8 +278,18 @@ private:
     [[nodiscard]] Result<PreparedRotation> PrepareRotation(std::uint64_t number,
                                                            const std::filesystem::path& path);
     void CloseOldLogForRotation(std::unique_lock<std::mutex>& lock);
-    [[nodiscard]] Status CommitWrite(std::unique_lock<std::mutex>& lock, EncodedWriteBatch& group,
-                                     bool sync);
+    struct PipelinedReservation {
+        SequenceNumber first_sequence;
+        SequenceNumber last_sequence;
+        WalWriter* log;
+        MemTable* memtable;
+    };
+    [[nodiscard]] PipelinedReservation ReservePipelinedGroup(std::uint32_t total_count) noexcept;
+    [[nodiscard]] Status PersistWalUnlocked(std::unique_lock<std::mutex>& lock,
+                                            const EncodedWriteBatch& group, bool sync,
+                                            WalWriter& log);
+    void PublishPipelinedGroup(Status& out_status, SequenceNumber last_sequence,
+                               std::uint32_t total_count, bool insert_failed) noexcept;
     [[nodiscard]] Status CheckManualCompactionState() const;
     [[nodiscard]] bool NeedsCompaction() const;
     [[nodiscard]] bool CanScheduleCompaction() const;
@@ -333,6 +343,8 @@ private:
     std::mutex mutex_;
     std::condition_variable background_finished_;
     std::unique_ptr<VersionSet> versions_;
+    SequenceNumber allocated_sequence_ = 0;
+    bool pipeline_insert_failed_ = false;
     WriteBufferState write_buffers_;
     SuperVersionCache super_versions_;
     WriteQueue write_queue_;

@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -720,6 +721,228 @@ TEST(WriteQueueTest, CommitsEveryWriteOnceInOrder) {
         EXPECT_EQ(write, next[thread]) << key;
         next[thread] = write + 1;
     }
+}
+
+TEST(WriteQueueTest, PipelinedWritesOverlapWalWithParallelInsertAndPublishInOrder) {
+    struct FakeReservation {
+        SequenceNumber first_sequence;
+        SequenceNumber last_sequence;
+        WalWriter* log;
+        MemTable* memtable;
+    };
+
+    MemoryFileSystem fs;
+    auto log_file = fs.OpenWritable(std::filesystem::path("db") / "000001.log");
+    ASSERT_TRUE(log_file.has_value());
+    WalWriter log(std::move(*log_file));
+    MemTable memtable(BytewiseComparator());
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    WriteQueue queue;
+    SequenceNumber allocated_seq = 0;
+    SequenceNumber published_seq = 0;
+    std::vector<SequenceNumber> published_order;
+
+    // Gate Group 1's parallel inserts so Group 2 runs WAL + MemTable insert
+    // concurrently and finishes BEFORE Group 1, proving ordered sequence publication.
+    bool allow_g1_insert = false;
+    bool allow_g1_last_follower = false;
+    bool g1_wal_entered = false;
+    bool allow_g1_wal = false;
+    bool g2_insert_finished = false;
+    int g1_inserting = 0;
+
+    auto run_pipelined = [&](EncodedWriteBatch& batch, bool is_g1) -> Status {
+        std::unique_lock lock(mutex);
+        return queue.WritePipelined(
+            lock, batch, false,
+            [&](std::unique_lock<std::mutex>& owned, bool) -> Status {
+                if (is_g1) {
+                    g1_wal_entered = true;
+                    cv.notify_all();
+                    cv.wait(owned, [&] { return allow_g1_wal; });
+                }
+                return {};
+            },
+            [&](const EncodedWriteBatch&, SequenceNumber, MemTable&) {
+                ADD_FAILURE() << "expected pipelined path rather than single-writer fast path";
+            },
+            [&](std::uint32_t count) noexcept -> FakeReservation {
+                const SequenceNumber first = allocated_seq + 1;
+                const SequenceNumber last = count > 0 ? first + count - 1 : allocated_seq;
+                allocated_seq = last;
+                return {first, last, &log, &memtable};
+            },
+            [&](std::unique_lock<std::mutex>& owned, const EncodedWriteBatch& grp, bool sync,
+                WalWriter& w) -> Status {
+                owned.unlock();
+                const Status s = PersistGroup(grp, sync, w);
+                owned.lock();
+                return s;
+            },
+            []() noexcept { return false; },
+            []() -> Status { return std::unexpected(Error::Io("unreachable")); },
+            [&](const EncodedWriteBatch& b, SequenceNumber seq, MemTable& mt) {
+                if (is_g1) {
+                    {
+                        std::unique_lock g(mutex);
+                        ++g1_inserting;
+                        cv.notify_all();
+                        cv.wait(g, [&] { return allow_g1_insert; });
+                        if (seq == 3U) {
+                            cv.wait(g, [&] { return allow_g1_last_follower; });
+                        }
+                    }
+                    InsertBatchConcurrent(b, seq, mt);
+                } else {
+                    InsertBatchConcurrent(b, seq, mt);
+                    std::lock_guard g(mutex);
+                    g2_insert_finished = true;
+                    cv.notify_all();
+                }
+            },
+            []() noexcept {},
+            [&](Status& out, SequenceNumber last_seq, std::uint32_t count, bool) noexcept {
+                if (count > 0) {
+                    published_seq = last_seq;
+                    published_order.push_back(last_seq);
+                }
+                out = {};
+            },
+            /*parallel_insert_min_entries=*/2U);
+    };
+
+    EncodedWriteBatch b1 = Batch({{"k1", "v1"}});
+    EncodedWriteBatch b2 = Batch({{"k2", "v2"}});
+    EncodedWriteBatch b3 = Batch({{"k3", "v3"}});
+    EncodedWriteBatch b4 = Batch({{"k4", "v4"}});
+
+    Status s1, s2, s3, s4;
+    std::thread t1([&] { s1 = run_pipelined(b1, true); });
+    {
+        std::unique_lock lock(mutex);
+        cv.wait(lock, [&] { return g1_wal_entered; });
+    }
+    std::thread t2([&] { s2 = run_pipelined(b2, true); });
+    std::thread t3([&] { s3 = run_pipelined(b3, true); });
+    while (true) {
+        std::lock_guard lock(mutex);
+        if (queue.size() == 3U) {
+            break;
+        }
+        std::this_thread::yield();
+    }
+
+    // Release Group 1 (b1, b2, b3) through WAL into parallel MemTable insert.
+    {
+        std::lock_guard lock(mutex);
+        allow_g1_wal = true;
+    }
+    cv.notify_all();
+    {
+        std::unique_lock lock(mutex);
+        cv.wait(lock, [&] { return g1_inserting == 3; });
+        EXPECT_TRUE(queue.has_in_flight_pipeline());
+    }
+
+    // Launch Group 2 (b4) while Group 1 is still inserting: Group 2 runs WAL +
+    // MemTable insert concurrently and finishes inserting BEFORE Group 1!
+    std::thread t4([&] { s4 = run_pipelined(b4, false); });
+    {
+        std::unique_lock lock(mutex);
+        cv.wait(lock, [&] { return g2_insert_finished; });
+        // Group 2 MUST NOT have published ahead of Group 1!
+        EXPECT_EQ(published_seq, 0U);
+    }
+
+    // Also verify WaitForPipelineDrain waits until BOTH groups finish.
+    bool drained = false;
+    std::thread drainer([&] {
+        std::unique_lock lock(mutex);
+        queue.WaitForPipelineDrain(lock);
+        drained = true;
+    });
+
+    {
+        std::lock_guard lock(mutex);
+        allow_g1_insert = true;
+    }
+    cv.notify_all();
+    // Hold the last follower briefly so Leader1 exhausts spin+yield and enters
+    // WaitUntilRemainingZero's WaiterBucket sleep fallback before being woken.
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    {
+        std::lock_guard lock(mutex);
+        allow_g1_last_follower = true;
+    }
+    cv.notify_all();
+
+    t1.join();
+    t2.join();
+    t3.join();
+    t4.join();
+    drainer.join();
+
+    // Exercise fast un-gated parallel fan-out so WaitUntilRemainingZero also
+    // covers its immediate spin-completion path.
+    std::vector<std::thread> fast_writers;
+    for (int w = 0; w < 4; ++w) {
+        fast_writers.emplace_back([&, w] {
+            for (int iter = 0; iter < 25; ++iter) {
+                EncodedWriteBatch fb = Batch({{"f" + std::to_string(w) + "_" + std::to_string(iter), "v"}});
+                std::unique_lock lock(mutex);
+                Status st = queue.WritePipelined(
+                    lock, fb, false,
+                    [](std::unique_lock<std::mutex>&, bool) -> Status { return {}; },
+                    [](const EncodedWriteBatch& item, SequenceNumber first_seq, MemTable& mt) {
+                        WriteBatchReader r = WriteBatchReader::OpenTrusted(item, first_seq);
+                        InsertBatch(r, mt);
+                    },
+                    [&](std::uint32_t count) noexcept -> FakeReservation {
+                        const SequenceNumber first = allocated_seq + 1;
+                        const SequenceNumber last = count > 0 ? first + count - 1 : allocated_seq;
+                        allocated_seq = last;
+                        return {first, last, &log, &memtable};
+                    },
+                    [](std::unique_lock<std::mutex>& owned, const EncodedWriteBatch& grp, bool sync,
+                       WalWriter& wr) -> Status {
+                        owned.unlock();
+                        const Status s = PersistGroup(grp, sync, wr);
+                        owned.lock();
+                        return s;
+                    },
+                    []() noexcept { return false; },
+                    []() -> Status { return std::unexpected(Error::Io("unreachable")); },
+                    [](const EncodedWriteBatch& item, SequenceNumber first_seq, MemTable& mt) {
+                        InsertBatchConcurrent(item, first_seq, mt);
+                    },
+                    []() noexcept {},
+                    [&](Status& out, SequenceNumber last_seq, std::uint32_t count, bool) noexcept {
+                        if (count > 0) {
+                            published_seq = last_seq;
+                        }
+                        out = {};
+                    },
+                    /*parallel_insert_min_entries=*/2U);
+                EXPECT_TRUE(st.has_value());
+            }
+        });
+    }
+    for (std::thread& t : fast_writers) {
+        t.join();
+    }
+
+    EXPECT_TRUE(s1.has_value());
+    EXPECT_TRUE(s2.has_value());
+    EXPECT_TRUE(s3.has_value());
+    EXPECT_TRUE(s4.has_value());
+    EXPECT_TRUE(drained);
+    EXPECT_EQ(published_order, (std::vector<SequenceNumber>{3U, 4U}));
+    EXPECT_EQ(Lookup(memtable, "k1", 4), "v1");
+    EXPECT_EQ(Lookup(memtable, "k2", 4), "v2");
+    EXPECT_EQ(Lookup(memtable, "k3", 4), "v3");
+    EXPECT_EQ(Lookup(memtable, "k4", 4), "v4");
 }
 
 }  // namespace

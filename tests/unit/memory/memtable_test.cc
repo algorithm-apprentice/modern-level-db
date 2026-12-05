@@ -614,5 +614,51 @@ TEST(MemTableTest, ConcurrentReadersObservePublishedEntries) {
     EXPECT_EQ(count, EntryCount);
 }
 
+TEST(MemTableTest, ConcurrentAddsPreserveMvccVisibilityAndScanOrder) {
+    MemTable table{BytewiseComparator()};
+    constexpr std::uint64_t WriterCount = 4;
+    constexpr std::uint64_t PerWriter = 150;
+    std::latch start_gate(static_cast<std::ptrdiff_t>(WriterCount));
+
+    std::vector<std::jthread> writers;
+    for (std::uint64_t w = 0; w < WriterCount; ++w) {
+        writers.emplace_back([&, w] {
+            start_gate.arrive_and_wait();
+            for (std::uint64_t i = 0; i < PerWriter; ++i) {
+                const std::uint64_t seq = i * WriterCount + w + 1U;
+                const std::string key = "k" + std::to_string(i % 25U);
+                const std::string val = "v" + std::to_string(seq);
+                const ValueKind kind = (seq % 11U == 0U) ? ValueKind::Deletion : ValueKind::Value;
+                table.AddConcurrent(seq, kind, AsBytes(key),
+                                    kind == ValueKind::Value ? AsBytes(val) : ByteView{});
+            }
+        });
+    }
+    writers.clear();
+
+    MemTable::Iterator it(table);
+    it.SeekToFirst();
+    std::size_t count = 0;
+    while (it.valid()) {
+        ++count;
+        it.Next();
+    }
+    EXPECT_EQ(count, WriterCount * PerWriter);
+
+    for (std::uint64_t w = 0; w < WriterCount; ++w) {
+        for (std::uint64_t i = 0; i < PerWriter; ++i) {
+            const std::uint64_t seq = i * WriterCount + w + 1U;
+            const std::string key = "k" + std::to_string(i % 25U);
+            const MemTableLookup found = table.Lookup(MakeLookup(key, seq));
+            if (seq % 11U == 0U) {
+                EXPECT_EQ(found.kind, MemTableLookupKind::Deletion);
+            } else {
+                ASSERT_EQ(found.kind, MemTableLookupKind::Value);
+                EXPECT_EQ(AsStringView(found.value), "v" + std::to_string(seq));
+            }
+        }
+    }
+}
+
 }  // namespace
 }  // namespace modern_leveldb

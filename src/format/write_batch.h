@@ -40,6 +40,9 @@ public:
     // CommitGroup uses the owned batch's private encoding invariant instead of
     // rescanning disk bytes. The batch must remain alive and unchanged while read.
     [[nodiscard]] static WriteBatchReader OpenTrusted(const EncodedWriteBatch& batch) noexcept;
+    // Same as OpenTrusted(batch) but overrides the starting sequence without mutating batch.
+    [[nodiscard]] static WriteBatchReader OpenTrusted(const EncodedWriteBatch& batch,
+                                                      SequenceNumber sequence) noexcept;
 
     WriteBatchReader(const WriteBatchReader&) = delete;
     WriteBatchReader& operator=(const WriteBatchReader&) = delete;
