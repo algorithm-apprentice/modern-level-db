@@ -630,6 +630,7 @@ std::vector<std::filesystem::path> DatabaseEngine::CollectObsoleteFiles(
 
 void DatabaseEngine::RecordStickyError(const Error& error) noexcept {
     sticky_error_.Record(error);
+    has_sticky_error_.store(true, std::memory_order_release);
     stop_compaction_.store(true, std::memory_order_release);
     background_stop_.request_stop();
     background_finished_.notify_all();
@@ -638,6 +639,7 @@ void DatabaseEngine::RecordStickyError(const Error& error) noexcept {
 void DatabaseEngine::RecordException(std::string_view context,
                                      std::source_location location) noexcept {
     sticky_error_.RecordException(context, location);
+    has_sticky_error_.store(true, std::memory_order_release);
     stop_compaction_.store(true, std::memory_order_release);
     background_stop_.request_stop();
     background_finished_.notify_all();

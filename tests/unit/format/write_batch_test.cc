@@ -22,8 +22,8 @@ namespace {
 
 static_assert(std::is_copy_constructible_v<EncodedWriteBatch>);
 static_assert(std::is_copy_assignable_v<EncodedWriteBatch>);
-static_assert(std::is_move_constructible_v<EncodedWriteBatch>);
-static_assert(std::is_move_assignable_v<EncodedWriteBatch>);
+static_assert(std::is_nothrow_move_constructible_v<EncodedWriteBatch>);
+static_assert(std::is_nothrow_move_assignable_v<EncodedWriteBatch>);
 static_assert(noexcept(std::declval<EncodedWriteBatch&>().Clear()));
 static_assert(!std::is_copy_constructible_v<WriteBatchReader>);
 static_assert(!std::is_copy_assignable_v<WriteBatchReader>);
@@ -517,6 +517,70 @@ TEST(WriteBatchTest, CopyAndMovePreserveOwningInvariants) {
 
     MoveAssign(assigned, std::move(assigned));
     EXPECT_EQ(Materialize(assigned.encoded()), expected);
+}
+
+TEST(WriteBatchTest, SmallBufferOptimizationInlineAndHeapTransitions) {
+    // 1. Copy & move construction and assignment across inline and heap storage.
+    EncodedWriteBatch small_batch;
+    small_batch.SetSequence(11);
+    small_batch.Put(AsBytes("k"), AsBytes("v"));
+    const auto small_bytes = Materialize(small_batch.encoded());
+
+    EncodedWriteBatch big_batch;
+    big_batch.SetSequence(22);
+    const std::string big_val(400, 'B');
+    big_batch.Put(AsBytes("big"), AsBytes(big_val));
+    const auto big_bytes = Materialize(big_batch.encoded());
+
+    // Copy ctor from heap, copy assign heap->inline, inline->heap, self-copy.
+    EncodedWriteBatch big_copy(big_batch);
+    EXPECT_EQ(Materialize(big_copy.encoded()), big_bytes);
+
+    EncodedWriteBatch target = small_batch;
+    target = big_batch;  // inline -> heap
+    EXPECT_EQ(Materialize(target.encoded()), big_bytes);
+    target = small_batch;  // heap -> inline
+    EXPECT_EQ(Materialize(target.encoded()), small_bytes);
+    const EncodedWriteBatch& self_ref = target;
+    target = self_ref;  // self copy assign
+    EXPECT_EQ(Materialize(target.encoded()), small_bytes);
+
+    // Move ctor from heap and move assign heap->inline + inline->heap.
+    EncodedWriteBatch moved_big(std::move(big_copy));
+    EXPECT_EQ(Materialize(moved_big.encoded()), big_bytes);
+    EXPECT_EQ(big_copy.count(), 0U);
+    EXPECT_EQ(Materialize(big_copy.encoded()), std::vector<std::byte>(WriteBatchHeaderSize));
+
+    EncodedWriteBatch move_target;
+    move_target = std::move(moved_big);
+    EXPECT_EQ(Materialize(move_target.encoded()), big_bytes);
+    EXPECT_EQ(moved_big.count(), 0U);
+
+    // Clear on a heap-backed batch restores canonical empty header while staying valid.
+    move_target.Clear();
+    EXPECT_EQ(move_target.count(), 0U);
+    EXPECT_EQ(move_target.sequence(), 0U);
+    EXPECT_EQ(Materialize(move_target.encoded()), std::vector<std::byte>(WriteBatchHeaderSize));
+
+    // Append across all SBO combinations:
+    // (a) heap + inline
+    move_target.Append(small_batch);
+    EXPECT_EQ(move_target.count(), 1U);
+    // (b) heap + heap
+    move_target.Append(big_batch);
+    EXPECT_EQ(move_target.count(), 2U);
+    // (c) inline + heap (spills inline to heap)
+    EncodedWriteBatch spill_batch = small_batch;
+    spill_batch.Append(big_batch);
+    EXPECT_EQ(spill_batch.count(), 2U);
+    // (d) inline self-Append spilling over InlineCapacity (256B)
+    EncodedWriteBatch self_spill;
+    self_spill.Put(AsBytes("m"), AsBytes(std::string(150, 'x')));
+    self_spill.Append(self_spill);
+    EXPECT_EQ(self_spill.count(), 2U);
+    auto opened = WriteBatchReader::Open(self_spill.encoded());
+    ASSERT_TRUE(opened.has_value());
+    EXPECT_EQ(opened->count(), 2U);
 }
 
 TEST(WriteBatchReaderTest, RejectsHeadersShorterThanTwelveBytes) {

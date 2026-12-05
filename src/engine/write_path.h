@@ -6,7 +6,6 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <exception>
 #include <expected>
 #include <memory>
@@ -39,9 +38,11 @@ void InsertBatchConcurrent(const EncodedWriteBatch& batch, SequenceNumber first_
 [[nodiscard]] Status CommitGroup(const EncodedWriteBatch& group, bool sync, WalWriter& log,
                                  MemTable& memtable);
 
-// Serializes leaders under the database mutex and amortizes WAL work by grouping
-// queued followers. Stack writer records stay alive until completion wakes them.
-// See docs/learning/07-writes-and-compaction.md.
+// Lock-free MPSC writer admission with serialized WAL leaders and pipelined
+// concurrent MemTable commits. Followers enqueue via a single atomic CAS
+// without ever acquiring the database mutex, eliminating multi-core lock
+// convoys under concurrent Put() workloads. Stack writer records stay alive
+// until completion wakes them. See docs/learning/07-writes-and-compaction.md.
 class WriteQueue final {
 public:
     WriteQueue();
@@ -52,37 +53,36 @@ public:
     WriteQueue& operator=(WriteQueue&&) = delete;
     ~WriteQueue() = default;
 
-    // Requires the lock on the database mutex. Waits until the batch has been
-    // committed in a group or its writer is at the front. At the front, it
-    // prepares, and if that succeeds, commits a group of its batch and the
-    // batches of the writers queued behind it, which return the same status. A
-    // failed prepare fails only this writer. If a step throws, the writers of the
-    // group return Aborted and the exception propagates. Commit may change only
-    // the batch's hidden sequence, which the queue restores before completion.
+    // Requires the lock on the database mutex on entry and re-acquires it before
+    // returning. Waits until the batch has been committed in a group or its
+    // writer is at the front. At the front, it prepares, and if that succeeds,
+    // commits a group of its batch and the batches of the writers queued behind
+    // it, which return the same status. A failed prepare fails only this writer.
+    // If a step throws, the writers of the group return Aborted and the
+    // exception propagates. Commit may change only the batch's hidden sequence,
+    // which the queue restores before completion.
     template <typename Prepare, typename Commit>
     [[nodiscard]] Status Write(std::unique_lock<std::mutex>& lock, EncodedWriteBatch& batch,
                                bool sync, Prepare&& prepare, Commit&& commit);
 
-    // Requires the lock. Queues a writer without a batch that, at the front,
-    // calls prepare with force set and completes alone. It is a rotation barrier:
-    // a write group ends before it, so the log cannot switch during that commit.
+    // Requires the lock on entry and re-acquires it before returning. Queues a
+    // writer without a batch that, at the front, calls prepare with force set
+    // and completes alone. It is a rotation barrier: a write group ends before
+    // it, so the log cannot switch during that commit.
     template <typename Prepare>
     [[nodiscard]] Status Force(std::unique_lock<std::mutex>& lock, Prepare&& prepare);
 
     // Minimum entry count in a multi-writer group before fanning out MemTable
     // insertions across follower threads. Below this threshold the leader inserts
-    // the group directly while still pipelining Stage 1 WAL || Stage 2 MemTable
-    // across groups, avoiding two OS condition-variable wakes per tiny Put().
-    static constexpr std::uint32_t DefaultParallelInsertMinEntries = 16;
+    // the small group directly while Stage 1 WAL || Stage 2 MemTable overlaps
+    // across groups, avoiding two cross-core wakeups per tiny single-entry Put().
+    static constexpr std::uint32_t DefaultParallelInsertMinEntries = 4;
 
-    // Pipelined multi-writer path: single writers on an idle pipeline take the
-    // zero-overhead `commit_single` fast path. Multi-writer groups (or writers
-    // arriving while an earlier group is inserting into MemTable) persist WAL
-    // in strict leader order, then immediately hand off the WAL queue so the
-    // next group can write WAL while current group threads insert into MemTable
-    // concurrently (fanning out across follower cores when
-    // total_count >= parallel_insert_min_entries). Sequence publication occurs
-    // strictly in WAL order via `publish_group`.
+    // Pipelined multi-writer path: callers may pass a deferred (unlocked)
+    // unique_lock so followers enqueue and complete with zero database-mutex
+    // acquisitions. Ordered MemTable publication uses a dedicated
+    // `pipeline_mutex_` separate from the database mutex so Stage 1 (WAL
+    // prepare/group/reserve) never contends with Stage 3 (publish).
     // Verified under C++23 RC11 by formal/genmc/pipelined_write_check.cc.
     template <typename Prepare, typename CommitSingle, typename ReserveGroup, typename PersistWal,
               typename HasStickyError, typename GetStickyError, typename InsertConcurrent,
@@ -100,12 +100,13 @@ public:
     void WaitForPipelineDrain(std::unique_lock<std::mutex>& lock);
 
     [[nodiscard]] bool has_in_flight_pipeline() const noexcept {
-        return !memtable_pipeline_.empty();
+        return pipeline_head_.load(std::memory_order_acquire) != nullptr;
     }
 
-    // Returns the number of queued writers, including the front one. Requires the
-    // lock.
-    [[nodiscard]] std::size_t size() const noexcept { return writers_.size(); }
+    // Returns the number of queued writers, including the front one.
+    [[nodiscard]] std::size_t size() const noexcept {
+        return queued_count_.load(std::memory_order_acquire);
+    }
 
 private:
     enum class WriterPhase : std::uint8_t {
@@ -140,9 +141,12 @@ private:
         SequenceNumber last_sequence = 0;
         std::uint32_t total_count = 0;
         bool ready_to_publish = false;
+        bool has_followers = false;
         // PublishWaiting / PublishDone (with optional StateSleepingBit).
         std::atomic<std::uint8_t> publish_state{PublishWaiting};
         Status* publish_result = nullptr;
+        std::shared_ptr<const Status> shared_error{};
+        PipelineGroup* next = nullptr;
     };
 
     struct Writer {
@@ -152,20 +156,32 @@ private:
         SequenceNumber sequence = 0;
         MemTable* memtable = nullptr;
         PipelineGroup* parallel_group = nullptr;
-        Writer* next_in_group = nullptr;
+        // Linked on lock-free newest_writer_ stack (newest -> older).
+        Writer* link_older = nullptr;
+        // Wired in FIFO order (older -> newer) exclusively by the current leader.
+        Writer* link_newer = nullptr;
+        // Nullptr represents Status{} (OK) so successful groups avoid heap
+        // allocations and shared_ptr atomic reference-count traffic.
         std::shared_ptr<const Status> result{};
     };
 
     struct Group {
         EncodedWriteBatch* batch;
         Writer* last;
+        std::uint32_t total_count;
+        std::size_t writer_count;
     };
 
     class LeaderGuard final {
     public:
-        LeaderGuard(WriteQueue& queue, std::unique_lock<std::mutex>& lock,
-                    const Writer& leader) noexcept
-            : queue_(queue), lock_(lock), leader_(leader), last_(&leader) {}
+        LeaderGuard(WriteQueue& queue, std::unique_lock<std::mutex>& lock, Writer& leader,
+                    bool relock_on_unwind) noexcept
+            : queue_(queue),
+              lock_(lock),
+              leader_(leader),
+              last_(&leader),
+              count_(1U),
+              relock_on_unwind_(relock_on_unwind) {}
         LeaderGuard(const LeaderGuard&) = delete;
         LeaderGuard& operator=(const LeaderGuard&) = delete;
         LeaderGuard(LeaderGuard&&) = delete;
@@ -174,20 +190,25 @@ private:
             if (dismissed_) {
                 return;
             }
-            if (!lock_.owns_lock()) {
+            if (relock_on_unwind_ && !lock_.owns_lock()) {
                 lock_.lock();
             }
-            queue_.Complete(leader_, last_, queue_.aborted_);
+            queue_.Complete(leader_, last_, count_, queue_.aborted_);
         }
 
-        void TakeOn(const Writer* last) noexcept { last_ = last; }
+        void TakeOn(Writer* last, std::size_t count) noexcept {
+            last_ = last;
+            count_ = count;
+        }
         void Dismiss() noexcept { dismissed_ = true; }
 
     private:
         WriteQueue& queue_;
         std::unique_lock<std::mutex>& lock_;
-        const Writer& leader_;
-        const Writer* last_;
+        Writer& leader_;
+        Writer* last_;
+        std::size_t count_;
+        bool relock_on_unwind_ = false;
         bool dismissed_ = false;
     };
 
@@ -213,10 +234,24 @@ private:
                                                  std::size_t bucket) noexcept;
     void WaitUntilRemainingZero(std::atomic<std::size_t>& remaining, std::size_t bucket) noexcept;
 
+    void EnsureErrorSlot();
+    [[nodiscard]] std::shared_ptr<const Status> StoreGroupError(const Status& err) noexcept;
+    [[nodiscard]] std::shared_ptr<const Status> StoreGroupErrorLocked(const Status& err) noexcept;
+
+    // Lock-free MPSC admission: links `writer` onto `newest_writer_` without
+    // acquiring any mutex. Returns true iff `writer` became the sole Leader.
+    [[nodiscard]] bool LinkOne(Writer& writer) noexcept;
+    static void LinkNewerPointers(Writer* newest, Writer* stop_at) noexcept;
+    // Detaches `leader..last` (`count` writers) from `newest_writer_`, clears
+    // `last->link_newer`, and returns the next leader to wake (or nullptr).
+    [[nodiscard]] Writer* DetachGroup(Writer* last, std::size_t count) noexcept;
+    void WakeLeader(Writer* next_leader) noexcept;
+    void DetachAndWakeNextLeader(Writer* last, std::size_t count) noexcept;
+
     template <typename Prepare, typename Commit>
     [[nodiscard]] Status Run(std::unique_lock<std::mutex>& lock, EncodedWriteBatch* batch,
                              bool sync, Prepare& prepare, Commit& commit);
-    [[nodiscard]] WriterPhase WaitForTurn(std::unique_lock<std::mutex>& lock, Writer& writer);
+    [[nodiscard]] WriterPhase EnterQueue(Writer& writer) noexcept;
     template <typename Commit>
     static void CommitRestoringSequence(Status& result, std::unique_lock<std::mutex>& lock,
                                         EncodedWriteBatch& batch, bool sync, Commit& commit);
@@ -233,28 +268,39 @@ private:
                                                  std::size_t maximum_size) noexcept;
     void AppendFollowerBatch(EncodedWriteBatch*& group, EncodedWriteBatch& leader_batch,
                              const EncodedWriteBatch& follower_batch);
-    // Uses the leader directly until the first admitted follower requires group_
-    // and returns the selected batch with the group's last writer.
+    // Walks lock-free newest_writer_ down to `leader`, links FIFO order, and
+    // builds the compatible write group.
     [[nodiscard]] Group BuildGroup(Writer& leader);
-    // Removes the writers from the front through `last`, gives them the result,
-    // and wakes the next writer.
-    void Complete(const Writer& leader, const Writer* last,
+    // Detaches `leader..last` (`count` writers), wakes the next leader, and
+    // publishes `result` to all followers in `leader..last`.
+    void Complete(Writer& leader, Writer* last, std::size_t count,
                   const std::shared_ptr<const Status>& result) noexcept;
     void PublishFollowerResult(Writer& writer,
                                const std::shared_ptr<const Status>& result) noexcept;
-    void WakeNextWriter() noexcept;
-    // Pops `leader..last` from `writers_` and links followers via `next_in_group`.
-    // Returns `{first_follower, total_writers}`.
-    [[nodiscard]] std::pair<Writer*, std::size_t> PopGroupForPipeline(const Writer& leader,
-                                                                      const Writer* last) noexcept;
     void WakePipelineFollowers(Writer* first_follower,
                                const std::shared_ptr<const Status>& result) noexcept;
+    void EnqueuePipelineLocked(PipelineGroup& group) noexcept;
 
-    std::deque<Writer*> writers_;
-    std::deque<PipelineGroup*> memtable_pipeline_;
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
+    alignas(64) std::atomic<Writer*> newest_writer_{nullptr};
+    alignas(64) std::atomic<std::size_t> queued_count_{0};
+    alignas(64) std::mutex pipeline_mutex_;
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+    std::atomic<PipelineGroup*> pipeline_head_{nullptr};
+    PipelineGroup* pipeline_tail_ = nullptr;
+    std::size_t pipeline_drain_waiters_ = 0;
     std::condition_variable pipeline_drained_cv_;
     std::array<WaiterBucket, WaiterBucketCount> waiter_buckets_{};
     EncodedWriteBatch group_;
+    // Pre-allocated error slot (guarded by pipeline_mutex_) so follower error
+    // publication never allocates after WAL bytes may have reached storage.
+    std::shared_ptr<Status> error_slot_;
+    std::atomic<bool> error_slot_in_use_{false};
     // The result of a group whose commit threw, allocated in advance.
     std::shared_ptr<const Status> aborted_;
 };
@@ -280,17 +326,21 @@ Status WriteQueue::Run(std::unique_lock<std::mutex>& lock, EncodedWriteBatch* ba
                        Prepare& prepare, Commit& commit) {
     static_assert(std::is_nothrow_move_assignable_v<Status>);
     Writer writer{.batch = batch, .sync = sync};
-    if (WaitForTurn(lock, writer) == WriterPhase::Done) {
-        lock.lock();
-        return *writer.result;
+    if (lock.owns_lock()) {
+        lock.unlock();
+    }
+    const WriterPhase phase = EnterQueue(writer);
+    lock.lock();
+    if (phase == WriterPhase::Done) {
+        return writer.result != nullptr ? *writer.result : Status{};
     }
 
-    LeaderGuard guard(*this, lock, writer);
+    LeaderGuard guard(*this, lock, writer, /*relock_on_unwind=*/true);
     const Status prepared = prepare(lock, batch == nullptr);
     // A forced writer only prepares.
     if (!prepared.has_value() || batch == nullptr) {
         guard.Dismiss();
-        Complete(writer, &writer, nullptr);
+        Complete(writer, &writer, 1U, nullptr);
         return prepared;
     }
 
@@ -311,25 +361,30 @@ void WriteQueue::CommitRestoringSequence(Status& result, std::unique_lock<std::m
 template <typename Commit>
 Status WriteQueue::CommitSingleWriter(std::unique_lock<std::mutex>& lock, Writer& leader,
                                       const Group& group, LeaderGuard& guard, Commit& commit) {
-    guard.TakeOn(group.last);
+    guard.TakeOn(group.last, group.writer_count);
     Status result;
     CommitRestoringSequence(result, lock, *group.batch, leader.sync, commit);
     guard.Dismiss();
-    Complete(leader, group.last, nullptr);
+    Complete(leader, group.last, group.writer_count, nullptr);
     return result;
 }
 
 template <typename Commit>
 Status WriteQueue::CommitWriterGroup(std::unique_lock<std::mutex>& lock, Writer& leader,
                                      const Group& group, LeaderGuard& guard, Commit& commit) {
-    // Allocate before commit so every taken-on writer receives a status without
-    // an allocation after the group may have reached the WAL.
-    const auto result = std::make_shared<Status>();
-    guard.TakeOn(group.last);
-    CommitRestoringSequence(*result, lock, *group.batch, leader.sync, commit);
+    // Ensure the error slot exists before commit so follower failure reporting
+    // never allocates after the group may have reached the WAL.
+    EnsureErrorSlot();
+    guard.TakeOn(group.last, group.writer_count);
+    Status result;
+    CommitRestoringSequence(result, lock, *group.batch, leader.sync, commit);
+    std::shared_ptr<const Status> follower_error;
+    if (!result.has_value()) {
+        follower_error = StoreGroupError(result);
+    }
     guard.Dismiss();
-    Complete(leader, group.last, result);
-    return *result;
+    Complete(leader, group.last, group.writer_count, follower_error);
+    return result;
 }
 
 template <typename Prepare, typename CommitSingle, typename ReserveGroup, typename PersistWal,
@@ -345,10 +400,13 @@ Status WriteQueue::WritePipelined(std::unique_lock<std::mutex>& lock, EncodedWri
                                   PublishGroup&& publish_group,
                                   std::uint32_t parallel_insert_min_entries) {
     static_assert(std::is_nothrow_move_assignable_v<Status>);
+    if (lock.owns_lock()) {
+        lock.unlock();
+    }
     Writer writer{.batch = &batch, .sync = sync};
-    const WriterPhase phase = WaitForTurn(lock, writer);
+    const WriterPhase phase = EnterQueue(writer);
     if (phase == WriterPhase::Done) {
-        return *writer.result;
+        return writer.result != nullptr ? *writer.result : Status{};
     }
     if (phase == WriterPhase::ParallelInsert) {
         PipelineGroup* const grp = writer.parallel_group;
@@ -375,40 +433,35 @@ Status WriteQueue::WritePipelined(std::unique_lock<std::mutex>& lock, EncodedWri
         if (thrown != nullptr) {
             std::rethrow_exception(thrown);
         }
-        return *writer.result;
+        return writer.result != nullptr ? *writer.result : Status{};
     }
 
-    LeaderGuard guard(*this, lock, writer);
+    // Only the elected Leader acquires the database mutex!
+    LeaderGuard guard(*this, lock, writer, /*relock_on_unwind=*/false);
+    lock.lock();
     const Status prepared = prepare(lock, false);
     if (!prepared.has_value()) {
+        lock.unlock();
         guard.Dismiss();
-        Complete(writer, &writer, nullptr);
+        Complete(writer, &writer, 1U, nullptr);
         return prepared;
     }
 
     const Group group = BuildGroup(writer);
-    // Allocate shared status before WAL I/O only when followers exist, so no
-    // allocation occurs after WAL bytes may have reached storage.
-    std::shared_ptr<Status> shared_result;
-    Status local_result;
-    Status* const group_result =
-        group.last != &writer ? (shared_result = std::make_shared<Status>()).get() : &local_result;
-    guard.TakeOn(group.last);
-
-    std::uint32_t total_count = 0;
-    for (auto it = writers_.begin(); it != writers_.end(); ++it) {
-        total_count += (*it)->batch->count();
-        if (*it == group.last) {
-            break;
-        }
+    const bool has_followers = group.last != &writer;
+    if (has_followers) {
+        // Ensure a pre-allocated error slot exists before WAL I/O so no heap
+        // allocation occurs after WAL bytes may have reached storage.
+        EnsureErrorSlot();
     }
+    guard.TakeOn(group.last, group.writer_count);
 
-    auto reservation = reserve_group(total_count);
+    auto reservation = reserve_group(group.total_count);
     SequenceNumber assigned = reservation.first_sequence;
-    for (auto it = writers_.begin(); it != writers_.end(); ++it) {
-        (*it)->sequence = assigned;
-        assigned += (*it)->batch->count();
-        if (*it == group.last) {
+    for (Writer* cur = &writer;; cur = cur->link_newer) {
+        cur->sequence = assigned;
+        assigned += cur->batch->count();
+        if (cur == group.last) {
             break;
         }
     }
@@ -420,23 +473,36 @@ Status WriteQueue::WritePipelined(std::unique_lock<std::mutex>& lock, EncodedWri
         wal_status = persist_wal(lock, *group.batch, writer.sync, *reservation.log);
     }
     if (!wal_status.has_value()) {
-        *group_result = wal_status;
+        if (!lock.owns_lock()) {
+            lock.lock();
+        }
+        std::shared_ptr<const Status> err_ptr =
+            has_followers ? StoreGroupError(wal_status) : nullptr;
+        lock.unlock();
         guard.Dismiss();
-        Complete(writer, group.last, shared_result);
+        Complete(writer, group.last, group.writer_count, err_ptr);
         return wal_status;
     }
     if (has_sticky_error()) {
-        *group_result = get_sticky_error();
+        if (!lock.owns_lock()) {
+            lock.lock();
+        }
+        const Status sticky = get_sticky_error();
+        std::shared_ptr<const Status> err_ptr = has_followers ? StoreGroupError(sticky) : nullptr;
+        lock.unlock();
         guard.Dismiss();
-        Complete(writer, group.last, shared_result);
-        return *group_result;
+        Complete(writer, group.last, group.writer_count, err_ptr);
+        return sticky;
     }
 
-    // True single-writer fast path: if we had no followers AND no other writer
-    // arrived while persisting WAL AND the pipeline is idle, insert using the
-    // non-concurrent single-writer MemTable path with zero atomic overhead.
-    if (group.last == &writer && writers_.size() == 1U && memtable_pipeline_.empty()) {
-        lock.unlock();
+    // True single-writer fast path: no followers, no other writer arrived
+    // during WAL I/O, and the pipeline is idle -> insert via zero-atomic
+    // `commit_single` without touching `pipeline_mutex_` or re-locking `mutex_`!
+    if (!has_followers && newest_writer_.load(std::memory_order_acquire) == &writer &&
+        !has_in_flight_pipeline()) {
+        if (lock.owns_lock()) {
+            lock.unlock();
+        }
         std::exception_ptr thrown;
         try {
             commit_single(*writer.batch, writer.sequence, *reservation.memtable);
@@ -444,36 +510,47 @@ Status WriteQueue::WritePipelined(std::unique_lock<std::mutex>& lock, EncodedWri
             thrown = std::current_exception();
             lock.lock();
             on_insert_exception();
+            lock.unlock();
             guard.Dismiss();
-            Complete(writer, &writer, nullptr);
+            Complete(writer, &writer, 1U, nullptr);
             std::rethrow_exception(thrown);
         }
-        lock.lock();
-        publish_group(*group_result, reservation.last_sequence, total_count, false);
+        Status local_result;
+        {
+            const std::lock_guard plock(pipeline_mutex_);
+            publish_group(local_result, reservation.last_sequence, group.total_count, false);
+        }
         guard.Dismiss();
-        Complete(writer, &writer, nullptr);
-        return *group_result;
+        Complete(writer, &writer, 1U, nullptr);
+        return local_result;
     }
 
+    if (lock.owns_lock()) {
+        lock.unlock();
+    }
     guard.Dismiss();
-    const auto [first_follower, group_writers] = PopGroupForPipeline(writer, group.last);
+    Writer* const first_follower = has_followers ? writer.link_newer : nullptr;
+    const bool fan_out = has_followers && group.total_count >= parallel_insert_min_entries;
 
+    Status local_result;
     PipelineGroup pgroup;
-    const bool fan_out = first_follower != nullptr && total_count >= parallel_insert_min_entries;
-    pgroup.remaining.store(fan_out ? (group_writers << 1U) : 0U, std::memory_order_relaxed);
+    pgroup.remaining.store(fan_out ? (group.writer_count << 1U) : 0U, std::memory_order_relaxed);
     pgroup.last_sequence = reservation.last_sequence;
-    pgroup.total_count = total_count;
-    pgroup.publish_result = group_result;
-    memtable_pipeline_.push_back(&pgroup);
+    pgroup.total_count = group.total_count;
+    pgroup.has_followers = has_followers;
+    pgroup.publish_result = &local_result;
+    {
+        const std::lock_guard plock(pipeline_mutex_);
+        EnqueuePipelineLocked(pgroup);
+    }
 
-    // Hand off the WAL queue immediately so the next group can persist its WAL
-    // concurrently while this group inserts into the MemTable.
-    WakeNextWriter();
-    lock.unlock();
+    // Hand off the lock-free WAL queue immediately so the next group starts WAL
+    // I/O concurrently while this group inserts into MemTable.
+    DetachAndWakeNextLeader(group.last, group.writer_count);
 
     if (fan_out) {
         for (Writer* follower = first_follower; follower != nullptr;) {
-            Writer* next = follower->next_in_group;
+            Writer* next = follower->link_newer;
             follower->memtable = reservation.memtable;
             follower->parallel_group = &pgroup;
             SignalState(follower->state, BucketFor(follower),
@@ -487,7 +564,7 @@ Status WriteQueue::WritePipelined(std::unique_lock<std::mutex>& lock, EncodedWri
         insert_concurrent(*writer.batch, writer.sequence, *reservation.memtable);
         if (!fan_out) {
             for (Writer* follower = first_follower; follower != nullptr;
-                 follower = follower->next_in_group) {
+                 follower = follower->link_newer) {
                 insert_concurrent(*follower->batch, follower->sequence, *reservation.memtable);
             }
         }
@@ -506,26 +583,44 @@ Status WriteQueue::WritePipelined(std::unique_lock<std::mutex>& lock, EncodedWri
         }
     }
 
-    lock.lock();
-    pgroup.ready_to_publish = true;
-    while (!memtable_pipeline_.empty() && memtable_pipeline_.front()->ready_to_publish) {
-        PipelineGroup* head = memtable_pipeline_.front();
-        memtable_pipeline_.pop_front();
-        publish_group(*head->publish_result, head->last_sequence, head->total_count,
-                      head->insert_failed.load(std::memory_order_acquire));
-        SignalState(head->publish_state, BucketFor(head), PublishDone);
+    bool self_published = false;
+    {
+        const std::lock_guard plock(pipeline_mutex_);
+        pgroup.ready_to_publish = true;
+        while (PipelineGroup* head = pipeline_head_.load(std::memory_order_relaxed)) {
+            if (!head->ready_to_publish) {
+                break;
+            }
+            pipeline_head_.store(head->next, std::memory_order_release);
+            if (head->next == nullptr) {
+                pipeline_tail_ = nullptr;
+            }
+            publish_group(*head->publish_result, head->last_sequence, head->total_count,
+                          head->insert_failed.load(std::memory_order_acquire));
+            if (head->has_followers && !head->publish_result->has_value()) {
+                head->shared_error = StoreGroupErrorLocked(*head->publish_result);
+            }
+            if (head == &pgroup) {
+                self_published = true;
+            } else {
+                SignalState(head->publish_state, BucketFor(head), PublishDone);
+            }
+        }
+        if (pipeline_head_.load(std::memory_order_relaxed) == nullptr &&
+            pipeline_drain_waiters_ > 0U) {
+            pipeline_drained_cv_.notify_all();
+        }
     }
-    if (memtable_pipeline_.empty()) {
-        pipeline_drained_cv_.notify_all();
-    }
-    lock.unlock();
 
-    static_cast<void>(WaitUntilStateNot(pgroup.publish_state, PublishWaiting, BucketFor(&pgroup)));
-    WakePipelineFollowers(first_follower, shared_result);
+    if (!self_published) {
+        static_cast<void>(
+            WaitUntilStateNot(pgroup.publish_state, PublishWaiting, BucketFor(&pgroup)));
+    }
+    WakePipelineFollowers(first_follower, pgroup.shared_error);
     if (thrown != nullptr) {
         std::rethrow_exception(thrown);
     }
-    return *group_result;
+    return local_result;
 }
 // GCOVR_EXCL_STOP
 

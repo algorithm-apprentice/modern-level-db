@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <span>
 #include <string>
@@ -115,18 +116,52 @@ std::optional<WriteBatchEntry> WriteBatchReader::Next() noexcept {
 }
 
 // GCOVR_EXCL_START: GCC emits duplicate constructor ABI clones
-EncodedWriteBatch::EncodedWriteBatch() : encoded_(WriteBatchHeaderSize, '\0') {}
+EncodedWriteBatch::EncodedWriteBatch() noexcept : inline_size_(WriteBatchHeaderSize) {
+    std::memset(inline_.data(), 0, WriteBatchHeaderSize);
+}
 
-EncodedWriteBatch::EncodedWriteBatch(EncodedWriteBatch&& source)
-    : encoded_(WriteBatchHeaderSize, '\0') {
-    encoded_.swap(source.encoded_);
+EncodedWriteBatch::EncodedWriteBatch(const EncodedWriteBatch& source)
+    : inline_size_(source.inline_size_), heap_(source.heap_) {
+    if (!source.using_heap()) {
+        std::memcpy(inline_.data(), source.inline_.data(), source.inline_size_);
+    }
+}
+
+EncodedWriteBatch::EncodedWriteBatch(EncodedWriteBatch&& source) noexcept
+    : inline_size_(source.inline_size_), heap_(std::move(source.heap_)) {
+    if (!using_heap()) {
+        std::memcpy(inline_.data(), source.inline_.data(), inline_size_);
+    }
+    source.heap_.clear();
+    source.inline_size_ = WriteBatchHeaderSize;
+    std::memset(source.inline_.data(), 0, WriteBatchHeaderSize);
 }
 // GCOVR_EXCL_STOP
 
-EncodedWriteBatch& EncodedWriteBatch::operator=(EncodedWriteBatch&& source) {
+EncodedWriteBatch& EncodedWriteBatch::operator=(const EncodedWriteBatch& source) {
     if (this != &source) {
-        EncodedWriteBatch replacement(std::move(source));
-        encoded_.swap(replacement.encoded_);
+        if (source.using_heap()) {
+            heap_ = source.heap_;
+            inline_size_ = WriteBatchHeaderSize;
+        } else {
+            heap_.clear();
+            inline_size_ = source.inline_size_;
+            std::memcpy(inline_.data(), source.inline_.data(), source.inline_size_);
+        }
+    }
+    return *this;
+}
+
+EncodedWriteBatch& EncodedWriteBatch::operator=(EncodedWriteBatch&& source) noexcept {
+    if (this != &source) {
+        heap_ = std::move(source.heap_);
+        inline_size_ = source.inline_size_;
+        if (!using_heap()) {
+            std::memcpy(inline_.data(), source.inline_.data(), inline_size_);
+        }
+        source.heap_.clear();
+        source.inline_size_ = WriteBatchHeaderSize;
+        std::memset(source.inline_.data(), 0, WriteBatchHeaderSize);
     }
     return *this;
 }
@@ -147,14 +182,43 @@ void EncodedWriteBatch::Append(const EncodedWriteBatch& source) {
         return;
     }
 
-    encoded_.append(source.encoded_, WriteBatchHeaderSize, std::string::npos);
+    const ByteView payload = source.encoded().subspan(WriteBatchHeaderSize);
+    if (!using_heap() && payload.size() <= InlineCapacity - inline_size_) {
+        std::memmove(inline_.data() + inline_size_, payload.data(), payload.size());
+        inline_size_ += payload.size();
+        SetCount(count() + source_count);
+        return;
+    }
+
+    if (!using_heap()) {
+        heap_.reserve(inline_size_ + payload.size());
+        heap_.assign(inline_.data(), inline_size_);
+    }
+    if (source.using_heap()) {
+        heap_.append(source.heap_, WriteBatchHeaderSize, std::string::npos);
+    } else {
+        heap_.append(source.inline_.data() + WriteBatchHeaderSize, payload.size());
+    }
     SetCount(count() + source_count);
 }
 
 void EncodedWriteBatch::AppendRecord(ValueKind kind, ByteView key, ByteView value) {
     const std::size_t record_size = EncodedRecordSize(kind, key, value);
-    const std::size_t old_size = encoded_.size();
-    encoded_.resize_and_overwrite(old_size + record_size, [=](char* data, std::size_t) noexcept {
+    if (!using_heap() && record_size <= InlineCapacity - inline_size_) {
+        MutableByteView output =
+            AsWritableBytes(std::span<char>(inline_.data() + inline_size_, record_size));
+        EncodeTrustedBatchRecord(output, kind, key, value);
+        inline_size_ += record_size;
+        SetCount(count() + 1U);
+        return;
+    }
+
+    if (!using_heap()) {
+        heap_.reserve(inline_size_ + record_size);
+        heap_.assign(inline_.data(), inline_size_);
+    }
+    const std::size_t old_size = heap_.size();
+    heap_.resize_and_overwrite(old_size + record_size, [=](char* data, std::size_t) noexcept {
         MutableByteView output = AsWritableBytes(std::span<char>(data + old_size, record_size));
         EncodeTrustedBatchRecord(output, kind, key, value);
         return old_size + record_size;
@@ -163,8 +227,13 @@ void EncodedWriteBatch::AppendRecord(ValueKind kind, ByteView key, ByteView valu
 }
 
 void EncodedWriteBatch::Clear() noexcept {
-    encoded_.resize(WriteBatchHeaderSize);
-    std::ranges::fill(encoded_, '\0');
+    if (using_heap()) {
+        heap_.resize(WriteBatchHeaderSize);
+        std::memset(heap_.data(), 0, WriteBatchHeaderSize);
+    } else {
+        inline_size_ = WriteBatchHeaderSize;
+        std::memset(inline_.data(), 0, WriteBatchHeaderSize);
+    }
 }
 
 }  // namespace modern_leveldb

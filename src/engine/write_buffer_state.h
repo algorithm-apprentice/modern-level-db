@@ -1,6 +1,7 @@
 #ifndef MODERN_LEVELDB_ENGINE_WRITE_BUFFER_STATE_H_
 #define MODERN_LEVELDB_ENGINE_WRITE_BUFFER_STATE_H_
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -70,10 +71,10 @@ public:
     [[nodiscard]] std::size_t immutable_memory_usage() const noexcept;
 
     [[nodiscard]] std::size_t published_mutable_bytes() const noexcept {
-        return published_mutable_bytes_;
+        return published_mutable_bytes_.load(std::memory_order_relaxed);
     }
     void PublishMutableMemoryUsage() noexcept {
-        published_mutable_bytes_ = mutable_table().memory_usage();
+        published_mutable_bytes_.store(mutable_table().memory_usage(), std::memory_order_relaxed);
     }
 
     // Requires a non-empty immutable queue whose front VersionEdit was committed.
@@ -87,7 +88,7 @@ private:
     std::unique_ptr<WalWriter> log_;
     std::uint64_t log_number_ = 0;
     std::shared_ptr<MemTable> mutable_;
-    std::size_t published_mutable_bytes_ = 0;
+    std::atomic<std::size_t> published_mutable_bytes_{0};
     std::vector<ImmutableWriteBuffer> immutables_;
     std::size_t immutable_head_ = 0;
     std::size_t immutable_count_ = 0;

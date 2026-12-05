@@ -46,7 +46,7 @@ modern_leveldb_compression_dependencies(
 )
 modern_leveldb_crc32c_dependency(MODERN_LEVELDB_CRC32C_TARGET)
 
-set(MODERN_LEVELDB_AVX2_SOURCE "")
+set(MODERN_LEVELDB_AVX2_SOURCES "")
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i.86)$" AND
    (NOT CMAKE_OSX_ARCHITECTURES OR CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64"))
   if(MSVC)
@@ -58,9 +58,13 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i.86)$" AND
     include(CheckCXXCompilerFlag)
     check_cxx_compiler_flag("${MODERN_LEVELDB_AVX2_FLAG}" MODERN_LEVELDB_HAVE_AVX2_PROBE)
     if(MODERN_LEVELDB_HAVE_AVX2_PROBE)
-      set(MODERN_LEVELDB_AVX2_SOURCE src/table/full_filter_avx2.cc)
+      set(
+        MODERN_LEVELDB_AVX2_SOURCES
+        src/table/full_filter_avx2.cc
+        src/table/ribbon_filter_avx2.cc
+      )
       set_property(
-        SOURCE "${MODERN_LEVELDB_AVX2_SOURCE}" APPEND PROPERTY
+        SOURCE ${MODERN_LEVELDB_AVX2_SOURCES} APPEND PROPERTY
         COMPILE_OPTIONS "${MODERN_LEVELDB_AVX2_FLAG}"
       )
     endif()
@@ -135,14 +139,14 @@ set(
     src/table/table.cc
     src/table/table_builder.cc
     src/wal/wal_io.cc
-    ${MODERN_LEVELDB_AVX2_SOURCE}
+    ${MODERN_LEVELDB_AVX2_SOURCES}
 )
 
 include(GNUInstallDirs)
 
 function(modern_leveldb_add_library target)
   add_library("${target}" STATIC ${MODERN_LEVELDB_LIBRARY_SOURCES})
-  if(MODERN_LEVELDB_AVX2_SOURCE)
+  if(MODERN_LEVELDB_AVX2_SOURCES)
     target_compile_definitions("${target}" PRIVATE MODERN_LEVELDB_HAVE_AVX2_PROBE)
   endif()
   if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")

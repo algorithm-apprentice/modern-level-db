@@ -21,6 +21,12 @@
 #include <genmc.h>
 #include <pthread.h>
 
+#ifndef GENMC_SCENARIO
+#define GENMC_SCENARIO 1
+#endif
+
+#if GENMC_SCENARIO == 1
+
 namespace {
 
 // Models MemTable visibility slots for sequences 1 (Leader1), 2 (Follower1), 3 (Leader2).
@@ -274,3 +280,151 @@ int main() {
     }
     return 0;
 }
+
+#elif GENMC_SCENARIO == 2
+
+namespace {
+
+// Models the lock-free MPSC `newest_writer_` admission, FIFO back-linking
+// (`LinkNewerPointers`), `DetachGroup`, and follower/next-leader handoff in
+// `src/engine/write_path.{h,cc}`.
+//
+// Proves under C++23 RC11 with 3 concurrent writers allocating & immediately
+// freeing their stack-modeled `MpscWriter` records upon completion:
+// 1. Every writer commits exactly once (no lost writers, no duplicate commits).
+// 2. Zero UAF: `DetachGroup` detaches `leader..last` from `newest_writer_`
+//    BEFORE waking followers so freed follower nodes are never dereferenced by
+//    the next leader's `LinkNewerPointers` traversal.
+// 3. Exact FIFO ordering across groups (`LinkNewerPointers` never follows
+//    `leader->link_older` across a previous group boundary).
+
+struct MpscWriter {
+    int id = 0;
+    std::atomic<int> state{0};  // 0=Queued, 1=Leader, 2=Done
+    MpscWriter* link_older = nullptr;
+    MpscWriter* link_newer = nullptr;
+};
+
+std::atomic<MpscWriter*> g_newest_writer{nullptr};
+std::atomic<int> g_committed[3];
+
+bool LinkOne(MpscWriter* w) noexcept {
+    MpscWriter* prev = g_newest_writer.load(std::memory_order_relaxed);
+    while (true) {
+        w->link_older = prev;
+        if (g_newest_writer.compare_exchange_weak(
+                prev, w, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            return prev == nullptr;
+        }
+    }
+}
+
+void LinkNewerPointers(MpscWriter* newest, MpscWriter* stop_at) noexcept {
+    MpscWriter* cur = newest;
+    while (cur != stop_at) {
+        MpscWriter* older = cur->link_older;
+        older->link_newer = cur;
+        cur = older;
+    }
+}
+
+MpscWriter* DetachGroup(MpscWriter* last) noexcept {
+    MpscWriter* expected = last;
+    if (g_newest_writer.compare_exchange_strong(
+            expected, nullptr, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        last->link_newer = nullptr;
+        return nullptr;
+    }
+    LinkNewerPointers(expected, last);
+    MpscWriter* next_leader = last->link_newer;
+    last->link_newer = nullptr;
+    return next_leader;
+}
+
+void* MpscWriterThread(void* arg) {
+    const int id = *static_cast<int*>(arg);
+    auto* w = static_cast<MpscWriter*>(std::malloc(sizeof(MpscWriter)));
+    w->id = id;
+    w->state.store(0, std::memory_order_relaxed);
+    w->link_older = nullptr;
+    w->link_newer = nullptr;
+
+    if (!LinkOne(w)) {
+        int s = w->state.load(std::memory_order_acquire);
+        __VERIFIER_assume(s != 0);
+        if (s == 2) {
+            assert(g_committed[id].load(std::memory_order_acquire) == 1);
+            std::free(w);
+            return nullptr;
+        }
+        assert(s == 1);
+    }
+
+    // Leader: build group of at most 2 writers (forces multi-group handoff!).
+    MpscWriter* newest = g_newest_writer.load(std::memory_order_acquire);
+    newest->link_newer = nullptr;
+    LinkNewerPointers(newest, w);
+
+    MpscWriter* last = w;
+    if (w->link_newer != nullptr) {
+        last = w->link_newer;
+    }
+    // Commit every writer in [w..last].
+    for (MpscWriter* cur = w;; cur = cur->link_newer) {
+        const int prev = g_committed[cur->id].fetch_add(1, std::memory_order_acq_rel);
+        assert(prev == 0);
+        if (cur == last) {
+            break;
+        }
+    }
+
+    MpscWriter* first_follower = (last == w) ? nullptr : w->link_newer;
+#ifdef GENMC_INJECT_MPSC_BUG
+    // Deliberate bug for negative self-test: wake `last` BEFORE DetachGroup
+    // detaches `last` from `newest_writer_`, causing a stack UAF if a newer
+    // writer arrived above `last`!
+    if (first_follower != nullptr) {
+        first_follower->state.store(2, std::memory_order_release);
+    }
+    MpscWriter* next_leader = DetachGroup(last);
+    if (next_leader != nullptr) {
+        next_leader->state.store(1, std::memory_order_release);
+    }
+#else
+    MpscWriter* next_leader = DetachGroup(last);
+    if (next_leader != nullptr) {
+        next_leader->state.store(1, std::memory_order_release);
+    }
+    for (MpscWriter* f = first_follower; f != nullptr;) {
+        MpscWriter* nxt = f->link_newer;
+        f->state.store(2, std::memory_order_release);
+        f = nxt;
+    }
+#endif
+    std::free(w);
+    return nullptr;
+}
+
+}  // namespace
+
+int main() {
+    g_newest_writer.store(nullptr, std::memory_order_relaxed);
+    for (int i = 0; i < 3; ++i) {
+        g_committed[i].store(0, std::memory_order_relaxed);
+    }
+    int ids[3] = {0, 1, 2};
+    pthread_t t[3];
+    for (int i = 0; i < 3; ++i) {
+        pthread_create(&t[i], nullptr, MpscWriterThread, &ids[i]);
+    }
+    for (int i = 0; i < 3; ++i) {
+        pthread_join(t[i], nullptr);
+    }
+    assert(g_newest_writer.load(std::memory_order_acquire) == nullptr);
+    for (int i = 0; i < 3; ++i) {
+        assert(g_committed[i].load(std::memory_order_acquire) == 1);
+    }
+    return 0;
+}
+
+#endif

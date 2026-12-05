@@ -29,6 +29,7 @@ CASES=(
   "skiplist_check.cc:1"
   "concurrent_skiplist_check.cc:1"
   "pipelined_write_check.cc:1"
+  "pipelined_write_check.cc:2"
 )
 
 SELF_TEST=0
@@ -64,6 +65,7 @@ if [ "$SELF_TEST" = "1" ]; then
     "skiplist_check.cc:1:-DGENMC_INJECT_BUG"
     "concurrent_skiplist_check.cc:1:-DGENMC_INJECT_BUG"
     "pipelined_write_check.cc:1:-DGENMC_INJECT_BUG"
+    "pipelined_write_check.cc:2:-DGENMC_INJECT_MPSC_BUG"
   )
   for entry in "${NEGATIVE_CASES[@]}"; do
     IFS=':' read -r file scenario flag <<< "$entry"
@@ -85,4 +87,4 @@ if [ "$SELF_TEST" = "1" ]; then
 fi
 
 echo ""
-echo "ALL GENMC FORMAL VERIFICATION CHECKS PASSED (15/15 scenarios)."
+echo "ALL GENMC FORMAL VERIFICATION CHECKS PASSED (16/16 scenarios)."

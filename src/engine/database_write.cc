@@ -15,7 +15,8 @@
 namespace modern_leveldb {
 
 Status DatabaseEngine::Write(EncodedWriteBatch& batch, bool sync) {
-    std::unique_lock lock(mutex_);
+    // Defer mutex acquisition so lock-free WriteQueue followers never touch mutex_.
+    std::unique_lock lock(mutex_, std::defer_lock);
     return write_queue_.WritePipelined(
         lock, batch, sync,
         [this](std::unique_lock<std::mutex>& owned_lock, bool force) {
@@ -29,7 +30,7 @@ Status DatabaseEngine::Write(EncodedWriteBatch& batch, bool sync) {
         [this](std::unique_lock<std::mutex>& owned_lock, const EncodedWriteBatch& group,
                bool group_sync,
                WalWriter& log) { return PersistWalUnlocked(owned_lock, group, group_sync, log); },
-        [this]() noexcept { return sticky_error_.has_value(); },
+        [this]() noexcept { return has_sticky_error_.load(std::memory_order_acquire); },
         [this]() { return StickyError(); },
         [](const EncodedWriteBatch& item, SequenceNumber first_sequence, MemTable& memtable) {
             InsertBatchConcurrent(item, first_sequence, memtable);
@@ -179,8 +180,8 @@ Status DatabaseEngine::PersistWalUnlocked(std::unique_lock<std::mutex>& lock,
         RecordException("a write stopped with an exception while persisting WAL");
         throw;
     }
-    lock.lock();
     if (!persisted.has_value()) {
+        lock.lock();
         RecordStickyError(persisted.error());
     }
     return persisted;

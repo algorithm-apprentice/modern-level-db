@@ -11,6 +11,7 @@
 #include "modern_leveldb/base/result.h"
 #include "table/block_format.h"
 #include "table/bloom_filter.h"
+#include "table/ribbon_filter_probe.h"
 
 namespace modern_leveldb {
 
@@ -54,6 +55,7 @@ struct RibbonFilterMetadata {
     std::uint32_t num_starts = 0;
     std::uint32_t num_blocks = 0;
     std::uint8_t result_bits = 0;
+    ribbon_filter_detail::Probe probe = &ribbon_filter_detail::ScalarMayMatch;
 
     [[nodiscard]] bool SameLayout(const RibbonFilterMetadata& other) const noexcept {
         return seed == other.seed && num_starts == other.num_starts &&

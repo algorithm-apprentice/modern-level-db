@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -13,6 +14,8 @@
 
 #include "modern_leveldb/base/coding.h"
 #include "modern_leveldb/base/hash.h"
+#include "table/full_filter_probe.h"
+#include "table/ribbon_filter_probe.h"
 
 namespace modern_leveldb {
 namespace {
@@ -27,6 +30,8 @@ constexpr std::uint64_t MaximumPayload =
 constexpr std::uint32_t KeyHashSeed1 = 0xbc9f1d34U;
 constexpr std::uint32_t KeyHashSeed2 = 0x9e3779b9U;
 constexpr std::uint32_t MaxBuildSeeds = 16;
+
+constinit std::atomic<ribbon_filter_detail::Probe> ProcessRibbonProbe{nullptr};
 
 std::uint8_t ResultBitsForPolicy(BloomFilterPolicy policy) noexcept {
     const std::uint32_t bits = policy.bits_per_key();
@@ -72,27 +77,85 @@ void WriteHeader(MutableByteView header, std::uint32_t seed, std::uint32_t num_s
     EncodeFixed32(header.subspan<8, 4>(), num_starts);
     EncodeFixed32(header.subspan<12, 4>(), num_blocks);
     header[16] = static_cast<std::byte>(result_bits);
+    std::ranges::fill(header.subspan<17, 7>(), std::byte{0});
+}
+
+ribbon_filter_detail::Probe DetectRuntimeRibbonProbe() noexcept {
+    return ribbon_filter_detail::SelectProbe(full_filter_detail::RuntimeAvx2Supported());
+}
+
+}  // namespace
+
+namespace ribbon_filter_detail {
+
+std::uint64_t InitialSlackPercent(std::size_t key_count) noexcept {
+    if (key_count <= 32'768U) {
+        return 5;
+    }
+    if (key_count <= 131'072U) {
+        return 8;
+    }
+    if (key_count <= 524'288U) {
+        return 10;
+    }
+    return 12;
 }
 
 std::uint32_t NumStartsForAttempt(std::size_t key_count, std::uint32_t attempt) noexcept {
-    // 6% initial slack succeeds on attempt 0 for >99.9% of tables; rare retries
-    // widen slack smoothly so construction always converges rapidly.
-    std::uint64_t slack_pct = 6;
-    // GCOVR_EXCL_START: rare linear-dependency retry slack widening
-    if (attempt >= 12) {
-        slack_pct = 35;
-    } else if (attempt >= 8) {
-        slack_pct = 20;
-    } else if (attempt >= 4) {
-        slack_pct = 12;
+    std::uint64_t slack_pct = InitialSlackPercent(key_count);
+    if (attempt >= 12U) {
+        slack_pct = std::max<std::uint64_t>(slack_pct + 25U, 35U);
+    } else if (attempt >= 8U) {
+        slack_pct = std::max<std::uint64_t>(slack_pct + 10U, 20U);
+    } else if (attempt >= 4U) {
+        slack_pct = std::max<std::uint64_t>(slack_pct + 4U, 12U);
     }
-    // GCOVR_EXCL_STOP
     const std::uint64_t extra = (std::uint64_t{key_count} * slack_pct + 99ULL) / 100ULL;
     const std::uint64_t slots = std::max<std::uint64_t>(BandWidth, key_count + extra);
     return static_cast<std::uint32_t>(slots - (BandWidth - 1U));
 }
 
-}  // namespace
+Probe SelectProbe(bool avx2_supported) noexcept {
+#if defined(MODERN_LEVELDB_HAVE_AVX2_PROBE)
+    constexpr std::array<Probe, 2> probes{&ScalarMayMatch, &avx2::MayMatch};
+    return probes[static_cast<std::size_t>(avx2_supported)];
+#else
+    static_cast<void>(avx2_supported);
+    return &ScalarMayMatch;
+#endif
+}
+
+Probe CachedProbe(std::atomic<Probe>& cache, Probe (*detect)() noexcept) noexcept {
+    if (const auto selected = cache.load(std::memory_order_relaxed); selected != nullptr) {
+        return selected;
+    }
+    const auto selected = detect();
+    cache.store(selected, std::memory_order_relaxed);
+    return selected;
+}
+
+Probe RuntimeProbe() noexcept {
+    return CachedProbe(ProcessRibbonProbe, &DetectRuntimeRibbonProbe);
+}
+
+bool ScalarMayMatch(const std::byte* base0, const std::byte* base1, std::uint64_t lo_mask,
+                    std::uint64_t hi_mask, std::uint16_t expected,
+                    std::uint8_t result_bits) noexcept {
+    for (std::uint8_t b = 0; b < result_bits; ++b) {
+        const std::size_t off = std::size_t{b} * sizeof(std::uint64_t);
+        std::uint64_t bits = DecodeFixed64(std::span<const std::byte, 8>(base0 + off, 8)) & lo_mask;
+        if (hi_mask != 0U) {
+            bits ^= DecodeFixed64(std::span<const std::byte, 8>(base1 + off, 8)) & hi_mask;
+        }
+        if ((std::popcount(bits) & 1) !=
+            static_cast<int>((static_cast<std::uint32_t>(expected) >> b) & 1U)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace ribbon_filter_detail
 
 bool IsRibbonFilterBlockSize(std::uint64_t size) noexcept {
     return size >= HeaderBytes && size <= MaximumPayload && (size - HeaderBytes) % 8U == 0;
@@ -111,8 +174,11 @@ bool TryBuildRibbonBlock(std::span<const std::uint64_t> pre_hashes, std::uint32_
     const auto num_blocks = static_cast<std::uint32_t>((active_slots + BandWidth - 1U) / BandWidth);
     const std::size_t slot_count = static_cast<std::size_t>(active_slots);
 
-    std::vector<std::uint64_t> row_coeff(slot_count, 0);
-    std::vector<std::uint16_t> row_rhs(slot_count, 0);
+    struct BandRow {
+        std::uint64_t coeff = 0;
+        std::uint16_t rhs = 0;
+    };
+    std::vector<BandRow> rows(slot_count);
 
     // Banded Gaussian elimination over GF(2).
     for (const std::uint64_t pre_hash : pre_hashes) {
@@ -121,13 +187,14 @@ bool TryBuildRibbonBlock(std::span<const std::uint64_t> pre_hashes, std::uint32_
         std::uint64_t c = row.coeff;
         std::uint16_t r = row.result;
         while (true) {
-            if (row_coeff[i] == 0) {
-                row_coeff[i] = c;
-                row_rhs[i] = r;
+            BandRow& slot = rows[i];
+            if (slot.coeff == 0) {
+                slot.coeff = c;
+                slot.rhs = r;
                 break;
             }
-            c ^= row_coeff[i];
-            r ^= row_rhs[i];
+            c ^= slot.coeff;
+            r ^= slot.rhs;
             if (c == 0) {
                 if (r != 0) {
                     return false;
@@ -140,35 +207,39 @@ bool TryBuildRibbonBlock(std::span<const std::uint64_t> pre_hashes, std::uint32_
         }
     }
 
-    // Back-substitution into 64-slot bit-sliced blocks.
-    std::vector<std::uint64_t> words(std::size_t{num_blocks} * result_bits, 0);
+    // Back-substitution directly into 64-slot bit-sliced output blocks.
+    const std::size_t payload_bytes =
+        HeaderBytes + std::size_t{num_blocks} * result_bits * sizeof(std::uint64_t);
+    output.resize(payload_bytes);
+    WriteHeader(MutableByteView(output).first<HeaderBytes>(), seed, num_starts, num_blocks,
+                result_bits);
+
     std::array<std::uint64_t, MaxResultBits> state{};
     for (std::size_t idx = slot_count; idx-- > 0;) {
         for (std::uint8_t b = 0; b < result_bits; ++b) {
             state[b] <<= 1U;
         }
-        const std::uint64_t coeff = row_coeff[idx];
-        const std::uint16_t rhs = row_rhs[idx];
-        const std::size_t block_base = (idx >> 6U) * result_bits;
-        const std::uint64_t bit_mask = std::uint64_t{1} << (idx & 63U);
-        for (std::uint8_t b = 0; b < result_bits; ++b) {
-            if (coeff != 0) {
-                const bool parity = (std::popcount(coeff & state[b]) & 1) != 0;
-                const bool target = ((rhs >> b) & 1U) != 0;
-                if (parity ^ target) {
-                    state[b] |= 1ULL;
-                    words[block_base + b] |= bit_mask;
-                }
+        const BandRow& slot = rows[idx];
+        const std::uint64_t coeff = slot.coeff;
+        if (coeff != 0U) {
+            const std::uint16_t rhs = slot.rhs;
+            for (std::uint8_t b = 0; b < result_bits; ++b) {
+                const auto parity = static_cast<std::uint32_t>(std::popcount(coeff & state[b]) & 1);
+                const std::uint32_t target = (static_cast<std::uint32_t>(rhs) >> b) & 1U;
+                state[b] |= static_cast<std::uint64_t>(parity ^ target);
             }
         }
-    }
-
-    const std::size_t payload_bytes = HeaderBytes + words.size() * sizeof(std::uint64_t);
-    output.assign(payload_bytes, std::byte{0});
-    WriteHeader(MutableByteView(output).first<HeaderBytes>(), seed, num_starts, num_blocks,
-                result_bits);
-    for (std::size_t w = 0; w < words.size(); ++w) {
-        EncodeFixed64(MutableByteView(output).subspan(HeaderBytes + w * 8U).first<8>(), words[w]);
+        if ((idx & 63U) == 0U) {
+            const std::size_t block_offset =
+                HeaderBytes + (idx >> 6U) * std::size_t{result_bits} * sizeof(std::uint64_t);
+            for (std::uint8_t b = 0; b < result_bits; ++b) {
+                EncodeFixed64(
+                    MutableByteView(output)
+                        .subspan(block_offset + std::size_t{b} * sizeof(std::uint64_t))
+                        .first<8>(),
+                    state[b]);
+            }
+        }
     }
     return true;
 }
@@ -176,28 +247,30 @@ bool TryBuildRibbonBlock(std::span<const std::uint64_t> pre_hashes, std::uint32_
 RibbonFilterBuilder::RibbonFilterBuilder(BloomFilterPolicy policy) noexcept
     : result_bits_(ResultBitsForPolicy(policy)) {}
 
-void RibbonFilterBuilder::AddKey(ByteView key) { hashes_.push_back(RibbonKeyPreHash(key)); }
+void RibbonFilterBuilder::AddKey(ByteView key) {
+    const std::uint64_t h = RibbonKeyPreHash(key);
+    if (hashes_.empty() || hashes_.back() != h) {
+        hashes_.push_back(h);
+    }
+}
 
 ByteView RibbonFilterBuilder::Finish() {
-    std::ranges::sort(hashes_);
-    const auto unique_end = std::ranges::unique(hashes_);
-    hashes_.erase(unique_end.begin(), hashes_.end());
-
     if (hashes_.empty()) {
-        result_.assign(HeaderBytes, std::byte{0});
+        result_.resize(HeaderBytes);
         WriteHeader(MutableByteView(result_).first<HeaderBytes>(), 0, 0, 0, result_bits_);
         return result_;
     }
 
     for (std::uint32_t seed = 0; seed < MaxBuildSeeds; ++seed) {  // GCOVR_EXCL_BR_LINE: retry loop
-        const std::uint32_t num_starts = NumStartsForAttempt(hashes_.size(), seed);
+        const std::uint32_t num_starts =
+            ribbon_filter_detail::NumStartsForAttempt(hashes_.size(), seed);
         if (TryBuildRibbonBlock(  // GCOVR_EXCL_BR_LINE: rare linear-dependency retry
                 hashes_, num_starts, seed, result_bits_, result_)) {
             return result_;
         }
     }
     // GCOVR_EXCL_START: astronomically unlikely exhaustion across all 16 seeds
-    result_.assign(HeaderBytes, std::byte{0});
+    result_.resize(HeaderBytes);
     WriteHeader(MutableByteView(result_).first<HeaderBytes>(), 0, 1, 0, 0);
     return result_;
     // GCOVR_EXCL_STOP
@@ -254,6 +327,7 @@ Result<RibbonFilterReader> RibbonFilterReader::Create(BlockContents contents) {
             .num_starts = num_starts,
             .num_blocks = num_blocks,
             .result_bits = result_bits,
+            .probe = ribbon_filter_detail::RuntimeProbe(),
         });
 }
 
@@ -269,9 +343,8 @@ bool RibbonFilterReader::KeyMayMatch(ByteView data, const RibbonFilterMetadata& 
     if (metadata.num_starts == 0) {
         return false;
     }
-    const RibbonRow row =
-        DeriveRow(RibbonKeyPreHash(user_key), metadata.seed, metadata.num_starts,
-                  metadata.result_bits);
+    const RibbonRow row = DeriveRow(RibbonKeyPreHash(user_key), metadata.seed, metadata.num_starts,
+                                    metadata.result_bits);
     const std::size_t block = row.start >> 6U;
     const unsigned bit_off = row.start & 63U;
     const std::uint64_t lo_mask = row.coeff << bit_off;
@@ -280,18 +353,7 @@ bool RibbonFilterReader::KeyMayMatch(ByteView data, const RibbonFilterMetadata& 
     const std::size_t stride = std::size_t{metadata.result_bits} * sizeof(std::uint64_t);
     const std::byte* const base0 = data.data() + HeaderBytes + block * stride;
     const std::byte* const base1 = base0 + stride;
-
-    for (std::uint8_t b = 0; b < metadata.result_bits; ++b) {
-        const std::size_t off = std::size_t{b} * sizeof(std::uint64_t);
-        std::uint64_t bits = DecodeFixed64(std::span<const std::byte, 8>(base0 + off, 8)) & lo_mask;
-        if (hi_mask != 0) {
-            bits ^= DecodeFixed64(std::span<const std::byte, 8>(base1 + off, 8)) & hi_mask;
-        }
-        if ((std::popcount(bits) & 1) != static_cast<int>((row.result >> b) & 1U)) {
-            return false;
-        }
-    }
-    return true;
+    return metadata.probe(base0, base1, lo_mask, hi_mask, row.result, metadata.result_bits);
 }
 
 bool RibbonFilterReader::KeyMayMatch(ByteView user_key) const noexcept {
