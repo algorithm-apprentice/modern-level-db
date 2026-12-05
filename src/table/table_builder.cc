@@ -34,7 +34,8 @@ TableBuilder::TableBuilder(std::unique_ptr<WritableFile> file,
     }
     Record(ValidateCompressionOptions(compression_, zstd_compression_level_));
     if (options.filter_layout != FilterLayout::BlockBased &&
-        options.filter_layout != FilterLayout::FullTable) {
+        options.filter_layout != FilterLayout::FullTable &&
+        options.filter_layout != FilterLayout::Ribbon) {
         Record(std::unexpected(Error::InvalidArgument("table filter layout is invalid")));
         return;
     }
@@ -43,7 +44,10 @@ TableBuilder::TableBuilder(std::unique_ptr<WritableFile> file,
         return;
     }
     if (options.filter_policy.has_value()) {
-        if (options.filter_layout == FilterLayout::FullTable) {
+        if (options.filter_layout == FilterLayout::Ribbon) {
+            ribbon_filter_.emplace(*options.filter_policy);
+            filter_key_.assign(FullRibbonMetaKey);
+        } else if (options.filter_layout == FilterLayout::FullTable) {
             full_filter_.emplace(*options.filter_policy);
             filter_key_.assign(FullFilterMetaKey);
         } else {
@@ -120,17 +124,22 @@ Status TableBuilder::AddValid(ByteView key, ByteView value) {
 }
 
 bool TableBuilder::AddFilterKey(ByteView key) {
-    if (!full_filter_.has_value() && !filter_block_.has_value()) {
+    if (!full_filter_.has_value() && !ribbon_filter_.has_value() && !filter_block_.has_value()) {
         return true;
     }
     const ByteView user_key = key.first(key.size() - InternalKeyTrailerSize);
     bool same_user_key = false;
-    if (entry_count_ > 0 && (full_filter_.has_value() || prefix_filter_.has_value())) {
+    if (entry_count_ > 0 &&
+        (full_filter_.has_value() || ribbon_filter_.has_value() || prefix_filter_.has_value())) {
         const ByteView previous_user_key =
             ByteView(last_key_).first(last_key_.size() - InternalKeyTrailerSize);
         same_user_key = std::ranges::equal(user_key, previous_user_key);
     }
-    if (full_filter_.has_value()) {
+    if (ribbon_filter_.has_value()) {
+        if (!same_user_key) {
+            ribbon_filter_->AddKey(user_key);
+        }
+    } else if (full_filter_.has_value()) {
         // Separate statements keep each Status temporary unconditional; see ADR-0019.
         if (!same_user_key) {
             if (!Record(full_filter_->AddKey(user_key))) {
@@ -246,17 +255,19 @@ void TableBuilder::WriteRawBlock(ByteView contents, BlockCompression type, Block
 }
 
 void TableBuilder::AddFilterIndexEntry(BlockBuilder& metaindex) {
-    if (filter_block_.has_value() || full_filter_.has_value()) {
+    if (filter_block_.has_value() || full_filter_.has_value() || ribbon_filter_.has_value()) {
         BlockHandle filter_handle{};
-        const ByteView payload =
-            full_filter_.has_value() ? full_filter_->Finish() : filter_block_->Finish();
+        const ByteView payload = ribbon_filter_.has_value()
+                                     ? ribbon_filter_->Finish()
+                                     : (full_filter_.has_value() ? full_filter_->Finish()
+                                                                 : filter_block_->Finish());
         WriteRawBlock(payload, BlockCompression::None, filter_handle);
         std::vector<std::byte> handle;
         AppendBlockHandle(handle, filter_handle);
         metaindex.Add(AsBytes(filter_key_), handle);
     }
     // PrefixFilterMetaKeyPrefix ("filter.modern_leveldb.PrefixBloom1.") sorts
-    // strictly after both BuiltinBloomFilter2 and FullBloom1 bytewise.
+    // strictly after BuiltinBloomFilter2, FullBloom1, and FullRibbon1 bytewise.
     if (!first_error_.has_value() && prefix_filter_.has_value()) {
         BlockHandle prefix_handle{};
         WriteRawBlock(prefix_filter_->Finish(), BlockCompression::None, prefix_handle);

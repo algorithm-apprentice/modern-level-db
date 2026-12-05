@@ -113,6 +113,9 @@ Result<FilterSettings> PrepareFilterSettings(const Options& options) {
         case BloomFilterLayout::FullTable:
             result.layout = FilterLayout::FullTable;
             break;
+        case BloomFilterLayout::Ribbon:
+            result.layout = FilterLayout::Ribbon;
+            break;
         default:
             return std::unexpected(Error::InvalidArgument("Bloom filter layout is invalid"));
     }
@@ -329,6 +332,7 @@ Result<Iterator> Database::NewIterator(const ReadOptions& options) {
             Error::InvalidArgument("prefix_same_as_start requires Options::prefix_extractor"));
     }
     prepared->prefix_same_as_start = options.prefix_same_as_start;
+    prepared->readahead_size = options.readahead_size;
     std::unique_ptr<DbIterator> iterator = state->engine().NewIterator(
         *prepared, options.iterate_lower_bound, options.iterate_upper_bound);
     auto impl = std::make_unique<Iterator::Impl>(state, std::move(snapshot), std::move(iterator));

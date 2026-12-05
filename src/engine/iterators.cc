@@ -339,6 +339,7 @@ public:
         for (std::unique_ptr<InternalIterator>& child : children) {
             children_.emplace_back(std::move(child));
         }
+        heap_.reserve(children_.size());
     }
 
     [[nodiscard]] bool valid() const noexcept override { return current_ != nullptr; }
@@ -354,7 +355,7 @@ public:
             }
         }
         forward_ = true;
-        FindSmallest();
+        BuildHeap<true>();
         return {};
     }
 
@@ -367,7 +368,7 @@ public:
             }
         }
         forward_ = false;
-        FindLargest();
+        BuildHeap<false>();
         return {};
     }
 
@@ -380,7 +381,7 @@ public:
             }
         }
         forward_ = true;
-        FindSmallest();
+        BuildHeap<true>();
         return {};
     }
 
@@ -393,13 +394,14 @@ public:
             }
         }
         forward_ = true;
-        FindSmallest();
+        BuildHeap<true>();
         return {};
     }
 
     [[nodiscard]] Status Next() override {
         IteratorChild* selected = std::exchange(current_, nullptr);
-        if (!forward_) {
+        const bool turned_direction = !forward_;
+        if (turned_direction) {
             Status turned = TurnForward(*selected);
             if (!turned.has_value()) {
                 return turned;
@@ -409,13 +411,18 @@ public:
         if (!moved.has_value()) {
             return Fail(moved.error());
         }
-        FindSmallest();
+        if (turned_direction) {
+            BuildHeap<true>();
+        } else {
+            AdvanceHeapTop<true>(selected);
+        }
         return {};
     }
 
     [[nodiscard]] Status Prev() override {
         IteratorChild* selected = std::exchange(current_, nullptr);
-        if (forward_) {
+        const bool turned_direction = forward_;
+        if (turned_direction) {
             Status turned = TurnBackward(*selected);
             if (!turned.has_value()) {
                 return turned;
@@ -425,7 +432,11 @@ public:
         if (!moved.has_value()) {
             return Fail(moved.error());
         }
-        FindLargest();
+        if (turned_direction) {
+            BuildHeap<false>();
+        } else {
+            AdvanceHeapTop<false>(selected);
+        }
         return {};
     }
 
@@ -489,37 +500,81 @@ private:
         return {};
     }
 
-    void FindSmallest() noexcept {
-        IteratorChild* smallest = nullptr;
-        for (IteratorChild& child : children_) {
-            if (child.valid() &&
-                (smallest == nullptr || comparator_->Compare(child.key(), smallest->key()) < 0)) {
-                smallest = &child;
-            }
+    // Preserves deterministic tie-breaking across equal internal keys: lower
+    // child index wins in forward (min-heap) order, higher child index wins in
+    // reverse (max-heap) order.
+    template <bool MinHeap>
+    [[nodiscard]] bool Preferred(const IteratorChild* a, const IteratorChild* b) const noexcept {
+        const int cmp = comparator_->Compare(a->key(), b->key());
+        if constexpr (MinHeap) {
+            return cmp != 0 ? cmp < 0 : a < b;
+        } else {
+            return cmp != 0 ? cmp > 0 : a > b;
         }
-        current_ = smallest;
     }
 
-    // Scans from the last child, so that it wins among equal keys.
-    void FindLargest() noexcept {
-        IteratorChild* largest = nullptr;
-        for (auto child = children_.rbegin(); child != children_.rend(); ++child) {
-            if (child->valid() &&
-                (largest == nullptr || comparator_->Compare(child->key(), largest->key()) > 0)) {
-                largest = &*child;
+    template <bool MinHeap>
+    void SiftDown(std::size_t index) noexcept {
+        const std::size_t size = heap_.size();
+        IteratorChild* const node = heap_[index];
+        while (true) {
+            const std::size_t left = 2 * index + 1;
+            if (left >= size) {
+                break;
+            }
+            std::size_t best = left;
+            const std::size_t right = left + 1;
+            if (right < size && Preferred<MinHeap>(heap_[right], heap_[left])) {
+                best = right;
+            }
+            if (!Preferred<MinHeap>(heap_[best], node)) {
+                break;
+            }
+            heap_[index] = heap_[best];
+            index = best;
+        }
+        heap_[index] = node;
+    }
+
+    template <bool MinHeap>
+    void BuildHeap() noexcept {
+        heap_.clear();
+        for (IteratorChild& child : children_) {
+            if (child.valid()) {
+                heap_.push_back(&child);
             }
         }
-        current_ = largest;
+        for (std::size_t idx = heap_.size() / 2; idx-- > 0;) {
+            SiftDown<MinHeap>(idx);
+        }
+        current_ = heap_.empty() ? nullptr : heap_[0];
+    }
+
+    template <bool MinHeap>
+    void AdvanceHeapTop(IteratorChild* selected) noexcept {
+        if (selected->valid()) {
+            SiftDown<MinHeap>(0);
+        } else {
+            heap_[0] = heap_.back();
+            heap_.pop_back();
+            if (!heap_.empty()) {
+                SiftDown<MinHeap>(0);
+            }
+        }
+        current_ = heap_.empty() ? nullptr : heap_[0];
     }
 
     [[nodiscard]] Status Fail(Error error) noexcept {
         current_ = nullptr;
+        heap_.clear();
         return std::unexpected(std::move(error));
     }
 
     const InternalKeyComparator* comparator_;
     // The fixed child list keeps the selected wrapper's address stable.
     std::vector<IteratorChild> children_;
+    // Binary min-heap (forward_) or max-heap (!forward_) of valid children.
+    std::vector<IteratorChild*> heap_;
     // A null selection hides cached views while a fallible move is in progress.
     IteratorChild* current_ = nullptr;
     bool forward_ = true;
