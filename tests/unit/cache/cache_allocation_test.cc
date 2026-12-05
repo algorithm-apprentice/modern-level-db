@@ -22,6 +22,7 @@
 #endif
 
 #include "cache/sharded_lru_cache.h"
+#include "engine/super_version.h"
 #include "engine/table_cache.h"
 #include "format/internal_key.h"
 #include "metadata/filenames.h"
@@ -1279,6 +1280,108 @@ TEST(CacheAllocationTest, TableIteratorReusesBlockIteratorWithoutHeapAllocations
         }
     }
     EXPECT_EQ(switch_allocs.calls, 0U);
+}
+
+TEST(CacheAllocationTest, PinnedTableCacheSteadyHitAllocatesNothingAndOpenOomRollsBackCleanly) {
+    const InternalKeyComparator comparator(BytewiseComparator());
+    const std::filesystem::path dir("pinned-oom");
+
+    // Pick 2 colliding file numbers mapping to the same primary slot so we test
+    // deterministic OOM rollback and zero-alloc steady hits on both primary & secondary slots.
+    std::vector<std::uint64_t> colliding;
+    for (std::uint64_t n = 1; colliding.size() < 2; ++n) {
+        if (PinnedTableCache::SlotIndex(n) == 23U) {
+            colliding.push_back(n);
+        }
+    }
+
+    const auto build_fixture = [&](test_support::MemoryFileSystem& fs) {
+        std::array<std::uint64_t, 2> sizes{};
+        EXPECT_TRUE(fs.CreateDir(dir).has_value());
+        for (std::size_t idx = 0; idx < 2; ++idx) {
+            const std::filesystem::path path = TableFileName(dir, colliding[idx]);
+            auto writable = fs.OpenWritable(path);
+            EXPECT_TRUE(writable.has_value());
+            TableBuilderOptions opts;
+            opts.compression = BlockCompression::None;
+            TableBuilder builder(std::move(*writable), comparator, opts);
+            const auto key =
+                InternalKey::Create(AsBytes("k" + std::to_string(idx)), 1, ValueKind::Value).value();
+            EXPECT_TRUE(builder.Add(key.encoded(), AsBytes("v" + std::to_string(idx))).has_value());
+            EXPECT_TRUE(builder.Finish().has_value());
+            sizes[idx] = fs.Contents(path).value().size();
+        }
+        return sizes;
+    };
+
+    // Profile cold FindOrPin allocation count on a fresh TableCache.
+    AllocationSnapshot cold_profile;
+    {
+        test_support::MemoryFileSystem fs;
+        const auto sizes = build_fixture(fs);
+        TableCache cache(fs, dir, comparator, {}, 64);
+        PinnedTableCache pinned;
+        pinned.Configure(2, cache.capacity());
+        Result<const Table*> res = nullptr;
+        {
+            AllocationSession profile(cold_profile);
+            res = pinned.FindOrPin(cache, colliding[0], sizes[0]);
+        }
+        ASSERT_TRUE(res.has_value() && *res != nullptr);
+    }
+    ASSERT_GT(cold_profile.calls, 0U);
+
+    // Exhaustively fail every allocation during ClaimAndPin and prove
+    // ClaimRollback restores Empty so immediate retry succeeds.
+    for (std::size_t fail_at = 0; fail_at < cold_profile.calls; ++fail_at) {
+#if defined(_ITERATOR_DEBUG_LEVEL) && _ITERATOR_DEBUG_LEVEL > 0
+        // Leave MSVC Debug 16-byte _Container_proxy bookkeeping inside noexcept
+        // STL move constructors available.
+        if (fail_at < cold_profile.sizes.size() && cold_profile.sizes[fail_at] <= 16U) {
+            continue;
+        }
+#endif
+        SCOPED_TRACE(fail_at);
+        test_support::MemoryFileSystem fs;
+        const auto sizes = build_fixture(fs);
+        TableCache cache(fs, dir, comparator, {}, 64);
+        PinnedTableCache pinned;
+        pinned.Configure(2, cache.capacity());
+
+        AllocationSnapshot failed;
+        bool threw = false;
+        {
+            AllocationSession inject(failed, fail_at);
+            try {
+                static_cast<void>(pinned.FindOrPin(cache, colliding[0], sizes[0]));
+            } catch (const std::bad_alloc&) {
+                threw = true;
+            }
+        }
+        ASSERT_TRUE(threw);
+
+        // Retry with allocation restored: must claim primary slot cleanly and succeed.
+        const auto retried = pinned.FindOrPin(cache, colliding[0], sizes[0]);
+        ASSERT_TRUE(retried.has_value() && *retried != nullptr);
+
+        // Pin colliding secondary file as well.
+        const auto secondary = pinned.FindOrPin(cache, colliding[1], sizes[1]);
+        ASSERT_TRUE(secondary.has_value() && *secondary != nullptr);
+
+        // Steady-state primary AND secondary hits must perform strictly 0 allocations.
+        AllocationSnapshot hit_allocs;
+        Result<const Table*> hit0 = nullptr;
+        Result<const Table*> hit1 = nullptr;
+        {
+            AllocationSession record(hit_allocs);
+            hit0 = pinned.FindOrPin(cache, colliding[0], sizes[0]);
+            hit1 = pinned.FindOrPin(cache, colliding[1], sizes[1]);
+        }
+        ASSERT_TRUE(hit0.has_value() && *hit0 == *retried);
+        ASSERT_TRUE(hit1.has_value() && *hit1 == *secondary);
+        EXPECT_EQ(hit_allocs.calls, 0U);
+        EXPECT_EQ(hit_allocs.bytes, 0U);
+    }
 }
 
 }  // namespace

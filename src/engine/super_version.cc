@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -22,6 +23,7 @@ class ThreadSlotRegistry final {
 public:
     ~ThreadSlotRegistry() {
         for (const ThreadSlotEntry& entry : entries_) {
+            const std::lock_guard teardown_lock(entry.slot->teardown_mutex);
             void* const prev = entry.slot->ptr.exchange(nullptr, std::memory_order_acq_rel);
             if (prev != nullptr) {
                 UnrefSuperVersion(static_cast<SuperVersion*>(prev));
@@ -78,6 +80,63 @@ ThreadSlotRegistry& CurrentThreadSlots() {
 }
 
 }  // namespace
+
+Result<const Table*> PinnedTableCache::ClaimAndPin(TableCache& table_cache, std::size_t slot,
+                                                   std::uint64_t file_number,
+                                                   std::uint64_t file_size) const {
+    std::uint64_t expected = Empty;
+    if (!entries_[slot].state.compare_exchange_strong(  // GCOVR_EXCL_BR_LINE: timing-dependent CAS
+            expected, Claiming, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        // GCOVR_EXCL_START: narrow concurrent claim race on the exact same empty slot
+        if (expected == file_number) {
+            return entries_[slot].table;
+        }
+        return nullptr;
+        // GCOVR_EXCL_STOP
+    }
+    struct ClaimRollback {
+        std::atomic<std::uint64_t>& slot_state;
+        bool committed = false;
+        ~ClaimRollback() {
+            if (!committed) {
+                slot_state.store(Empty, std::memory_order_release);
+            }
+        }
+    } rollback{entries_[slot].state};
+
+    Result<TableCache::Handle> found = table_cache.Find(file_number, file_size);
+    if (!found.has_value()) {
+        return std::unexpected(std::move(found).error());
+    }
+    handles_[slot].emplace(std::move(*found));
+    const Table* const table = &handles_[slot]->value();
+    entries_[slot].table = table;
+    rollback.committed = true;
+    entries_[slot].state.store(file_number, std::memory_order_release);
+    return table;
+}
+
+Result<const Table*> PinnedTableCache::FindOrPinSlow(TableCache& table_cache,
+                                                     std::uint64_t file_number,
+                                                     std::uint64_t file_size, std::size_t primary,
+                                                     std::uint64_t observed) const {
+    if (observed == Empty) {
+        return ClaimAndPin(table_cache, primary, file_number, file_size);
+    }
+    if (observed == Claiming) {
+        return nullptr;
+    }
+    const std::size_t secondary = (primary + 1) & SlotMask;
+    const std::uint64_t secondary_state =
+        entries_[secondary].state.load(std::memory_order_acquire);
+    if (secondary_state == file_number) {
+        return entries_[secondary].table;
+    }
+    if (secondary_state == Empty) {
+        return ClaimAndPin(table_cache, secondary, file_number, file_size);
+    }
+    return nullptr;
+}
 
 void UnrefSuperVersion(SuperVersion* sv) noexcept {
     if (sv != nullptr && sv->Unref()) {
@@ -169,6 +228,13 @@ void SuperVersionCache::SweepIdleInternal(bool mark_destroyed) noexcept {
     std::size_t write_index = 0;
     for (std::size_t read_index = 0; read_index < slots_.size(); ++read_index) {
         std::shared_ptr<SuperVersionSlot>& slot = slots_[read_index];
+        // On Shutdown (mark_destroyed=true), serialize with ~ThreadSlotRegistry()
+        // so any exiting reader thread finishes UnrefSuperVersion() and drops its
+        // pinned TableCache::Handles strictly before TableCache is destroyed.
+        std::unique_lock<std::mutex> teardown_lock;
+        if (mark_destroyed) {
+            teardown_lock = std::unique_lock(slot->teardown_mutex);
+        }
         void* expected = slot->ptr.load(std::memory_order_seq_cst);
         while (expected != nullptr && expected != in_use) {
             // GCOVR_EXCL_START: concurrent reader Acquire CAS contention retry

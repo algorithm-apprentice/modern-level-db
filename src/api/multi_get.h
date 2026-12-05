@@ -31,7 +31,9 @@ struct MultiGetRuntime {
 };
 
 // The facade validates state, concurrency and snapshot identity before entry.
-// One implicit registration spans every key, including gaps between engine Gets.
+// Production batches (empty runtime hooks) retain one lock-free SuperVersion
+// for all keys without creating a SnapshotRegistry entry; custom test hooks
+// retain one implicit SnapshotRegistration across separate engine Gets.
 [[nodiscard]] std::vector<OwningReadResult> ReadBatch(
     std::shared_ptr<DatabaseState> state, std::span<const ByteView> keys,
     DatabaseEngineReadOptions options, std::shared_ptr<SnapshotRegistration> snapshot,

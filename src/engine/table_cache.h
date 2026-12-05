@@ -131,6 +131,9 @@ public:
         return std::holds_alternative<SharedTables>(tables_);
     }
 
+    // Target table-entry capacity configured for this cache.
+    [[nodiscard]] std::size_t capacity() const noexcept { return capacity_; }
+
     // SearchFile establishes Unique mode before entry. The original typed pin
     // borrows this cache and its services under the same lifetime rules as Find.
     [[nodiscard]] Result<UniqueTables::Handle> FindUniqueForPoint(std::uint64_t file_number,
@@ -210,6 +213,7 @@ private:
     std::filesystem::path directory_;
     const InternalKeyComparator* comparator_;
     TableOptions options_;
+    std::size_t capacity_;
     Tables tables_;
 };
 

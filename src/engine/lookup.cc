@@ -14,6 +14,7 @@
 
 #include "base/bytes_internal.h"
 #include "base/result_internal.h"
+#include "engine/super_version.h"
 #include "metadata/version_edit.h"
 #include "modern_leveldb/base/bytes.h"
 #include "modern_leveldb/base/comparator.h"
@@ -54,8 +55,19 @@ std::optional<bool> SearchMemory(const MemTable& mutable_memtable,
     return std::nullopt;
 }
 
-Result<Decision> SearchFile(TableCache& table_cache, const FileMetadata& file, const LookupKey& key,
+Result<Decision> SearchFile(TableCache& table_cache, const PinnedTableCache* pinned_tables,
+                            const FileMetadata& file, const LookupKey& key,
                             std::vector<std::byte>& value, const TableReadOptions& options) {
+    if (pinned_tables != nullptr) {
+        Result<const Table*> pinned =
+            pinned_tables->FindOrPin(table_cache, file.number, file.file_size);
+        if (!pinned.has_value()) {
+            return std::unexpected(std::move(pinned).error());
+        }
+        if (*pinned != nullptr) {
+            return (*pinned)->Get(key, value, options);
+        }
+    }
     return table_cache.Get(file.number, file.file_size, key, value, options);
 }
 
@@ -72,6 +84,7 @@ SeekCharge ChargeOf(const Candidate& candidate) {
 
 struct PointLookup {
     TableCache& table_cache;
+    const PinnedTableCache* pinned_tables;
     const LookupKey& key;
     std::vector<std::byte>& value;
     std::optional<SeekCharge>& seek;
@@ -86,7 +99,8 @@ struct PointLookup {
         }
         previous = candidate;
 
-        Result<Decision> decision = SearchFile(table_cache, **candidate.file, key, value, options);
+        Result<Decision> decision =
+            SearchFile(table_cache, pinned_tables, **candidate.file, key, value, options);
         if (!decision.has_value()) {
             return std::unexpected(std::move(decision).error());
         }
@@ -263,26 +277,41 @@ bool Stopped(const std::atomic<bool>* stop) noexcept {
 }
 
 void ApplyFileResults(const Version::File* file, std::uint32_t level, TableCache& table_cache,
-                      const TableReadOptions& options, std::span<BatchLookupRequest> requests,
-                      std::vector<std::optional<Candidate>>& previous,
+                      const PinnedTableCache* pinned_tables, const TableReadOptions& options,
+                      std::span<BatchLookupRequest> requests,
+                      std::span<std::optional<Candidate>> previous,
                       std::span<const std::size_t> file_indices,
-                      std::vector<TableMultiGetItem>& file_items,
-                      std::vector<std::uint8_t>& decided) {
+                      std::span<TableMultiGetItem> file_items_storage,
+                      std::span<std::uint8_t> decided) {
     const Candidate candidate{.level = level, .file = file};
-    file_items.clear();
-    file_items.reserve(file_indices.size());
-    for (const std::size_t idx : file_indices) {
+    const std::span<TableMultiGetItem> file_items = file_items_storage.first(file_indices.size());
+    for (std::size_t j = 0; j < file_indices.size(); ++j) {
+        const std::size_t idx = file_indices[j];
         if (!requests[idx].seek.has_value() && previous[idx].has_value()) {
             requests[idx].seek = ChargeOf(*previous[idx]);
         }
         previous[idx] = candidate;
-        file_items.push_back(TableMultiGetItem{
+        file_items[j] = TableMultiGetItem{
             .key = requests[idx].key,
             .value = requests[idx].value,
-        });
+        };
     }
-    const Status opened =
-        table_cache.MultiGet((**file).number, (**file).file_size, file_items, options);
+    Status opened;
+    bool ran = false;
+    if (pinned_tables != nullptr) {
+        Result<const Table*> pinned =
+            pinned_tables->FindOrPin(table_cache, (**file).number, (**file).file_size);
+        if (!pinned.has_value()) {
+            opened = std::unexpected(std::move(pinned).error());
+            ran = true;
+        } else if (*pinned != nullptr) {
+            (*pinned)->MultiGet(file_items, options);
+            ran = true;
+        }
+    }
+    if (!ran) {
+        opened = table_cache.MultiGet((**file).number, (**file).file_size, file_items, options);
+    }
     if (!opened.has_value()) {
         for (const std::size_t idx : file_indices) {
             requests[idx].result = std::unexpected(opened.error());
@@ -309,7 +338,7 @@ Result<bool> LookupValue(const MemTable& mutable_memtable,
                          const Version& version, TableCache& table_cache,
                          const InternalKeyComparator& comparator, const LookupKey& key,
                          std::vector<std::byte>& value, std::optional<SeekCharge>& seek,
-                         const TableReadOptions& options) {
+                         const TableReadOptions& options, const PinnedTableCache* pinned_tables) {
     seek.reset();
     // Newest source with a visible entry decides. A tombstone decides absence,
     // unlike Missing, which permits searching older sources.
@@ -320,6 +349,7 @@ Result<bool> LookupValue(const MemTable& mutable_memtable,
 
     PointLookup lookup{
         .table_cache = table_cache,
+        .pinned_tables = pinned_tables,
         .key = key,
         .value = value,
         .seek = seek,
@@ -341,23 +371,33 @@ Result<bool> LookupValue(const MemTable& mutable_memtable, const MemTable* immut
                          const Version& version, TableCache& table_cache,
                          const InternalKeyComparator& comparator, const LookupKey& key,
                          std::vector<std::byte>& value, std::optional<SeekCharge>& seek,
-                         const TableReadOptions& options) {
+                         const TableReadOptions& options, const PinnedTableCache* pinned_tables) {
     if (immutable_memtable != nullptr) {
         const MemTable* const one[1] = {immutable_memtable};
         return LookupValue(mutable_memtable, one, version, table_cache, comparator, key, value,
-                           seek, options);
+                           seek, options, pinned_tables);
     }
     return LookupValue(mutable_memtable, std::span<const MemTable* const>{}, version, table_cache,
-                       comparator, key, value, seek, options);
+                       comparator, key, value, seek, options, pinned_tables);
 }
 
 void LookupValues(const MemTable& mutable_memtable,
                   std::span<const MemTable* const> immutable_memtables, const Version& version,
                   TableCache& table_cache, const InternalKeyComparator& comparator,
                   std::span<BatchLookupRequest> requests, const TableReadOptions& options,
-                  const std::atomic<bool>* stop) {
-    std::vector<std::size_t> active;
-    active.reserve(requests.size());
+                  const std::atomic<bool>* stop, const PinnedTableCache* pinned_tables) {
+    constexpr std::size_t InlineBatchCapacity = 32;
+    std::array<std::size_t, InlineBatchCapacity> inline_active{};
+    std::vector<std::size_t> overflow_active;
+    std::span<std::size_t> active_storage;
+    if (requests.size() <= InlineBatchCapacity) {
+        active_storage = std::span(inline_active.data(), requests.size());
+    } else {
+        overflow_active.resize(requests.size());
+        active_storage = overflow_active;
+    }
+
+    std::size_t active_size = 0;
     for (std::size_t idx = 0; idx < requests.size(); ++idx) {
         requests[idx].seek.reset();
         if (const auto decision = SearchMemory(mutable_memtable, immutable_memtables,
@@ -366,27 +406,58 @@ void LookupValues(const MemTable& mutable_memtable,
             requests[idx].result = *decision;
         } else {
             requests[idx].result = false;
-            active.push_back(idx);
+            active_storage[active_size++] = idx;
         }
     }
-    if (active.empty() || Stopped(stop)) {
+    if (active_size == 0 || Stopped(stop)) {
         return;
     }
 
     const Comparator& user_comparator = comparator.user_comparator();
-    std::vector<std::optional<Candidate>> previous(requests.size());
-    std::vector<std::uint8_t> decided(requests.size(), 0);
-    std::vector<std::size_t> file_indices;
-    std::vector<TableMultiGetItem> file_items;
+    std::array<std::optional<Candidate>, InlineBatchCapacity> inline_previous{};
+    std::array<std::uint8_t, InlineBatchCapacity> inline_decided{};
+    std::array<std::size_t, InlineBatchCapacity> inline_file_indices{};
+    std::array<TableMultiGetItem, InlineBatchCapacity> inline_file_items{};
+    std::vector<std::optional<Candidate>> overflow_previous;
+    std::vector<std::uint8_t> overflow_decided;
+    std::vector<std::size_t> overflow_file_indices;
+    std::vector<TableMultiGetItem> overflow_file_items;
+
+    std::span<std::optional<Candidate>> previous;
+    std::span<std::uint8_t> decided;
+    std::span<std::size_t> file_indices_storage;
+    std::span<TableMultiGetItem> file_items_storage;
+    if (requests.size() <= InlineBatchCapacity) {
+        previous = std::span(inline_previous.data(), requests.size());
+        decided = std::span(inline_decided.data(), requests.size());
+        file_indices_storage = std::span(inline_file_indices.data(), requests.size());
+        file_items_storage = std::span(inline_file_items.data(), requests.size());
+    } else {
+        overflow_previous.resize(requests.size());
+        overflow_decided.assign(requests.size(), 0);
+        overflow_file_indices.resize(requests.size());
+        overflow_file_items.resize(requests.size());
+        previous = overflow_previous;
+        decided = overflow_decided;
+        file_indices_storage = overflow_file_indices;
+        file_items_storage = overflow_file_items;
+    }
 
     const auto compact_active = [&] {
-        std::erase_if(active, [&](std::size_t idx) { return decided[idx] != 0; });
+        std::size_t write = 0;
+        for (std::size_t read = 0; read < active_size; ++read) {
+            const std::size_t idx = active_storage[read];
+            if (decided[idx] == 0) {
+                active_storage[write++] = idx;
+            }
+        }
+        active_size = write;
     };
 
     if (const std::span<const Version::File> level0_files = version.files(0);
         !level0_files.empty()) {
-        const ByteView min_key = requests[active.front()].key->user_key();
-        const ByteView max_key = requests[active.back()].key->user_key();
+        const ByteView min_key = requests[active_storage[0]].key->user_key();
+        const ByteView max_key = requests[active_storage[active_size - 1]].key->user_key();
         LevelZeroList candidates;
         for (const Version::File& file : level0_files) {
             if (user_comparator.Compare(file->largest.user_key(), min_key) >= 0 &&
@@ -400,36 +471,37 @@ void LookupValues(const MemTable& mutable_memtable,
             if (Stopped(stop)) {
                 return;
             }
-            file_indices.clear();
-            for (const std::size_t idx : active) {
+            std::size_t file_count = 0;
+            for (std::size_t i = 0; i < active_size; ++i) {
+                const std::size_t idx = active_storage[i];
                 if (UserKeyInFileRange(**file, user_comparator, requests[idx].key->user_key())) {
-                    file_indices.push_back(idx);
+                    file_indices_storage[file_count++] = idx;
                 }
             }
-            if (file_indices.empty()) {
+            if (file_count == 0) {
                 continue;
             }
-            ApplyFileResults(file, 0, table_cache, options, requests, previous, file_indices,
-                             file_items, decided);
+            ApplyFileResults(file, 0, table_cache, pinned_tables, options, requests, previous,
+                             file_indices_storage.first(file_count), file_items_storage, decided);
             compact_active();
-            if (active.empty()) {
+            if (active_size == 0) {
                 return;
             }
         }
     }
 
-    for (std::uint32_t level = 1; level < NumLevels && !active.empty(); ++level) {
+    for (std::uint32_t level = 1; level < NumLevels && active_size > 0; ++level) {
         const std::span<const Version::File> files = version.files(level);
         if (files.empty()) {
             continue;
         }
         auto file_it = files.begin();
         std::size_t pos = 0;
-        while (pos < active.size() && file_it != files.end()) {
+        while (pos < active_size && file_it != files.end()) {
             if (Stopped(stop)) {
                 return;
             }
-            const LookupKey& first_key = *requests[active[pos]].key;
+            const LookupKey& first_key = *requests[active_storage[pos]].key;
             file_it =
                 std::ranges::partition_point(file_it, files.end(), [&](const Version::File& file) {
                     return comparator.Compare(file->largest.encoded(), first_key.internal_key()) <
@@ -443,17 +515,18 @@ void LookupValues(const MemTable& mutable_memtable,
                 ++pos;
                 continue;
             }
-            file_indices.clear();
-            file_indices.push_back(active[pos]);
+            std::size_t file_count = 0;
+            file_indices_storage[file_count++] = active_storage[pos];
             ++pos;
-            while (pos < active.size() &&
+            while (pos < active_size &&
                    comparator.Compare((*file_it)->largest.encoded(),
-                                      requests[active[pos]].key->internal_key()) >= 0) {
-                file_indices.push_back(active[pos]);
+                                      requests[active_storage[pos]].key->internal_key()) >= 0) {
+                file_indices_storage[file_count++] = active_storage[pos];
                 ++pos;
             }
-            ApplyFileResults(&*file_it, level, table_cache, options, requests, previous,
-                             file_indices, file_items, decided);
+            ApplyFileResults(&*file_it, level, table_cache, pinned_tables, options, requests,
+                             previous, file_indices_storage.first(file_count), file_items_storage,
+                             decided);
             ++file_it;
         }
         compact_active();

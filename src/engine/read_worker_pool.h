@@ -1,12 +1,12 @@
 #ifndef MODERN_LEVELDB_ENGINE_READ_WORKER_POOL_H_
 #define MODERN_LEVELDB_ENGINE_READ_WORKER_POOL_H_
 
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <deque>
 #include <functional>
 #include <mutex>
-#include <stop_token>
 #include <thread>
 #include <vector>
 
@@ -29,17 +29,21 @@ public:
     // Spawns helper threads up to min(desired, MaxWorkers). Callers must invoke
     // EnsureWorkers(>= 1) before calling Submit().
     void EnsureWorkers(std::size_t desired);
-    // Enqueues a non-empty, non-throwing callable for worker execution.
+    // Enqueues a non-empty, non-throwing callable for worker execution, scaling
+    // workers lazily up to MaxWorkers when concurrent callers saturate the pool.
     void Submit(std::function<void()> task);
-    [[nodiscard]] std::size_t worker_count() const;
+    [[nodiscard]] std::size_t worker_count() const noexcept;
 
 private:
-    void Run(std::stop_token stop_token);
+    void SpawnToLocked(std::size_t target);
+    void Run();
 
+    std::atomic<std::size_t> worker_count_{0};
     mutable std::mutex mutex_;
-    std::condition_variable_any available_;
+    std::condition_variable available_;
     std::deque<std::function<void()>> queue_;
     std::vector<std::jthread> workers_;
+    std::size_t active_workers_ = 0;
     bool stopping_ = false;
 };
 

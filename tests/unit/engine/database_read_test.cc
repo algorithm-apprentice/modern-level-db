@@ -1,3 +1,6 @@
+#include <cstdio>
+#include <latch>
+
 #include "database_test_support.h"
 
 namespace modern_leveldb {
@@ -1098,6 +1101,208 @@ TEST_F(DatabaseTest, GetApproximateSizesEstimatesRangesAcrossLevelsAndPropagates
         ASSERT_FALSE(off_err.has_value());
         EXPECT_EQ(off_err.error().code(), ErrorCode::Aborted);
     }
+}
+
+TEST_F(DatabaseTest, MultiGetExercisesInlineAndOverflowBuffersHighConcurrencyAndCompletionPaths) {
+    DatabaseEngineOptions opts = options_;
+    opts.executor = nullptr;
+    auto opened = DatabaseEngine::Open(opts, directory_ / "multiget-buffers");
+    ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+    auto database = std::move(*opened);
+
+    // Populate 80 keys and flush to SSTable so both inline (<=64/<=32) and
+    // overflow (>64 order, >32 slice, >16 worker slots) buffers are exercised.
+    std::vector<std::string> key_storage;
+    key_storage.reserve(80);
+    for (int i = 0; i < 80; ++i) {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "k%03d", i);
+        const std::string key(buf);
+        ASSERT_TRUE(Put(*database, key, "v" + std::to_string(i)).has_value());
+        key_storage.push_back(key);
+    }
+    ASSERT_TRUE(database->FlushMemTable().has_value());
+
+    // Reverse input order with duplicates to verify zero-alloc stable sort tie-breaking.
+    std::vector<ByteView> all_80;
+    all_80.reserve(80);
+    for (int i = 79; i >= 0; --i) {
+        all_80.push_back(AsBytes(key_storage[static_cast<std::size_t>(i)]));
+    }
+
+    // 1. Exact inline order boundary (64 keys) at concurrency 1 and 4.
+    for (const std::size_t conc : {std::size_t{1}, std::size_t{4}}) {
+        const auto res = database->MultiGet(std::span<const ByteView>(all_80).first(64), {}, conc);
+        ASSERT_EQ(res.size(), 64U);
+        for (std::size_t i = 0; i < 64; ++i) {
+            ASSERT_TRUE(res[i].has_value() && res[i]->has_value());
+            EXPECT_EQ(AsStringView(**res[i]), "v" + std::to_string(79 - i));
+        }
+    }
+
+    // 2. Overflow order (>64) + overflow slice (>32) + overflow LookupValues (>32) at conc 1.
+    {
+        const auto res = database->MultiGet(all_80, {}, 1);
+        ASSERT_EQ(res.size(), 80U);
+        for (std::size_t i = 0; i < 80; ++i) {
+            ASSERT_TRUE(res[i].has_value() && res[i]->has_value());
+            EXPECT_EQ(AsStringView(**res[i]), "v" + std::to_string(79 - i));
+        }
+    }
+
+    // 3. Overflow worker slots and tasks (concurrency = 20 > ReadWorkerPool::MaxWorkers + 1 = 16).
+    {
+        const auto res = database->MultiGet(std::span<const ByteView>(all_80).first(20), {}, 20);
+        ASSERT_EQ(res.size(), 20U);
+        for (std::size_t i = 0; i < 20; ++i) {
+            ASSERT_TRUE(res[i].has_value() && res[i]->has_value());
+            EXPECT_EQ(AsStringView(**res[i]), "v" + std::to_string(79 - i));
+        }
+    }
+
+    // 4. Deterministic HelperCompletion both paths:
+    //    (a) Caller finishes first and waits on WaitingBit/cv (slow path).
+    //    (b) Helper finishes first while caller is still reading (fast zero-lock path).
+    BlockCache zero_cache(0);
+    DatabaseEngineOptions hook_opts = options_;
+    hook_opts.block_cache = &zero_cache;
+    auto hooked_open = DatabaseEngine::Open(hook_opts, directory_ / "multiget-completion");
+    ASSERT_TRUE(hooked_open.has_value());
+    auto hooked_db = std::move(*hooked_open);
+    ASSERT_TRUE(Put(*hooked_db, "a_sst", "A").has_value());
+    ASSERT_TRUE(Put(*hooked_db, "z_sst", "Z").has_value());
+    ASSERT_TRUE(Flush(*hooked_db).has_value());
+    ASSERT_TRUE(Put(*hooked_db, "a_mem", "AM").has_value());
+    // Warm table handles into PinnedTableCache so subsequent hooks observe only data reads.
+    EXPECT_EQ(Get(*hooked_db, "a_sst"), "A");
+
+    // (a) Slow path: caller reads "a_mem" (memtable -> immediate), helper pauses on "z_sst" read.
+    {
+        std::atomic<std::thread::id> caller_id{};
+        std::latch helper_paused(1);
+        std::latch release_helper(1);
+        file_system_.SetOperationHook([&](std::string_view op) -> Status {
+            if (op.starts_with("read ") && op.ends_with(".ldb") &&
+                std::this_thread::get_id() != caller_id.load(std::memory_order_acquire)) {
+                helper_paused.count_down();
+                release_helper.wait();
+            }
+            return {};
+        });
+        const std::array<ByteView, 2> pair{AsBytes("a_mem"), AsBytes("z_sst")};
+        auto fut = std::async(std::launch::async, [&] {
+            caller_id.store(std::this_thread::get_id(), std::memory_order_release);
+            return hooked_db->MultiGet(pair, {}, 2);
+        });
+        helper_paused.wait();
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        release_helper.count_down();
+        const auto res = fut.get();
+        file_system_.SetOperationHook({});
+        ASSERT_EQ(res.size(), 2U);
+        EXPECT_EQ(AsStringView(**res[0]), "AM");
+        EXPECT_EQ(AsStringView(**res[1]), "Z");
+    }
+
+    // (b) Fast path: caller pauses on "a_sst" read while helper finishes "z_mem" in memtable.
+    ASSERT_TRUE(Put(*hooked_db, "z_mem", "ZM").has_value());
+    {
+        std::atomic<std::thread::id> caller_id{};
+        std::latch caller_paused(1);
+        std::latch release_caller(1);
+        file_system_.SetOperationHook([&](std::string_view op) -> Status {
+            if (op.starts_with("read ") && op.ends_with(".ldb") &&
+                std::this_thread::get_id() == caller_id.load(std::memory_order_acquire)) {
+                caller_paused.count_down();
+                release_caller.wait();
+            }
+            return {};
+        });
+        const std::array<ByteView, 2> pair{AsBytes("a_sst"), AsBytes("z_mem")};
+        auto fut = std::async(std::launch::async, [&] {
+            caller_id.store(std::this_thread::get_id(), std::memory_order_release);
+            return hooked_db->MultiGet(pair, {}, 2);
+        });
+        caller_paused.wait();
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        release_caller.count_down();
+        const auto res = fut.get();
+        file_system_.SetOperationHook({});
+        ASSERT_EQ(res.size(), 2U);
+        EXPECT_EQ(AsStringView(**res[0]), "A");
+        EXPECT_EQ(AsStringView(**res[1]), "ZM");
+    }
+}
+
+TEST_F(DatabaseTest, ConcurrentGetMultiGetFlushAndCompactionAcrossPinThresholdBoundary) {
+    DatabaseEngineOptions opts = options_;
+    opts.executor = nullptr;
+    // Clamped to MinOpenFiles = 74 -> TableCache capacity = 64 -> pin threshold = 32 live files.
+    opts.max_open_files = 74;
+    opts.memtable_size_threshold = 64U * 1024U;
+    opts.max_write_buffer_number = 4;
+    auto opened = DatabaseEngine::Open(opts, directory_ / "pin-threshold-stress");
+    ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+    auto database = std::move(*opened);
+
+    constexpr int SeedKeys = 32;
+    for (int i = 0; i < SeedKeys; ++i) {
+        ASSERT_TRUE(Put(*database, "seed-" + std::to_string(i), "v0").has_value());
+    }
+    ASSERT_TRUE(database->FlushMemTable().has_value());
+
+    std::atomic<bool> stop{false};
+    std::atomic<int> mismatches{0};
+    std::vector<std::thread> readers;
+    for (int r = 0; r < 6; ++r) {
+        readers.emplace_back([&, r] {
+            std::vector<std::byte> val;
+            std::vector<std::string> batch_storage;
+            std::vector<ByteView> batch_keys;
+            for (int k = 0; k < 8; ++k) {
+                batch_storage.push_back("seed-" + std::to_string((r * 5 + k) % SeedKeys));
+            }
+            for (const auto& s : batch_storage) {
+                batch_keys.push_back(AsBytes(s));
+            }
+            int iter = 0;
+            while (!stop.load(std::memory_order_acquire)) {
+                if ((iter++ & 1) == 0) {
+                    const auto found =
+                        database->Get(batch_keys[static_cast<std::size_t>(iter % 8)], val);
+                    if (!found.has_value() || !*found || AsStringView(val) != "v0") {
+                        mismatches.fetch_add(1, std::memory_order_relaxed);
+                    }
+                } else {
+                    const auto res = database->MultiGet(batch_keys, {}, (r % 2 == 0) ? 2U : 4U);
+                    for (const auto& entry : res) {
+                        if (!entry.has_value() || !entry->has_value() ||
+                            AsStringView(**entry) != "v0") {
+                            mismatches.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // Drive flushes & compactions to create many small tables and cross live_files <= 32 <-> > 32.
+    const std::string payload(512, 'p');
+    for (int round = 0; round < 36; ++round) {
+        const std::string prefix = "w" + std::to_string(round) + "-";
+        for (int j = 0; j < 4; ++j) {
+            ASSERT_TRUE(Put(*database, prefix + std::to_string(j), payload).has_value());
+        }
+        ASSERT_TRUE(database->FlushMemTable().has_value());
+    }
+    ASSERT_TRUE(database->CompactRange(std::nullopt, std::nullopt).has_value());
+
+    stop.store(true, std::memory_order_release);
+    for (auto& reader : readers) {
+        reader.join();
+    }
+    EXPECT_EQ(mismatches.load(), 0);
+    ASSERT_TRUE(database->Close().has_value());
 }
 
 }  // namespace database_test
