@@ -35,7 +35,6 @@ Status DatabaseEngine::Write(EncodedWriteBatch& batch, bool sync) {
             InsertBatchConcurrent(item, first_sequence, memtable);
         },
         [this]() noexcept {
-            pipeline_insert_failed_ = true;
             RecordException("a write stopped with an exception while inserting into memtable");
         },
         [this](Status& out_status, SequenceNumber last_sequence, std::uint32_t total_count,
@@ -188,7 +187,11 @@ Status DatabaseEngine::PersistWalUnlocked(std::unique_lock<std::mutex>& lock,
 }
 
 void DatabaseEngine::PublishPipelinedGroup(Status& out_status, SequenceNumber last_sequence,
-                                           std::uint32_t total_count, bool) noexcept {
+                                           std::uint32_t total_count,
+                                           bool insert_failed) noexcept {
+    if (insert_failed) {
+        pipeline_insert_failed_ = true;
+    }
     if (pipeline_insert_failed_) {
         out_status = StickyError();
         return;
