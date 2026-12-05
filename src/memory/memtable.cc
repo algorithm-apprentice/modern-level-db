@@ -81,7 +81,39 @@ const std::byte* EncodeMemTableEntry(Arena& arena, SequenceNumber sequence, Valu
 MemTable::MemTable(const Comparator& user_comparator)
     : entry_comparator_(user_comparator), table_(entry_comparator_, arena_) {}
 
+void MemTable::AddRangeDeletion(SequenceNumber sequence, ByteView begin, ByteView end) {
+    if (entry_comparator_.user_comparator().Compare(begin, end) >= 0) {
+        return;
+    }
+    const std::size_t charge = begin.size() + end.size() + sizeof(RangeTombstone);
+    {
+        const std::lock_guard lock(range_del_mutex_);
+        range_tombstones_.push_back({.start = std::vector<std::byte>(begin.begin(), begin.end()),
+                                     .end = std::vector<std::byte>(end.begin(), end.end()),
+                                     .sequence = sequence});
+        range_tombstone_cache_.reset();
+    }
+    range_del_bytes_.fetch_add(charge, std::memory_order_relaxed);
+    has_range_deletions_.store(true, std::memory_order_release);
+}
+
+std::shared_ptr<const FragmentedRangeTombstoneList> MemTable::GetRangeTombstoneList() const {
+    if (!has_range_deletions_.load(std::memory_order_acquire)) {
+        return nullptr;
+    }
+    const std::lock_guard lock(range_del_mutex_);
+    if (range_tombstone_cache_ == nullptr) {
+        range_tombstone_cache_ = std::make_shared<FragmentedRangeTombstoneList>(
+            range_tombstones_, entry_comparator_.user_comparator());
+    }
+    return range_tombstone_cache_;
+}
+
 void MemTable::Add(SequenceNumber sequence, ValueKind kind, ByteView key, ByteView value) {
+    if (kind == ValueKind::RangeDeletion) {
+        AddRangeDeletion(sequence, key, value);
+        return;
+    }
     const std::byte* const entry = EncodeMemTableEntry(
         arena_, sequence, kind, key, value, EncodedMemTableEntrySize(key, value), false);
     table_.Insert(entry);
@@ -89,26 +121,44 @@ void MemTable::Add(SequenceNumber sequence, ValueKind kind, ByteView key, ByteVi
 
 void MemTable::AddConcurrent(SequenceNumber sequence, ValueKind kind, ByteView key,
                              ByteView value) {
+    if (kind == ValueKind::RangeDeletion) {
+        AddRangeDeletion(sequence, key, value);
+        return;
+    }
     const std::byte* const entry = EncodeMemTableEntry(
         arena_, sequence, kind, key, value, EncodedMemTableEntrySize(key, value), true);
     table_.InsertConcurrently(entry);
 }
 
 MemTableLookup MemTable::Lookup(const LookupKey& key) const {
+    SequenceNumber tomb_seq = 0;
+    if (has_range_deletions_.load(std::memory_order_acquire)) {
+        const SequenceNumber snapshot =
+            DecodeInternalKeySequence(DecodeInternalKeyTrailer(key.internal_key()));
+        const auto tombstones = GetRangeTombstoneList();
+        tomb_seq = tombstones->MaxCoveringTombstoneSeq(key.user_key(), snapshot);
+    }
+
     // Descending sequence order skips versions newer than the lookup's sequence.
     // A lower-bound result still needs equality on the user-key portion.
     Table::Iterator iterator(table_);
     iterator.Seek(key.internal_key());
-    if (!iterator.valid()) {
-        return {};
+    if (iterator.valid()) {
+        const MemTableEntryView entry = DecodeMemTableEntry(iterator.entry());
+        if (MatchesMemTableUserKey(entry_comparator_.user_comparator(), entry.internal_key,
+                                   key.user_key())) {
+            const SequenceNumber entry_seq =
+                DecodeInternalKeySequence(DecodeInternalKeyTrailer(entry.internal_key));
+            if (tomb_seq > entry_seq) {
+                return {.kind = MemTableLookupKind::Deletion, .value = {}};
+            }
+            return ClassifyMemTableEntry(entry);
+        }
     }
-
-    const MemTableEntryView entry = DecodeMemTableEntry(iterator.entry());
-    if (!MatchesMemTableUserKey(entry_comparator_.user_comparator(), entry.internal_key,
-                                key.user_key())) {
-        return {};
+    if (tomb_seq > 0) {
+        return {.kind = MemTableLookupKind::Deletion, .value = {}};
     }
-    return ClassifyMemTableEntry(entry);
+    return {};
 }
 
 int MemTable::EntryComparator::operator()(const std::byte* left,

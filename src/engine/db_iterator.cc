@@ -32,14 +32,16 @@ DbIterator::DbIterator(std::unique_ptr<InternalIterator> internal,
                        const Comparator& user_comparator, SequenceNumber sequence,
                        ReadSampling sampling, std::optional<std::vector<std::byte>> lower_bound,
                        std::optional<std::vector<std::byte>> upper_bound,
-                       const PrefixExtractor* prefix_extractor) noexcept
+                       const PrefixExtractor* prefix_extractor,
+                       RangeDeletionProbe range_del_probe) noexcept
     : internal_(std::move(internal)),
       user_comparator_(&user_comparator),
       sequence_(sequence),
       lower_bound_(std::move(lower_bound)),
       upper_bound_(std::move(upper_bound)),
       prefix_extractor_(prefix_extractor),
-      sampling_(std::move(sampling)) {
+      sampling_(std::move(sampling)),
+      range_del_probe_(std::move(range_del_probe)) {
     if (lower_bound_.has_value() && upper_bound_.has_value() &&
         user_comparator_->Compare(*lower_bound_, *upper_bound_) >= 0) {
         empty_range_ = true;
@@ -252,6 +254,17 @@ Result<bool> DbIterator::PositionBeforeCurrentUser() {
     return true;
 }
 
+Result<bool> DbIterator::IsCoveredByRangeDeletion(const InternalKeyView& entry) {
+    if (!range_del_probe_) {
+        return false;
+    }
+    const Result<SequenceNumber> tomb_seq = range_del_probe_(entry.user_key);
+    if (!tomb_seq.has_value()) {
+        return std::unexpected(tomb_seq.error());
+    }
+    return *tomb_seq > entry.sequence;
+}
+
 // While skipping, saved_key_ holds the user key whose entries are skipped.
 Status DbIterator::FindNextUserEntry(bool skipping) {
     while (internal_->valid()) {
@@ -263,7 +276,11 @@ Status DbIterator::FindNextUserEntry(bool skipping) {
             break;
         }
         CountRead(internal_->key(), internal_->value());
-        if (ConsiderNextEntry(*parsed, skipping)) {
+        const Result<bool> found = ConsiderNextEntry(*parsed, skipping);
+        if (!found.has_value()) {
+            return Fail(found.error());
+        }
+        if (*found) {
             return {};
         }
         const Status moved = internal_->Next();
@@ -276,13 +293,22 @@ Status DbIterator::FindNextUserEntry(bool skipping) {
     return {};
 }
 
-bool DbIterator::ConsiderNextEntry(const InternalKeyView& entry, bool& skipping) {
+Result<bool> DbIterator::ConsiderNextEntry(const InternalKeyView& entry, bool& skipping) {
     if (entry.sequence <= sequence_) {
         if (entry.kind == ValueKind::Deletion) {
             Assign(saved_key_, entry.user_key);
             skipping = true;
         } else if (!skipping ||
                    user_comparator_->Compare(entry.user_key, AsBytes(saved_key_)) > 0) {
+            const Result<bool> covered = IsCoveredByRangeDeletion(entry);
+            if (!covered.has_value()) {
+                return std::unexpected(covered.error());
+            }
+            if (*covered) {
+                Assign(saved_key_, entry.user_key);
+                skipping = true;
+                return false;
+            }
             valid_ = true;
             saved_key_.clear();
             return true;
@@ -304,7 +330,11 @@ Status DbIterator::FindPrevUserEntry() {
             break;
         }
         CountRead(internal_->key(), internal_->value());
-        if (ConsiderPreviousEntry(*parsed, kind)) {
+        const Result<bool> done = ConsiderPreviousEntry(*parsed, kind);
+        if (!done.has_value()) {
+            return Fail(done.error());
+        }
+        if (*done) {
             break;
         }
         const Status moved = internal_->Prev();
@@ -316,13 +346,23 @@ Status DbIterator::FindPrevUserEntry() {
     return {};
 }
 
-bool DbIterator::ConsiderPreviousEntry(const InternalKeyView& entry, ValueKind& kind) {
+Result<bool> DbIterator::ConsiderPreviousEntry(const InternalKeyView& entry, ValueKind& kind) {
     if (entry.sequence <= sequence_) {
         if (kind != ValueKind::Deletion &&
             user_comparator_->Compare(entry.user_key, AsBytes(saved_key_)) < 0) {
             return true;
         }
-        kind = entry.kind;
+        ValueKind effective_kind = entry.kind;
+        if (effective_kind != ValueKind::Deletion) {
+            const Result<bool> covered = IsCoveredByRangeDeletion(entry);
+            if (!covered.has_value()) {
+                return std::unexpected(covered.error());
+            }
+            if (*covered) {
+                effective_kind = ValueKind::Deletion;
+            }
+        }
+        kind = effective_kind;
         if (kind == ValueKind::Deletion) {
             saved_key_.clear();
             saved_value_.clear();

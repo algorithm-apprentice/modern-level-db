@@ -27,6 +27,7 @@ CASES=(
   "write_batch_check.c|--unsigned-overflow-check --unwindset main.0:21,ValidateBatchRecords.0:6,ConsumeVarint32Checked.0:6,ConsumeVarint32Trusted.0:6,main.1:6"
   "full_filter_check.c|--unsigned-overflow-check --unwind 5"
   "table_format_and_internal_key_check.c|--unsigned-overflow-check --unwindset EncodeVarint64.0:11,ConsumeVarint64.0:11,DecodeFixed64.0:9,DecodeFooter.0:41,CompareBytewise.0:5,InitSymInternalKey.0:5,main.0:49"
+  "range_tombstone_check.c|--unsigned-overflow-check --unwind 8"
 )
 
 SELF_TEST=0
@@ -67,4 +68,4 @@ if [ "$SELF_TEST" = "1" ]; then
 fi
 
 echo ""
-echo "ALL CBMC BOUNDED SYMBOLIC VERIFICATION PROOFS PASSED (6/6 codecs)."
+echo "ALL CBMC BOUNDED SYMBOLIC VERIFICATION PROOFS PASSED (7/7 codecs)."

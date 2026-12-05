@@ -71,7 +71,7 @@ private:
         const ValueKind kind = ConsumeValueKindTrusted(remaining_);
         const ByteView key = ConsumeLengthPrefixedTrusted(remaining_);
         ByteView value;
-        if (kind == ValueKind::Value) {
+        if (ValueKindHasValuePayload(kind)) {
             value = ConsumeLengthPrefixedTrusted(remaining_);
         }
         const SequenceNumber sequence = sequence_ + index_;
@@ -101,6 +101,7 @@ public:
     // Inputs are copied and must not refer to this batch's private encoding.
     void Put(ByteView key, ByteView value);
     void Delete(ByteView key);
+    void DeleteRange(ByteView begin, ByteView end);
     void Append(const EncodedWriteBatch& source);
     // Stores the caller-reserved starting sequence without an exhaustion policy.
     void SetSequence(SequenceNumber sequence) noexcept {

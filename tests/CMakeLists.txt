@@ -56,6 +56,7 @@ add_executable(
   unit/engine/write_buffer_state_test.cc
   unit/engine/write_path_test.cc
   unit/format/internal_key_test.cc
+  unit/format/range_tombstone_test.cc
   unit/format/wal_format_test.cc
   unit/format/write_batch_test.cc
   unit/memory/arena_test.cc

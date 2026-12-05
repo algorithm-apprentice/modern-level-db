@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "format/internal_key.h"
+#include "format/range_tombstone.h"
 #include "modern_leveldb/base/bytes.h"
 #include "modern_leveldb/base/prefix_extractor.h"
 #include "modern_leveldb/base/result.h"
@@ -39,6 +40,9 @@ struct TableOptions {
     // Non-owning; when set alongside filter_policy, loads a matching prefix
     // Bloom filter keyed by the extractor's Name() if present in the table.
     const PrefixExtractor* prefix_extractor = nullptr;
+    // When true, inspects the metaindex for `"modern_leveldb.range_del"` even
+    // when filter_policy is nullopt.
+    bool load_range_deletions = false;
 };
 
 struct TableReadOptions {
@@ -117,6 +121,16 @@ public:
     [[nodiscard]] Result<std::uint64_t> ApproximateOffsetOf(
         const ByteView& key, const TableReadOptions& options = {}) const;
 
+    // Returns whether this table contains any range deletions.
+    [[nodiscard]] bool has_range_deletions() const noexcept { return range_tombstones_ != nullptr; }
+
+    // Returns the table's immutable fragmented range tombstone list, or nullptr
+    // when the table has no `"modern_leveldb.range_del"` block.
+    [[nodiscard]] std::shared_ptr<const FragmentedRangeTombstoneList> range_tombstones()
+        const noexcept {
+        return range_tombstones_;
+    }
+
 private:
     Table(std::unique_ptr<RandomAccessFile> file, std::uint64_t blocks_end,
           const InternalKeyComparator& comparator, BlockKeyFormat block_key_format,
@@ -127,9 +141,11 @@ private:
           std::optional<FilterBlockMetadata> cached_filter_meta,
           std::optional<FullFilterMetadata> cached_full_filter_meta,
           std::optional<BlockHandle> cached_prefix_filter_handle,
-          std::optional<FullFilterMetadata> cached_prefix_filter_meta, BlockCache* block_cache,
-          std::uint64_t cache_id, std::uint64_t meta_cache_id) noexcept;
+          std::optional<FullFilterMetadata> cached_prefix_filter_meta,
+          std::shared_ptr<const FragmentedRangeTombstoneList> range_tombstones,
+          BlockCache* block_cache, std::uint64_t cache_id, std::uint64_t meta_cache_id) noexcept;
 
+    [[nodiscard]] SequenceNumber RangeTombstoneSeq(const LookupKey& key) const noexcept;
     [[nodiscard]] Result<BlockReference> ReadIndexBlock(const TableReadOptions& options) const;
     [[nodiscard]] Result<BlockReference> ReadCachedFullFilterBlock(
         std::uint64_t key_offset, BlockHandle handle, const FullFilterMetadata& expected_meta,
@@ -141,9 +157,12 @@ private:
     [[nodiscard]] Result<BlockReference> ReadDataBlock(BlockHandle handle,
                                                        const TableReadOptions& options) const;
     [[nodiscard]] Result<TableLookupKind> LookupDataBlock(const Block& block, const LookupKey& key,
-                                                          std::vector<std::byte>& value) const;
-    [[nodiscard]] Result<TableLookupKind> LookupInBlockIterator(
-        Block::Iterator& entry, const LookupKey& key, std::vector<std::byte>& value) const;
+                                                          std::vector<std::byte>& value,
+                                                          SequenceNumber tomb_seq) const;
+    [[nodiscard]] Result<TableLookupKind> LookupInBlockIterator(Block::Iterator& entry,
+                                                                const LookupKey& key,
+                                                                std::vector<std::byte>& value,
+                                                                SequenceNumber tomb_seq) const;
 
     std::unique_ptr<RandomAccessFile> file_;
     // Offset of the footer, which follows every block.
@@ -161,6 +180,7 @@ private:
     std::optional<FullFilterMetadata> cached_full_filter_meta_;
     std::optional<BlockHandle> cached_prefix_filter_handle_;
     std::optional<FullFilterMetadata> cached_prefix_filter_meta_;
+    std::shared_ptr<const FragmentedRangeTombstoneList> range_tombstones_;
     BlockCache* block_cache_;
     std::uint64_t cache_id_;
     std::uint64_t meta_cache_id_;

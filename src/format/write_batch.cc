@@ -34,7 +34,7 @@ Status ValidateBatchRecord(ByteView& remaining) {
     if (!key.has_value()) {
         return std::unexpected(key.error());
     }
-    if (kind == ValueKind::Value) {
+    if (ValueKindHasValuePayload(kind)) {
         Result<ByteView> value = ConsumeLengthPrefixed(remaining);
         if (!value.has_value()) {
             return std::unexpected(value.error());
@@ -62,7 +62,7 @@ std::size_t EncodedRecordSize(ValueKind kind, ByteView key, ByteView value) noex
     const auto key_length = static_cast<std::uint32_t>(key.size());
     const auto value_length = static_cast<std::uint32_t>(value.size());
     return 1 + VarintLengthTrusted(key_length) + key.size() +
-           (kind == ValueKind::Value ? VarintLengthTrusted(value_length) + value.size() : 0);
+           (ValueKindHasValuePayload(kind) ? VarintLengthTrusted(value_length) + value.size() : 0);
 }
 
 void EncodeTrustedBatchRecord(MutableByteView& output, ValueKind kind, ByteView key,
@@ -70,7 +70,7 @@ void EncodeTrustedBatchRecord(MutableByteView& output, ValueKind kind, ByteView 
     output.front() = static_cast<std::byte>(kind);
     output = output.subspan(1);
     EncodeLengthPrefixedTrusted(output, key);
-    if (kind == ValueKind::Value) {
+    if (ValueKindHasValuePayload(kind)) {
         EncodeLengthPrefixedTrusted(output, value);
     }
 }
@@ -136,6 +136,10 @@ void EncodedWriteBatch::Put(ByteView key, ByteView value) {
 }
 
 void EncodedWriteBatch::Delete(ByteView key) { AppendRecord(ValueKind::Deletion, key, {}); }
+
+void EncodedWriteBatch::DeleteRange(ByteView begin, ByteView end) {
+    AppendRecord(ValueKind::RangeDeletion, begin, end);
+}
 
 void EncodedWriteBatch::Append(const EncodedWriteBatch& source) {
     const std::uint32_t source_count = source.count();

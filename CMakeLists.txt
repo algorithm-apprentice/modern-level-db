@@ -108,6 +108,7 @@ set(
     src/engine/write_buffer_state.cc
     src/engine/write_path.cc
     src/format/internal_key.cc
+    src/format/range_tombstone.cc
     src/format/wal_format.cc
     src/format/write_batch.cc
     src/memory/arena.cc

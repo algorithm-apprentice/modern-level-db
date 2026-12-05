@@ -20,6 +20,7 @@
 #include "engine/database.h"
 #include "engine/iterators.h"
 #include "engine/lookup.h"
+#include "format/range_tombstone.h"
 #include "metadata/version.h"
 
 namespace modern_leveldb {
@@ -29,6 +30,119 @@ TableReadOptions ReadOptionsFor(const DatabaseEngineReadOptions& options) {
     TableReadOptions read_options;
     read_options.fill_cache = options.fill_cache;
     return read_options;
+}
+
+RangeDeletionProbe MakeRangeDeletionProbe(
+    const MemTable& mutable_memtable,
+    std::span<const std::shared_ptr<const MemTable>> immutables,
+    std::shared_ptr<const Version> version, TableCache& table_cache,
+    const InternalKeyComparator& comparator, SequenceNumber sequence) {
+    RangeDelAggregator memtable_rdels;
+    memtable_rdels.AddTombstones(mutable_memtable.GetRangeTombstoneList());
+    for (const auto& imm : immutables) {
+        memtable_rdels.AddTombstones(imm->GetRangeTombstoneList());
+    }
+    bool has_files = false;
+    for (std::uint32_t level = 0; level < NumLevels; ++level) {
+        if (!version->files(level).empty()) {
+            has_files = true;
+            break;
+        }
+    }
+    if (memtable_rdels.empty() && !has_files) {
+        return {};
+    }
+
+    struct L0CacheEntry {
+        bool loaded = false;
+        std::shared_ptr<const FragmentedRangeTombstoneList> rdels;
+    };
+    struct LevelCacheEntry {
+        const FileMetadata* file = nullptr;
+        std::shared_ptr<const FragmentedRangeTombstoneList> rdels;
+    };
+    struct ProbeState {
+        RangeDelAggregator memtable_rdels;
+        std::shared_ptr<const Version> version;
+        TableCache* table_cache;
+        const InternalKeyComparator* comparator;
+        SequenceNumber sequence;
+        std::vector<L0CacheEntry> l0_cache;
+        std::array<LevelCacheEntry, NumLevels> level_cache{};
+    };
+    auto state = std::make_shared<ProbeState>();
+    state->memtable_rdels = std::move(memtable_rdels);
+    state->version = std::move(version);
+    state->table_cache = &table_cache;
+    state->comparator = &comparator;
+    state->sequence = sequence;
+    state->l0_cache.resize(state->version->files(0).size());
+
+    return [state = std::move(state)](const ByteView& user_key) -> Result<SequenceNumber> {
+        const Comparator& user_cmp = state->comparator->user_comparator();
+        SequenceNumber max_seq =
+            state->memtable_rdels.MaxCoveringTombstoneSeq(user_key, state->sequence);
+
+        const auto l0_files = state->version->files(0);
+        for (std::size_t i = 0; i < l0_files.size(); ++i) {
+            const FileMetadata& file = *l0_files[i];
+            if (user_cmp.Compare(user_key, file.smallest.user_key()) < 0 ||
+                user_cmp.Compare(user_key, file.largest.user_key()) > 0) {
+                continue;
+            }
+            L0CacheEntry& cached = state->l0_cache[i];
+            if (!cached.loaded) {
+                Result<TableCache::Handle> opened =
+                    state->table_cache->Find(file.number, file.file_size);
+                if (!opened.has_value()) {
+                    return std::unexpected(std::move(opened).error());
+                }
+                cached.rdels = (**opened).range_tombstones();
+                cached.loaded = true;
+            }
+            if (cached.rdels != nullptr) {
+                const SequenceNumber seq =
+                    cached.rdels->MaxCoveringTombstoneSeq(user_key, state->sequence);
+                if (seq > max_seq) {
+                    max_seq = seq;
+                }
+            }
+        }
+
+        const LookupKey lookup = LookupKey::CreateTrusted(user_key, state->sequence);
+        for (std::uint32_t level = 1; level < NumLevels; ++level) {
+            const auto files = state->version->files(level);
+            if (files.empty()) {
+                continue;
+            }
+            const auto found = std::ranges::partition_point(files, [&](const Version::File& f) {
+                return state->comparator->Compare(f->largest.encoded(), lookup.internal_key()) < 0;
+            });
+            if (found == files.end() ||
+                user_cmp.Compare(user_key, (*found)->smallest.user_key()) < 0) {
+                continue;
+            }
+            const FileMetadata* file = found->get();
+            LevelCacheEntry& cached = state->level_cache[level];
+            if (cached.file != file) {
+                Result<TableCache::Handle> opened =
+                    state->table_cache->Find(file->number, file->file_size);
+                if (!opened.has_value()) {
+                    return std::unexpected(std::move(opened).error());
+                }
+                cached.rdels = (**opened).range_tombstones();
+                cached.file = file;
+            }
+            if (cached.rdels != nullptr) {
+                const SequenceNumber seq =
+                    cached.rdels->MaxCoveringTombstoneSeq(user_key, state->sequence);
+                if (seq > max_seq) {
+                    max_seq = seq;
+                }
+            }
+        }
+        return max_seq;
+    };
 }
 
 Result<std::uint64_t> LevelFileBytes(std::span<const Version::File> files, std::uint32_t level) {
@@ -464,9 +578,13 @@ std::unique_ptr<DbIterator> DatabaseEngine::NewIterator(const DatabaseEngineRead
     sampling.sample = [this](ByteView internal_key) { RecordReadSample(internal_key); };
     const PrefixExtractor* const active_prefix_extractor =
         options.prefix_same_as_start ? policy_.table_options.prefix_extractor : nullptr;
-    return std::make_unique<DbIterator>(std::move(internal), comparator_.user_comparator(),
-                                        sequence, std::move(sampling), std::move(owned_lower),
-                                        std::move(owned_upper), active_prefix_extractor);
+    RangeDeletionProbe range_del_probe = MakeRangeDeletionProbe(
+        *sources->mutable_memtable, sources->immutable_owners(), sources->version, table_cache_,
+        comparator_, sequence);
+    return std::make_unique<DbIterator>(
+        std::move(internal), comparator_.user_comparator(), sequence, std::move(sampling),
+        std::move(owned_lower), std::move(owned_upper), active_prefix_extractor,
+        std::move(range_del_probe));
 }
 
 void DatabaseEngine::RecordReadSample(ByteView internal_key) {

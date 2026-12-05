@@ -107,27 +107,31 @@ public:
         const auto found = std::ranges::partition_point(files_, [&](const Version::File& file) {
             return comparator_->Compare(file->largest.encoded(), target) < 0;
         });
-        if (found == files_.end()) {
-            Close();
-            return {};
+        auto index = static_cast<std::size_t>(found - files_.begin());
+        while (index < files_.size()) {
+            const Status opened = Open(index);
+            if (!opened.has_value()) {
+                return opened;
+            }
+            const Result<bool> may_match = (**table_).PrefixMayMatch(prefix, options_);
+            if (!may_match.has_value()) {
+                return Fail(may_match.error());
+            }
+            if (!*may_match) {
+                if ((**table_).has_range_deletions()) {
+                    ++index;
+                    continue;
+                }
+                // Prefix-order contiguity guarantees no subsequent non-overlapping
+                // file can hold `prefix` once the first file with largest >= target
+                // proves `prefix` is absent.
+                Close();
+                return {};
+            }
+            return SeekInOpenFile(target, index);
         }
-        const auto index = static_cast<std::size_t>(found - files_.begin());
-        const Status opened = Open(index);
-        if (!opened.has_value()) {
-            return opened;
-        }
-        const Result<bool> may_match = (**table_).PrefixMayMatch(prefix, options_);
-        if (!may_match.has_value()) {
-            return Fail(may_match.error());
-        }
-        if (!*may_match) {
-            // Prefix-order contiguity guarantees no subsequent non-overlapping
-            // file can hold `prefix` once the first file with largest >= target
-            // proves `prefix` is absent.
-            Close();
-            return {};
-        }
-        return SeekInOpenFile(target, index);
+        Close();
+        return {};
     }
 
     [[nodiscard]] Status Next() override {
@@ -178,6 +182,9 @@ private:
             return Fail(first.error());
         }
         if (!entries_->valid()) {
+            if ((**table_).has_range_deletions()) {
+                return EnterAfter(index);
+            }
             return Fail(EmptyTable(index));
         }
         return EnterAfter(index);
@@ -194,23 +201,40 @@ private:
     }
 
     [[nodiscard]] Status Enter(std::size_t index, Edge edge) {
-        const Status opened = Open(index);
-        if (!opened.has_value()) {
-            return opened;
+        while (true) {
+            const Status opened = Open(index);
+            if (!opened.has_value()) {
+                return opened;
+            }
+            Status positioned;
+            if (edge == Edge::First) {
+                positioned = entries_->SeekToFirst();
+            } else {
+                positioned = entries_->SeekToLast();
+            }
+            if (!positioned.has_value()) {
+                return Fail(positioned.error());
+            }
+            if (entries_->valid()) {
+                return {};
+            }
+            if (!(**table_).has_range_deletions()) {
+                return Fail(EmptyTable(index));
+            }
+            if (edge == Edge::First) {
+                if (index + 1 == files_.size()) {
+                    Close();
+                    return {};
+                }
+                ++index;
+            } else {
+                if (index == 0) {
+                    Close();
+                    return {};
+                }
+                --index;
+            }
         }
-        Status positioned;
-        if (edge == Edge::First) {
-            positioned = entries_->SeekToFirst();
-        } else {
-            positioned = entries_->SeekToLast();
-        }
-        if (!positioned.has_value()) {
-            return Fail(positioned.error());
-        }
-        if (!entries_->valid()) {
-            return Fail(EmptyTable(index));
-        }
-        return {};
     }
 
     // Opens the table of the file at `index` unless it is open.

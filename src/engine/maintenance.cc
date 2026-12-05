@@ -768,7 +768,8 @@ Status RunRepair(FileSystem& file_system, const DatabaseEngineOptions& options,
             .filter_policy = options.table_options.filter_policy,
             .block_cache = &block_cache,
             .cache_index_and_filter_blocks = false,
-            .prefix_extractor = options.table_options.prefix_extractor};
+            .prefix_extractor = options.table_options.prefix_extractor,
+            .load_range_deletions = true};
         TableCache table_cache(file_system, directory, comparator, read_options, 64, false);
         std::vector<SalvagedTable> salvaged;
 

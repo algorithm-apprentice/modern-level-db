@@ -88,6 +88,24 @@ Status TableBuilder::AddTrusted(ByteView key, ByteView value) {
     return AddValid(key, value);
 }
 
+Status TableBuilder::AddRangeDeletion(ByteView begin, ByteView end, SequenceNumber sequence) {
+    if (finished_) {
+        return std::unexpected(Error::InvalidArgument("table builder is finished"));
+    }
+    if (first_error_.has_value()) {
+        return FirstError();
+    }
+    if (sequence > MaxSequenceNumber) {
+        return std::unexpected(Error::InvalidArgument("range deletion sequence exceeds limit"));
+    }
+    if (comparator_->user_comparator().Compare(begin, end) < 0) {
+        range_deletions_.push_back({.start = std::vector<std::byte>(begin.begin(), begin.end()),
+                                    .end = std::vector<std::byte>(end.begin(), end.end()),
+                                    .sequence = sequence});
+    }
+    return {};
+}
+
 Status TableBuilder::AddValid(ByteView key, ByteView value) {
     if (!AddFilterKey(key)) {
         return FirstError();
@@ -248,9 +266,39 @@ void TableBuilder::AddFilterIndexEntry(BlockBuilder& metaindex) {
     }
 }
 
+void TableBuilder::AddRangeDeletionIndexEntry(BlockBuilder& metaindex) {
+    if (first_error_.has_value() || range_deletions_.empty()) {
+        return;
+    }
+    const Comparator& user_cmp = comparator_->user_comparator();
+    std::ranges::sort(range_deletions_, [&](const RangeTombstone& a, const RangeTombstone& b) {
+        const int cmp = user_cmp.Compare(a.start, b.start);
+        if (cmp != 0) {
+            return cmp < 0;
+        }
+        return a.sequence > b.sequence;
+    });
+    BlockBuilder range_del_block(1);
+    std::vector<std::byte> internal_key_buf;
+    for (const RangeTombstone& t : range_deletions_) {
+        internal_key_buf.resize(t.start.size() + InternalKeyTrailerSize);
+        MutableByteView out(internal_key_buf);
+        EncodeInternalKeyTrusted(out, t.start, t.sequence, ValueKind::RangeDeletion);
+        range_del_block.Add(internal_key_buf, t.end);
+    }
+    BlockHandle range_del_handle{};
+    WriteBlock(range_del_block.Finish(), range_del_handle);
+    if (!first_error_.has_value()) {
+        std::vector<std::byte> encoded_handle;
+        AppendBlockHandle(encoded_handle, range_del_handle);
+        metaindex.Add(AsBytes(RangeDelMetaKey), encoded_handle);
+    }
+}
+
 BlockHandle TableBuilder::WriteMetaindex() {
     BlockBuilder metaindex(restart_interval_);
     AddFilterIndexEntry(metaindex);
+    AddRangeDeletionIndexEntry(metaindex);
     BlockHandle handle{};
     WriteBlock(metaindex.Finish(), handle);
     return handle;

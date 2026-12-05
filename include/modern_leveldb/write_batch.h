@@ -29,6 +29,9 @@ public:
     // moved-from batch. Clear is a no-op and ApproximateSize returns zero in that state.
     [[nodiscard]] Status Put(ByteView key, ByteView value);
     [[nodiscard]] Status Delete(ByteView key);
+    // Deletes all keys in the half-open user-key range [begin, end).
+    // Empty or inverted ranges (begin >= end under the database comparator) are no-ops.
+    [[nodiscard]] Status DeleteRange(ByteView begin, ByteView end);
     [[nodiscard]] Status Append(const WriteBatch& source);
     void Clear() noexcept;
     [[nodiscard]] std::size_t ApproximateSize() const noexcept;

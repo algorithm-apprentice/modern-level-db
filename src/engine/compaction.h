@@ -16,6 +16,7 @@
 #include "engine/rate_limiter.h"
 #include "engine/table_cache.h"
 #include "format/internal_key.h"
+#include "format/range_tombstone.h"
 #include "metadata/version_edit.h"
 #include "modern_leveldb/base/bytes.h"
 #include "modern_leveldb/base/comparator.h"
@@ -106,7 +107,8 @@ std::unique_ptr<InternalIterator> NewCompactionIterator(
     FileSystem& file_system, const std::filesystem::path& directory,
     const InternalKeyComparator& comparator, const CompactionOptions& options,
     TableCache& table_cache, const Compaction& compaction, InternalIterator& input,
-    SequenceNumber smallest_snapshot, const CompactionHooks& hooks);
+    SequenceNumber smallest_snapshot, const CompactionHooks& hooks,
+    const FragmentedRangeTombstoneList* range_tombstones = nullptr);
 
 // Plans and executes up to options.max_subcompactions disjoint user-key ranges
 // in parallel over internal-key SSTables, syncing the directory once and

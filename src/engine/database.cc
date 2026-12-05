@@ -59,7 +59,8 @@ TableOptions ReadTableOptions(const DatabaseEngineOptions& options, BlockCache* 
         .filter_policy = options.table_options.filter_policy,
         .block_cache = block_cache,
         .cache_index_and_filter_blocks = options.cache_index_and_filter_blocks,
-        .prefix_extractor = options.table_options.prefix_extractor};
+        .prefix_extractor = options.table_options.prefix_extractor,
+        .load_range_deletions = true};
     return table_options;
 }
 
