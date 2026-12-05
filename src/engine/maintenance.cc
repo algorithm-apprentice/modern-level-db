@@ -20,6 +20,7 @@
 #include "engine/table_cache.h"
 #include "engine/write_path.h"
 #include "format/internal_key.h"
+#include "format/range_tombstone.h"
 #include "format/write_batch.h"
 #include "memory/memtable.h"
 #include "metadata/filenames.h"
@@ -200,6 +201,31 @@ struct TableScanSummary {
     std::vector<std::byte> largest;
 };
 
+void ExtendBoundsWithRangeTombstones(const FragmentedRangeTombstoneList* rdels,
+                                     const InternalKeyComparator& comparator,
+                                     std::vector<std::byte>& smallest,
+                                     std::vector<std::byte>& largest,
+                                     SequenceNumber& max_sequence) {
+    if (rdels == nullptr) {
+        return;
+    }
+    const InternalKey rdel_smallest = TakeTrusted(
+        InternalKey::Create(rdels->smallest_user_key(), MaxSequenceNumber, SeekValueKind));
+    const InternalKey rdel_largest = TakeTrusted(InternalKey::Create(
+        rdels->largest_user_key(), MaxSequenceNumber, ValueKind::RangeDeletion));
+    if (smallest.empty() || comparator.Compare(rdel_smallest.encoded(), smallest) < 0) {
+        const ByteView enc = rdel_smallest.encoded();
+        smallest.assign(enc.begin(), enc.end());
+    }
+    if (largest.empty() || comparator.Compare(rdel_largest.encoded(), largest) > 0) {
+        const ByteView enc = rdel_largest.encoded();
+        largest.assign(enc.begin(), enc.end());
+    }
+    for (std::size_t i = 0; i < rdels->fragment_count(); ++i) {
+        max_sequence = std::max(max_sequence, rdels->fragment_sequences(i).front());
+    }
+}
+
 Result<TableScanSummary> ScanTableEntries(const Table& table,
                                           const InternalKeyComparator& comparator) {
     TableScanSummary summary;
@@ -227,6 +253,8 @@ Result<TableScanSummary> ScanTableEntries(const Table& table,
         }
         summary.clean = false;
     }
+    ExtendBoundsWithRangeTombstones(table.range_tombstones().get(), comparator, summary.smallest,
+                                    summary.largest, summary.max_sequence);
     return summary;
 }
 
@@ -270,6 +298,18 @@ Result<FileMetadata> RewriteSalvagedPrefix(FileSystem& file_system,
         if (!moved.has_value()) {
             write_status = std::move(moved);
         } else if (write_status.has_value()) {
+            if (const auto rdels = source.range_tombstones(); rdels != nullptr) {
+                for (std::size_t i = 0; i < rdels->fragment_count(); ++i) {
+                    const ByteView start = rdels->fragment_start(i);
+                    const ByteView end = rdels->fragment_end(i);
+                    for (const SequenceNumber seq : rdels->fragment_sequences(i)) {
+                        static_cast<void>(builder.AddRangeDeletion(start, end, seq));
+                    }
+                }
+                SequenceNumber ignored_seq = 0;
+                ExtendBoundsWithRangeTombstones(rdels.get(), comparator, smallest, largest,
+                                                ignored_seq);
+            }
             write_status = builder.Finish();
             size = builder.file_size();
         }
@@ -334,7 +374,8 @@ Status SalvageTable(FileSystem& file_system, const std::filesystem::path& direct
     if (!summary.has_value()) {
         return std::unexpected(std::move(summary).error());
     }
-    if (filters_intact && summary->clean && summary->valid_count > 0) {
+    const bool has_data = summary->valid_count > 0 || (**table).has_range_deletions();
+    if (filters_intact && summary->clean && has_data) {
         max_sequence = std::max(max_sequence, summary->max_sequence);
         SalvagedTable entry{
             .metadata = MakeTableMetadata(table_number, *size, summary->smallest, summary->largest),
@@ -343,7 +384,7 @@ Status SalvageTable(FileSystem& file_system, const std::filesystem::path& direct
         return {};
     }
     files_to_archive.push_back(path);
-    if (summary->valid_count == 0) {
+    if (!has_data) {
         return {};
     }
     const Result<std::uint64_t> output_number = AllocateFileNumber(max_file_number);
@@ -376,6 +417,16 @@ Status MergeOverlappingComponent(FileSystem& file_system, const std::filesystem:
                                  std::vector<std::filesystem::path>& created_files,
                                  std::vector<std::filesystem::path>& intermediate_files,
                                  std::vector<std::filesystem::path>& files_to_archive) {
+    RangeDelAggregator rdel_agg;
+    for (const SalvagedTable& table : component) {
+        Result<TableCache::Handle> opened =
+            table_cache.Find(table.metadata.number, table.metadata.file_size);
+        if (!opened.has_value()) {
+            return std::unexpected(std::move(opened).error());
+        }
+        rdel_agg.AddTombstones((**opened).range_tombstones());
+    }
+
     VersionEdit edit;
     for (const SalvagedTable& table : component) {
         static_cast<void>(edit.AddFile(0, table.metadata));
@@ -424,6 +475,10 @@ Status MergeOverlappingComponent(FileSystem& file_system, const std::filesystem:
     while (moved.has_value() && merged->valid()) {
         const ByteView key = merged->key();
         const InternalKeyView parsed = TakeTrusted(ParseInternalKey(key));
+        if (rdel_agg.IsCovered(parsed.user_key, parsed.sequence, MaxSequenceNumber)) {
+            moved = merged->Next();
+            continue;
+        }
         const bool same_user_key =
             last_user_key.has_value() &&
             comparator.user_comparator().Compare(*last_user_key, parsed.user_key) == 0;
@@ -465,8 +520,10 @@ Status MergeOverlappingComponent(FileSystem& file_system, const std::filesystem:
         abort_open_output();
         return moved;
     }
-    if (const Status finished = finish_open_output(); !finished.has_value()) {
-        return finished;
+    if (builder != nullptr) {
+        if (const Status finished = finish_open_output(); !finished.has_value()) {
+            return finished;
+        }
     }
 
     for (const SalvagedTable& table : component) {

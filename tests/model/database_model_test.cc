@@ -176,5 +176,182 @@ TEST(DatabaseModelTest, MatchesModelWithPhase5FeaturesAndRepair) {
     }
 }
 
+TEST(DatabaseModelTest, MatchesModelWithDeleteRangeRibbonReadaheadAndRepair) {
+    for (const bool dynamic_levels : {false, true}) {
+        for (const BloomFilterLayout layout :
+             {BloomFilterLayout::Ribbon, BloomFilterLayout::FullTable}) {
+            SCOPED_TRACE(testing::Message()
+                         << (dynamic_levels ? "dynamic" : "static") << "/"
+                         << (layout == BloomFilterLayout::Ribbon ? "ribbon" : "full"));
+            test_support::TemporaryDirectory directory;
+            auto cache = CreateBlockCacheWithOptions(
+                {.capacity = 256 * 1024, .policy = BlockCachePolicy::Clock});
+            ASSERT_TRUE(cache.has_value());
+
+            Options options;
+            options.create_if_missing = true;
+#if defined(_WIN32)
+            options.allow_weak_namespace_durability = true;
+#endif
+            options.allow_mmap_reads = false;
+            options.write_buffer_size = 64 * 1024;
+            options.block_size = 1024;
+            options.compression = Compression::Snappy;
+            options.bloom_bits_per_key = 10;
+            options.bloom_filter_layout = layout;
+            options.block_cache = std::move(*cache);
+            options.cache_index_and_filter_blocks = true;
+            options.max_subcompactions = 4;
+            options.max_write_buffer_number = 4;
+            options.prefix_extractor = NewFixedPrefixExtractor(4);
+            options.level_compaction_dynamic_level_bytes = dynamic_levels;
+
+            auto opened = Database::Open(options, directory.path());
+            ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+            std::optional<Database> db(std::move(*opened));
+
+            test_support::Model model;
+            std::array<std::optional<Snapshot>, 2> snaps;
+            std::array<test_support::Model, 2> snap_models;
+            std::mt19937_64 rng(dynamic_levels ? 0x91a7ULL : 0x42c3ULL);
+
+            auto make_key = [](std::uint64_t idx) {
+                char buf[32];
+                std::snprintf(buf, sizeof(buf), "p%02u:k%03u", static_cast<unsigned>(idx / 16U),
+                              static_cast<unsigned>(idx % 16U));
+                return std::string(buf);
+            };
+            auto verify_view = [&](const Snapshot* snap, const test_support::Model& expected,
+                                   std::size_t readahead_size) {
+                ReadOptions ro;
+                ro.snapshot = snap;
+                ro.fill_cache = false;
+                ro.readahead_size = readahead_size;
+
+                // Forward & reverse full scans must match exact model.
+                auto it = db->NewIterator(ro);
+                ASSERT_TRUE(it.has_value());
+                ASSERT_TRUE(it->SeekToFirst().has_value());
+                test_support::Entries fwd;
+                while (it->valid()) {
+                    fwd.emplace_back(std::string(AsStringView(it->key())),
+                                     std::string(AsStringView(it->value())));
+                    ASSERT_TRUE(it->Next().has_value());
+                }
+                EXPECT_EQ(fwd, test_support::ExpectedEntries(expected, false));
+
+                ASSERT_TRUE(it->SeekToLast().has_value());
+                test_support::Entries rev;
+                while (it->valid()) {
+                    rev.emplace_back(std::string(AsStringView(it->key())),
+                                     std::string(AsStringView(it->value())));
+                    ASSERT_TRUE(it->Prev().has_value());
+                }
+                EXPECT_EQ(rev, test_support::ExpectedEntries(expected, true));
+            };
+
+            for (std::size_t step = 0; step < 260; ++step) {
+                const std::uint64_t op = rng() % 12U;
+                const std::string k1 = make_key(rng() % 64U);
+                const std::string k2 = make_key(rng() % 64U);
+                if (op <= 3) {
+                    const std::string val(static_cast<std::size_t>((rng() % 512U) + 16U),
+                                          static_cast<char>('a' + (step % 26U)));
+                    ASSERT_TRUE(db->Put(AsBytes(k1), AsBytes(val)).has_value());
+                    model[k1] = val;
+                } else if (op == 4) {
+                    ASSERT_TRUE(db->Delete(AsBytes(k1)).has_value());
+                    model.erase(k1);
+                } else if (op == 5 || op == 6) {
+                    // Half-open DeleteRange (including inverted/empty no-ops).
+                    ASSERT_TRUE(db->DeleteRange(AsBytes(k1), AsBytes(k2)).has_value());
+                    if (k1 < k2) {
+                        model.erase(model.lower_bound(k1), model.lower_bound(k2));
+                    }
+                } else if (op == 7) {
+                    // Atomic WriteBatch mixing DeleteRange + Put resurrection + Delete.
+                    WriteBatch wb;
+                    const std::string val = "res_" + std::to_string(step);
+                    ASSERT_TRUE(wb.DeleteRange(AsBytes(k1), AsBytes(k2)).has_value());
+                    ASSERT_TRUE(wb.Put(AsBytes(k1), AsBytes(val)).has_value());
+                    ASSERT_TRUE(wb.Delete(AsBytes(k2)).has_value());
+                    ASSERT_TRUE(db->Write(wb, {.sync = (step % 11U == 0U)}).has_value());
+                    if (k1 < k2) {
+                        model.erase(model.lower_bound(k1), model.lower_bound(k2));
+                    }
+                    model[k1] = val;
+                    model.erase(k2);
+                } else if (op == 8) {
+                    const std::size_t slot = step % 2U;
+                    snaps[slot].reset();
+                    auto s = db->GetSnapshot();
+                    ASSERT_TRUE(s.has_value());
+                    snaps[slot].emplace(std::move(*s));
+                    snap_models[slot] = model;
+                } else if (op == 9) {
+                    if (step % 2U == 0U) {
+                        ASSERT_TRUE(db->Flush().has_value());
+                    } else {
+                        ASSERT_TRUE(db->CompactRange(std::nullopt, std::nullopt).has_value());
+                    }
+                } else if (op == 10) {
+                    // Point Get + MultiGet + bounded/prefix scan + full scan with readahead.
+                    std::vector<std::string> probe_strs{k1, k2, make_key(0), make_key(63)};
+                    std::vector<ByteView> probe_views;
+                    for (const auto& s : probe_strs) {
+                        probe_views.push_back(AsBytes(s));
+                    }
+                    const auto mg = db->MultiGet(probe_views, {.max_concurrency = 4});
+                    ASSERT_TRUE(mg.has_value());
+                    for (std::size_t i = 0; i < probe_strs.size(); ++i) {
+                        ASSERT_TRUE((*mg)[i].has_value());
+                        const auto it_m = model.find(probe_strs[i]);
+                        EXPECT_EQ((*mg)[i]->has_value(), it_m != model.end());
+                        if (it_m != model.end()) {
+                            EXPECT_EQ(AsStringView(**(*mg)[i]), it_m->second);
+                        }
+                    }
+                    verify_view(nullptr, model, (step % 2U == 0U) ? 0U : 8192U);
+                    for (std::size_t slot = 0; slot < 2; ++slot) {
+                        if (snaps[slot].has_value()) {
+                            verify_view(&*snaps[slot], snap_models[slot], 0U);
+                        }
+                    }
+                } else {
+                    // Close & reopen mid-workload!
+                    snaps[0].reset();
+                    snaps[1].reset();
+                    ASSERT_TRUE(db->Close().has_value());
+                    db.reset();
+                    Options reopen_opts = options;
+                    reopen_opts.create_if_missing = false;
+                    auto reopened = Database::Open(reopen_opts, directory.path());
+                    ASSERT_TRUE(reopened.has_value()) << reopened.error().ToString();
+                    db.emplace(std::move(*reopened));
+                    verify_view(nullptr, model, 8192U);
+                }
+            }
+
+            snaps[0].reset();
+            snaps[1].reset();
+            verify_view(nullptr, model, 0U);
+            ASSERT_TRUE(db->Close().has_value());
+            db.reset();
+
+            // Simulate metadata loss (remove CURRENT), repair offline, and verify DeleteRange
+            // tombstones + Ribbon SSTables survived RepairDatabase with zero resurrection!
+            ASSERT_TRUE(std::filesystem::remove(directory.path() / "CURRENT"));
+            Options repair_opts = options;
+            repair_opts.create_if_missing = false;
+            ASSERT_TRUE(RepairDatabase(repair_opts, directory.path()).has_value());
+            auto after_repair = Database::Open(repair_opts, directory.path());
+            ASSERT_TRUE(after_repair.has_value()) << after_repair.error().ToString();
+            db.emplace(std::move(*after_repair));
+            verify_view(nullptr, model, 8192U);
+            ASSERT_TRUE(db->Close().has_value());
+        }
+    }
+}
+
 }  // namespace
 }  // namespace modern_leveldb

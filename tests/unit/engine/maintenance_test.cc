@@ -1132,5 +1132,131 @@ TEST(MaintenanceTest, RepairDatabaseHandlesIoFaultsAtEveryStepWithoutLeakingOutp
     }
 }
 
+TEST(MaintenanceTest, RepairPreservesRangeTombstonesAcrossOverlapAndCorruptedFilters) {
+    MemoryFileSystem fs;
+    const std::filesystem::path dir = "repair-rdel-ribbon";
+    ASSERT_TRUE(fs.CreateDir(dir).has_value());
+    const InternalKeyComparator icmp(BytewiseComparator());
+
+    // Table 1: point keys a..z @ seq 10.
+    {
+        auto wf = fs.OpenWritable(TableFileName(dir, 1));
+        ASSERT_TRUE(wf.has_value());
+        TableBuilderOptions bopts;
+        bopts.filter_policy = BloomFilterPolicy(10);
+        bopts.filter_layout = FilterLayout::Ribbon;
+        TableBuilder builder(std::move(*wf), icmp, bopts);
+        for (char c = 'a'; c <= 'z'; ++c) {
+            const std::string k(1, c);
+            const auto ik = InternalKey::Create(AsBytes(k), 10, ValueKind::Value).value();
+            ASSERT_TRUE(builder.Add(ik.encoded(), AsBytes("old_" + k)).has_value());
+        }
+        {
+            const auto ik_end = InternalKey::Create(AsBytes("z9"), 10, ValueKind::Value).value();
+            ASSERT_TRUE(builder.Add(ik_end.encoded(), AsBytes("old_z9")).has_value());
+        }
+        // Narrower tombstone strictly inside ["a", "z9"] covers non-extending bounds path!
+        ASSERT_TRUE(builder.AddRangeDeletion(AsBytes("d"), AsBytes("f"), 12).has_value());
+        ASSERT_TRUE(builder.Finish().has_value());
+    }
+
+    // Table 2: range-tombstone-only ["b", "y") @ seq 20 (exercises empty smallest/largest +
+    // has_data via has_range_deletions() + overlap bridging!).
+    {
+        auto wf = fs.OpenWritable(TableFileName(dir, 2));
+        ASSERT_TRUE(wf.has_value());
+        TableBuilderOptions bopts;
+        bopts.filter_policy = BloomFilterPolicy(10);
+        bopts.filter_layout = FilterLayout::Ribbon;
+        TableBuilder builder(std::move(*wf), icmp, bopts);
+        ASSERT_TRUE(builder.AddRangeDeletion(AsBytes("b"), AsBytes("y"), 20).has_value());
+        ASSERT_TRUE(builder.Finish().has_value());
+    }
+
+    // Table 3: point key "m"@30 + wider range tombstone ["a5", "z5")@15 (extends BOTH smallest
+    // and largest beyond point key "m") with a corrupted Ribbon filter (exercises
+    // RewriteSalvagedPrefix preserving range_tombstones()!).
+    {
+        const std::filesystem::path p3 = TableFileName(dir, 3);
+        auto wf = fs.OpenWritable(p3);
+        ASSERT_TRUE(wf.has_value());
+        TableBuilderOptions bopts;
+        bopts.filter_policy = BloomFilterPolicy(10);
+        bopts.filter_layout = FilterLayout::Ribbon;
+        TableBuilder builder(std::move(*wf), icmp, bopts);
+        const auto ik = InternalKey::Create(AsBytes("m"), 30, ValueKind::Value).value();
+        ASSERT_TRUE(builder.Add(ik.encoded(), AsBytes("resurrected_m")).has_value());
+        ASSERT_TRUE(builder.AddRangeDeletion(AsBytes("a5"), AsBytes("z5"), 15).has_value());
+        ASSERT_TRUE(builder.Finish().has_value());
+
+        // Corrupt the Ribbon filter payload byte in Table 3 so Table::Open falls back to no_filter
+        // and triggers RewriteSalvagedPrefix!
+        std::vector<std::byte> raw = fs.Contents(p3).value();
+        const auto footer = DecodeFooter(ByteView(raw).last<FooterSize>()).value();
+        auto meta_raw = DecodeStoredBlock(
+            ByteView(raw).subspan(static_cast<std::size_t>(footer.metaindex.offset),
+                                  static_cast<std::size_t>(footer.metaindex.size) +
+                                      BlockTrailerSize)).value();
+        const auto meta_blk = Block::Create(std::move(meta_raw)).value();
+        Block::Iterator mit(meta_blk, BytewiseComparator());
+        ASSERT_TRUE(mit.Seek(AsBytes("filter.modern_leveldb.FullRibbon1")).has_value() && mit.valid());
+        ByteView hv = mit.value();
+        const BlockHandle fhandle = ConsumeBlockHandle(hv).value();
+        raw[static_cast<std::size_t>(fhandle.offset)] ^= std::byte{0xff};
+        fs.Write(p3, raw);
+    }
+
+    DatabaseEngineOptions opts;
+    opts.file_system = &fs;
+    opts.allow_mmap_reads = false;
+    opts.table_options.filter_policy = BloomFilterPolicy(10);
+    opts.table_options.filter_layout = FilterLayout::Ribbon;
+    ASSERT_TRUE(RepairDatabaseEngine(opts, dir).has_value());
+
+    opts.create_if_missing = false;
+    auto db = DatabaseEngine::Open(opts, dir);
+    ASSERT_TRUE(db.has_value()) << db.error().ToString();
+    EXPECT_EQ(GetValue(**db, "a"), "old_a");
+    std::vector<std::byte> missing_val;
+    EXPECT_FALSE((*db)->Get(AsBytes("b"), missing_val).value());
+    EXPECT_EQ(GetValue(**db, "m"), "resurrected_m");
+    EXPECT_FALSE((*db)->Get(AsBytes("x"), missing_val).value());
+    EXPECT_FALSE((*db)->Get(AsBytes("y"), missing_val).value());  // covered by Table 3 ["a5", "z5")@15!
+    EXPECT_FALSE((*db)->Get(AsBytes("z"), missing_val).value());  // "z" < "z5", also covered!
+    EXPECT_EQ(GetValue(**db, "z9"), "old_z9");
+    ASSERT_TRUE((*db)->Close().has_value());
+
+    // Also verify RepairDatabase when a range tombstone covers 100% of an overlapping
+    // component (all keys dropped -> builder remains nullptr at end of merge!).
+    {
+        MemoryFileSystem fs_all;
+        const std::filesystem::path dir_all = "repair-rdel-all-dropped";
+        ASSERT_TRUE(fs_all.CreateDir(dir_all).has_value());
+        {
+            auto wf = fs_all.OpenWritable(TableFileName(dir_all, 1));
+            ASSERT_TRUE(wf.has_value());
+            TableBuilder b(std::move(*wf), icmp, TableBuilderOptions{});
+            const auto ik = InternalKey::Create(AsBytes("k1"), 5, ValueKind::Value).value();
+            ASSERT_TRUE(b.Add(ik.encoded(), AsBytes("v1")).has_value());
+            ASSERT_TRUE(b.Finish().has_value());
+        }
+        {
+            auto wf = fs_all.OpenWritable(TableFileName(dir_all, 2));
+            ASSERT_TRUE(wf.has_value());
+            TableBuilder b(std::move(*wf), icmp, TableBuilderOptions{});
+            ASSERT_TRUE(b.AddRangeDeletion(AsBytes("a"), AsBytes("z"), 10).has_value());
+            ASSERT_TRUE(b.Finish().has_value());
+        }
+        DatabaseEngineOptions all_opts;
+        all_opts.file_system = &fs_all;
+        all_opts.allow_mmap_reads = false;
+        ASSERT_TRUE(RepairDatabaseEngine(all_opts, dir_all).has_value());
+        auto reopened = DatabaseEngine::Open(all_opts, dir_all);
+        ASSERT_TRUE(reopened.has_value()) << reopened.error().ToString();
+        EXPECT_FALSE((*reopened)->Get(AsBytes("k1"), missing_val).value());
+        ASSERT_TRUE((*reopened)->Close().has_value());
+    }
+}
+
 }  // namespace
 }  // namespace modern_leveldb

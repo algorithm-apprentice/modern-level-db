@@ -586,6 +586,23 @@ TEST(RangeTombstoneTest, EndToEndDatabaseDeleteRangeSnapshotsFlushCompactionPref
         ASSERT_TRUE(db.Close().has_value());
     }
 
+    // Reopen after a WAL containing ONLY a no-op inverted DeleteRange (exercises RecoverDatabase
+    // flushing an empty replayed MemTable without crashing!).
+    {
+        auto db_res = Database::Open(opts, db_dir);
+        ASSERT_TRUE(db_res.has_value());
+        Database db = std::move(*db_res);
+        ASSERT_TRUE(db.DeleteRange(AsBytes("zzz"), AsBytes("aaa")).has_value());
+        ASSERT_TRUE(db.Close().has_value());
+    }
+    {
+        auto db_res = Database::Open(opts, db_dir);
+        ASSERT_TRUE(db_res.has_value()) << db_res.error().ToString();
+        Database db = std::move(*db_res);
+        EXPECT_EQ(BytesToString(*db.Get(AsBytes("p002:k5")).value()), "resurrected");
+        ASSERT_TRUE(db.Close().has_value());
+    }
+
     // Also test moved-from WriteBatch::DeleteRange & Database::DeleteRange error handling.
     {
         WriteBatch wb1;

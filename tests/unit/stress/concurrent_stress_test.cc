@@ -2,13 +2,24 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstdio>
 #include <filesystem>
 #include <limits>
+#include <memory>
+#include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "modern_leveldb/base/prefix_extractor.h"
+#include "modern_leveldb/block_cache.h"
+#include "modern_leveldb/db.h"
+#include "modern_leveldb/write_batch.h"
+#include "support/memory_file_system.h"
 #include "support/temporary_directory.h"
 #include "support/text_file.h"
 
@@ -220,6 +231,163 @@ TEST(ConcurrentStressRunTest, UsageStatesBoundedLocalConcurrency) {
     EXPECT_NE(usage.find("--mode"), std::string::npos);
     EXPECT_NE(usage.find("--rounds"), std::string::npos);
     EXPECT_NE(usage.find("local"), std::string::npos);
+}
+
+TEST(ConcurrentStressRunTest, ConcurrentDeleteRangeRibbonReadaheadAndSubcompactionChaos) {
+    auto fs = std::make_shared<test_support::MemoryFileSystem>();
+    const std::filesystem::path dir("concurrent-rdel-ribbon-chaos");
+    auto cache = CreateBlockCacheWithOptions(
+        {.capacity = 256 * 1024, .policy = BlockCachePolicy::Clock});
+    ASSERT_TRUE(cache.has_value());
+
+    Options opts;
+    opts.create_if_missing = true;
+    opts.file_system = fs;
+    opts.block_cache = std::move(*cache);
+    opts.write_buffer_size = 64 * 1024;
+    opts.block_size = 1024;
+    opts.bloom_bits_per_key = 10;
+    opts.bloom_filter_layout = BloomFilterLayout::Ribbon;
+    opts.cache_index_and_filter_blocks = true;
+    opts.max_write_buffer_number = 4;
+    opts.max_subcompactions = 4;
+    opts.level_compaction_dynamic_level_bytes = true;
+    opts.prefix_extractor = NewFixedPrefixExtractor(4);
+
+    auto opened = Database::Open(opts, dir);
+    ASSERT_TRUE(opened.has_value()) << opened.error().ToString();
+    Database db = std::move(*opened);
+
+    auto make_key = [](std::size_t idx) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "p%02u:k%03u", static_cast<unsigned>(idx / 16U),
+                      static_cast<unsigned>(idx % 16U));
+        return std::string(buf);
+    };
+
+    std::atomic<bool> stop{false};
+    std::atomic<bool> failed{false};
+    std::vector<std::thread> writers;
+    std::vector<std::thread> readers;
+
+    for (std::size_t w = 0; w < 4; ++w) {
+        writers.emplace_back([&, w] {
+            std::mt19937_64 rng(0x1000ULL + w * 97ULL);
+            for (std::size_t step = 0; step < 80 && !failed.load(std::memory_order_relaxed); ++step) {
+                const std::string k1 = make_key(rng() % 64U);
+                const std::string k2 = make_key(rng() % 64U);
+                const std::uint64_t kind = rng() % 5U;
+                Status s;
+                if (kind <= 1) {
+                    s = db.Put(AsBytes(k1), AsBytes(std::string(128, static_cast<char>('a' + (w + step) % 26))));
+                } else if (kind == 2) {
+                    s = db.Delete(AsBytes(k1));
+                } else if (kind == 3) {
+                    s = db.DeleteRange(AsBytes(k1), AsBytes(k2));
+                } else {
+                    WriteBatch wb;
+                    s = wb.DeleteRange(AsBytes(k1), AsBytes(k2));
+                    if (s.has_value()) {
+                        s = wb.Put(AsBytes(k1), AsBytes("batch_v_" + std::to_string(step)));
+                    }
+                    if (s.has_value()) {
+                        s = db.WriteExclusive(wb);
+                    }
+                }
+                if (!s.has_value()) {
+                    failed.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                if (w == 0 && step % 25U == 24U) {
+                    if (!db.Flush().has_value()) {
+                        failed.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+                if (w == 1 && step % 40U == 39U) {
+                    if (!db.CompactRange(std::nullopt, std::nullopt).has_value()) {
+                        failed.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    for (std::size_t r = 0; r < 4; ++r) {
+        readers.emplace_back([&, r] {
+            std::mt19937_64 rng(0x9000ULL + r * 131ULL);
+            while (!stop.load(std::memory_order_acquire) && !failed.load(std::memory_order_relaxed)) {
+                auto snap = db.GetSnapshot();
+                if (!snap.has_value()) {
+                    failed.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                ReadOptions ro;
+                ro.snapshot = &*snap;
+                ro.fill_cache = (r % 2U == 0U);
+                ro.readahead_size = (r % 2U == 0U) ? 0U : 8192U;
+
+                auto it = db.NewIterator(ro);
+                if (!it.has_value() || !it->SeekToFirst().has_value()) {
+                    failed.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                std::vector<std::pair<std::string, std::string>> fwd;
+                while (it->valid()) {
+                    fwd.emplace_back(std::string(AsStringView(it->key())),
+                                     std::string(AsStringView(it->value())));
+                    if (!it->Next().has_value()) {
+                        failed.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+                if (failed.load(std::memory_order_relaxed) || !it->SeekToLast().has_value()) {
+                    failed.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                std::vector<std::pair<std::string, std::string>> rev;
+                while (it->valid()) {
+                    rev.emplace_back(std::string(AsStringView(it->key())),
+                                     std::string(AsStringView(it->value())));
+                    if (!it->Prev().has_value()) {
+                        failed.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+                std::ranges::reverse(rev);
+                if (fwd != rev) {
+                    failed.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                // Spot-check MultiGet at the exact same snapshot against the snapshot scan!
+                const std::string probe_k = make_key(rng() % 64U);
+                const std::array<ByteView, 1> probe{AsBytes(probe_k)};
+                const auto mg = db.MultiGet(probe, {.read_options = ro, .max_concurrency = 2});
+                if (!mg.has_value() || mg->size() != 1U || !(*mg)[0].has_value()) {
+                    failed.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                const auto found = std::ranges::find_if(
+                    fwd, [&](const auto& kv) { return kv.first == probe_k; });
+                if (((*mg)[0]->has_value()) != (found != fwd.end()) ||
+                    (found != fwd.end() && AsStringView(**(*mg)[0]) != found->second)) {
+                    failed.store(true, std::memory_order_relaxed);
+                    break;
+                }
+            }
+        });
+    }
+
+    for (auto& t : writers) {
+        t.join();
+    }
+    stop.store(true, std::memory_order_release);
+    for (auto& t : readers) {
+        t.join();
+    }
+    EXPECT_FALSE(failed.load());
+    ASSERT_TRUE(db.Close().has_value());
 }
 
 }  // namespace
