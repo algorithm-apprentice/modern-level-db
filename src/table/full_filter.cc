@@ -10,38 +10,30 @@
 
 #include "modern_leveldb/base/coding.h"
 #include "modern_leveldb/base/hash.h"
+#include "table/filter_kernel.h"
 
 namespace modern_leveldb {
 namespace {
 
-constexpr std::uint32_t Magic = 0x31464c4dU;
-constexpr std::size_t HeaderBytes = 16;
-constexpr std::size_t RegionBytes = 64;
-constexpr std::uint64_t RegionBits = RegionBytes * 8;
-constexpr std::uint64_t MaximumRegions =
-    (std::numeric_limits<std::uint32_t>::max() - HeaderBytes) / RegionBytes;
-constexpr std::uint64_t MaximumPayload = HeaderBytes + MaximumRegions * RegionBytes;
+constexpr std::uint32_t Magic = MLDB_FULL_FILTER_MAGIC;
+constexpr std::size_t HeaderBytes = MLDB_FULL_FILTER_HEADER_BYTES;
+constexpr std::size_t RegionBytes = MLDB_FULL_FILTER_REGION_BYTES;
 constexpr std::uint32_t BucketSeed = 0xbc9f1d34U;
 constexpr std::uint32_t ProbeSeed = 0x9e3779b9U;
-constexpr std::uint32_t ProbeMultiplier = 0x9e3779b9U;
+constexpr std::uint32_t ProbeMultiplier = MLDB_FULL_FILTER_PROBE_MULTIPLIER;
 
 std::size_t MaximumKeyCount(std::uint32_t bits_per_key) noexcept {
-    if (bits_per_key == 0) {
-        return std::numeric_limits<std::size_t>::max();
-    }
-    return static_cast<std::size_t>(std::min<std::uint64_t>(
-        MaximumRegions * RegionBits / bits_per_key, std::numeric_limits<std::size_t>::max()));
+    return mldb_full_filter_max_key_count(bits_per_key);
 }
 
 std::uint32_t RegionOf(std::uint32_t hash, std::uint32_t regions) noexcept {
-    return static_cast<std::uint32_t>((std::uint64_t{hash} * regions) >> 32U);
+    return mldb_full_filter_region_of(hash, regions);
 }
 
 }  // namespace
 
 bool IsFullFilterBlockSize(std::uint64_t size) noexcept {
-    return size >= HeaderBytes + RegionBytes && size <= MaximumPayload &&
-           (size - HeaderBytes) % RegionBytes == 0;
+    return mldb_is_full_filter_block_size(size);
 }
 
 std::string PrefixFilterMetaKey(std::string_view extractor_name) {
@@ -64,9 +56,8 @@ Status FullFilterBuilder::AddKey(ByteView key) {
 }
 
 ByteView FullFilterBuilder::Finish() {
-    const auto bits = std::uint64_t{hashes_.size()} * policy_.bits_per_key();
-    const auto regions = static_cast<std::uint32_t>(
-        std::max<std::uint64_t>(1, (bits + RegionBits - 1) / RegionBits));
+    const std::uint32_t regions =
+        mldb_full_filter_compute_regions(hashes_.size(), policy_.bits_per_key());
     result_.assign(HeaderBytes + std::size_t{regions} * RegionBytes, std::byte{0});
     EncodeFixed32(MutableByteView(result_).first<4>(), Magic);
     result_[4] = static_cast<std::byte>(policy_.probes());
@@ -104,7 +95,7 @@ Result<FullFilterReader> FullFilterReader::Create(BlockContents contents) {
         return std::unexpected(Error::Corruption("full filter probe count is invalid"));
     }
     const auto regions = DecodeFixed32(data.subspan<8, 4>());
-    if (regions == 0 || std::uint64_t{regions} * RegionBytes + HeaderBytes != data.size()) {
+    if (!mldb_full_filter_regions_match_size(regions, data.size())) {
         return std::unexpected(Error::Corruption("full filter region count is invalid"));
     }
     return FullFilterReader(std::move(contents), regions, probes);

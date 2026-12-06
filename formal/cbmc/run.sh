@@ -9,6 +9,7 @@ if [ -z "$CBMC_BIN" ]; then
 fi
 
 COMMON_FLAGS=(
+  -I"$ROOT_DIR/src"
   --bounds-check
   --pointer-check
   --memory-leak-check
@@ -24,9 +25,9 @@ CASES=(
   "coding_check.c|--unsigned-overflow-check --unwind 13"
   "block_decoder_check.c|--unsigned-overflow-check --unwind 71"
   "wal_format_check.c|--unsigned-overflow-check --unwind 17"
-  "write_batch_check.c|--unsigned-overflow-check --unwindset main.0:21,ValidateBatchRecords.0:6,ConsumeVarint32Checked.0:6,ConsumeVarint32Trusted.0:6,main.1:6"
+  "write_batch_check.c|--unsigned-overflow-check --unwindset main.0:21,mldb_validate_write_batch_records.0:6,mldb_consume_varint32.0:6,mldb_consume_varint32_trusted.0:6,main.1:6"
   "full_filter_check.c|--unsigned-overflow-check --unwind 5"
-  "table_format_and_internal_key_check.c|--unsigned-overflow-check --unwindset EncodeVarint64.0:11,ConsumeVarint64.0:11,DecodeFixed64.0:9,DecodeFooter.0:41,CompareBytewise.0:5,InitSymInternalKey.0:5,main.0:49"
+  "table_format_and_internal_key_check.c|--unsigned-overflow-check --unwindset mldb_encode_varint64.0:11,mldb_consume_varint64.0:11,mldb_decode_footer.0:41,CompareBytewise.0:5,InitSymInternalKey.0:5,main.0:49"
   "range_tombstone_check.c|--unsigned-overflow-check --unwind 8"
   "ribbon_filter_check.c|--unsigned-overflow-check --unwind 9"
   "partitioned_index_filter_check.c|--unsigned-overflow-check --unwind 6"

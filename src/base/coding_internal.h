@@ -9,6 +9,7 @@
 #include <span>
 #include <type_traits>
 
+#include "base/coding_kernel.h"
 #include "modern_leveldb/base/bytes.h"
 
 namespace modern_leveldb {
@@ -18,16 +19,12 @@ template <typename UInt, std::size_t Extent>
 inline UInt DecodeFixedTrusted(std::span<const std::byte, Extent> input) noexcept {
     static_assert(std::is_unsigned_v<UInt>);
     static_assert(Extent == sizeof(UInt));
-    if constexpr (std::endian::native == std::endian::little) {
-        UInt value;
-        std::memcpy(&value, input.data(), sizeof(value));
-        return value;
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(input.data());
+    if constexpr (sizeof(UInt) == sizeof(std::uint32_t)) {
+        return static_cast<UInt>(mldb_decode_fixed32(bytes));
     } else {
-        UInt value = 0;
-        for (std::size_t index = 0; index < Extent; ++index) {
-            value |= std::to_integer<UInt>(input[index]) << (index * 8U);
-        }
-        return value;
+        static_assert(sizeof(UInt) == sizeof(std::uint64_t));
+        return static_cast<UInt>(mldb_decode_fixed64(bytes));
     }
 }
 
@@ -35,13 +32,12 @@ template <typename UInt, std::size_t Extent>
 inline void EncodeFixedTrusted(std::span<std::byte, Extent> output, UInt value) noexcept {
     static_assert(std::is_unsigned_v<UInt>);
     static_assert(Extent == sizeof(UInt));
-    if constexpr (std::endian::native == std::endian::little) {
-        std::memcpy(output.data(), &value, sizeof(value));
+    auto* bytes = reinterpret_cast<std::uint8_t*>(output.data());
+    if constexpr (sizeof(UInt) == sizeof(std::uint32_t)) {
+        mldb_encode_fixed32(bytes, static_cast<std::uint32_t>(value));
     } else {
-        for (std::size_t index = 0; index < Extent; ++index) {
-            output[index] =
-                static_cast<std::byte>((value >> (index * 8U)) & static_cast<UInt>(0xffU));
-        }
+        static_assert(sizeof(UInt) == sizeof(std::uint64_t));
+        mldb_encode_fixed64(bytes, static_cast<std::uint64_t>(value));
     }
 }
 
@@ -53,26 +49,22 @@ inline void FoldVarintPayload(UInt& value, unsigned int payload, std::size_t shi
 }
 
 inline std::size_t VarintLengthTrusted(std::uint64_t value) noexcept {
-    std::size_t length = 1;
-    while (value >= 0x80U) {
-        value >>= 7U;
-        ++length;
-    }
-    return length;
+    return mldb_varint_length_u64(value);
 }
 
 // Requires enough output for the canonical encoding and advances past it.
 template <typename UInt>
 inline void EncodeVarintTrusted(MutableByteView& output, UInt value) noexcept {
     static_assert(std::is_unsigned_v<UInt>);
-    std::byte* const begin = output.data();
-    std::byte* cursor = begin;
-    while (value >= 0x80U) {
-        *cursor++ = static_cast<std::byte>((value & 0x7fU) | 0x80U);
-        value >>= 7U;
+    auto* out = reinterpret_cast<std::uint8_t*>(output.data());
+    std::size_t written = 0;
+    if constexpr (sizeof(UInt) == sizeof(std::uint32_t)) {
+        written = mldb_encode_varint32(out, static_cast<std::uint32_t>(value));
+    } else {
+        static_assert(sizeof(UInt) == sizeof(std::uint64_t));
+        written = mldb_encode_varint64(out, static_cast<std::uint64_t>(value));
     }
-    *cursor++ = static_cast<std::byte>(value);
-    output = output.subspan(static_cast<std::size_t>(cursor - begin));
+    output = output.subspan(written);
 }
 
 inline void EncodeVarint32Trusted(MutableByteView& output, std::uint32_t value) noexcept {
@@ -87,28 +79,18 @@ inline void EncodeLengthPrefixedTrusted(MutableByteView& output, ByteView value)
 
 // Requires a complete varint terminating within the result width's maximum byte
 // count, in stable backing storage. Checked decoders establish this domain once.
-template <typename UInt>
-inline UInt ConsumeVarintTrusted(const std::byte*& input) noexcept {
-    static_assert(std::is_unsigned_v<UInt>);
-    UInt value = 0;
-    std::size_t shift = 0;
-    while (true) {
-        const unsigned int byte = std::to_integer<unsigned int>(*input);
-        ++input;
-        FoldVarintPayload(value, byte & 0x7fU, shift);
-        if ((byte & 0x80U) == 0U) {
-            return value;
-        }
-        shift += 7U;
-    }
-}
-
 inline std::uint32_t ConsumeVarint32Trusted(const std::byte*& input) noexcept {
-    return ConsumeVarintTrusted<std::uint32_t>(input);
+    const auto* cursor = reinterpret_cast<const std::uint8_t*>(input);
+    const std::uint32_t value = mldb_consume_varint32_trusted(&cursor);
+    input = reinterpret_cast<const std::byte*>(cursor);
+    return value;
 }
 
 inline std::uint64_t ConsumeVarint64Trusted(const std::byte*& input) noexcept {
-    return ConsumeVarintTrusted<std::uint64_t>(input);
+    const auto* cursor = reinterpret_cast<const std::uint8_t*>(input);
+    const std::uint64_t value = mldb_consume_varint64_trusted(&cursor);
+    input = reinterpret_cast<const std::byte*>(cursor);
+    return value;
 }
 
 inline std::uint32_t ConsumeVarint32Trusted(ByteView& input) noexcept {
@@ -120,10 +102,12 @@ inline std::uint32_t ConsumeVarint32Trusted(ByteView& input) noexcept {
 }
 
 inline ByteView ConsumeLengthPrefixedTrusted(const std::byte*& input) noexcept {
-    const std::uint32_t length = ConsumeVarint32Trusted(input);
-    const ByteView value(input, length);
-    input += length;
-    return value;
+    const auto* cursor = reinterpret_cast<const std::uint8_t*>(input);
+    const std::uint8_t* slice = nullptr;
+    std::uint32_t length = 0;
+    mldb_consume_length_prefixed_trusted(&cursor, &slice, &length);
+    input = reinterpret_cast<const std::byte*>(cursor);
+    return ByteView(reinterpret_cast<const std::byte*>(slice), length);
 }
 
 inline ByteView ConsumeLengthPrefixedTrusted(ByteView& input) noexcept {

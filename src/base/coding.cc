@@ -12,13 +12,12 @@
 #include <vector>
 
 #include "base/coding_internal.h"
+#include "base/coding_kernel.h"
 #include "modern_leveldb/base/bytes.h"
 #include "modern_leveldb/base/result.h"
 
 namespace modern_leveldb {
 namespace {
-
-constexpr std::size_t VarintPayloadBits = 7;
 
 template <typename UInt>
 void AppendFixed(std::vector<std::byte>& output, UInt value) {
@@ -65,55 +64,35 @@ void AppendVarint(std::vector<std::byte>& output, UInt value) {
     AppendVarintWithSize(output, value, VarintLength(value));
 }
 
-[[nodiscard]] Result<unsigned int> ReadVarintByte(
-    ByteView input, std::size_t index,
-    std::source_location location = std::source_location::current()) {
-    if (index >= input.size()) {
-        return std::unexpected(Error::Corruption("truncated varint", location));
+[[nodiscard]] Error ConsumeVarintError(mldb_coding_status status) {
+    if (status == MLDB_CODING_TRUNCATED) {
+        return Error::Corruption("truncated varint");
     }
-    return std::to_integer<unsigned int>(input[index]);
+    return Error::Corruption("varint overflow");
 }
 
 template <typename UInt>
 [[nodiscard]] Result<UInt> ConsumeVarint(ByteView& input) {
     static_assert(std::is_unsigned_v<UInt>);
-
-    constexpr std::size_t ValueBits = std::numeric_limits<UInt>::digits;
-    constexpr std::size_t MaxBytes = (ValueBits + VarintPayloadBits - 1U) / VarintPayloadBits;
-
+    const auto* ptr = reinterpret_cast<const std::uint8_t*>(input.data());
+    std::size_t size = input.size();
     UInt value = 0;
-    for (std::size_t index = 0; index < MaxBytes; ++index) {
-        Result<unsigned int> byte = ReadVarintByte(input, index);
-        if (!byte.has_value()) {
-            return std::unexpected(std::move(byte).error());
-        }
-
-        const auto payload = *byte & 0x7fU;
-        const std::size_t shift = index * VarintPayloadBits;
-
-        // This decoder accepts excess terminal payload bits by truncating them
-        // to the unsigned result width; continuation past the maximum byte count is an error.
-        FoldVarintPayload(value, payload, shift);
-        if ((*byte & 0x80U) == 0U) {
-            input = input.subspan(index + 1U);
-            return value;
-        }
-
-        if (index + 1U == MaxBytes) {
-            return std::unexpected(Error::Corruption("varint overflow"));
-        }
+    mldb_coding_status st = MLDB_CODING_OK;
+    if constexpr (sizeof(UInt) == sizeof(std::uint32_t)) {
+        std::uint32_t out = 0;
+        st = mldb_consume_varint32(&ptr, &size, &out);
+        value = static_cast<UInt>(out);
+    } else {
+        static_assert(sizeof(UInt) == sizeof(std::uint64_t));
+        std::uint64_t out = 0;
+        st = mldb_consume_varint64(&ptr, &size, &out);
+        value = static_cast<UInt>(out);
     }
-
-    return std::unexpected(Error::Corruption("invalid varint"));
-}
-
-[[nodiscard]] Status ValidateLengthPrefixedPayload(
-    ByteView remaining, std::uint32_t length,
-    std::source_location location = std::source_location::current()) {
-    if (remaining.size() < length) {
-        return std::unexpected(Error::Corruption("truncated length-prefixed value", location));
+    if (st != MLDB_CODING_OK) {
+        return std::unexpected(ConsumeVarintError(st));
     }
-    return {};
+    input = ByteView(reinterpret_cast<const std::byte*>(ptr), size);
+    return value;
 }
 
 }  // namespace
@@ -183,19 +162,19 @@ void AppendLengthPrefixed(std::vector<std::byte>& output, ByteView value) {
 }
 
 Result<ByteView> ConsumeLengthPrefixed(ByteView& input) {
-    ByteView remaining = input;
-    Result<std::uint32_t> length = ConsumeVarint32(remaining);
-    if (!length.has_value()) {
-        return std::unexpected(length.error());
+    const auto* ptr = reinterpret_cast<const std::uint8_t*>(input.data());
+    std::size_t size = input.size();
+    const std::uint8_t* payload = nullptr;
+    std::size_t payload_len = 0;
+    const mldb_coding_status st = mldb_consume_length_prefixed(&ptr, &size, &payload, &payload_len);
+    if (st == MLDB_CODING_TRUNCATED_PAYLOAD) {
+        return std::unexpected(Error::Corruption("truncated length-prefixed value"));
     }
-    Status admitted = ValidateLengthPrefixedPayload(remaining, *length);
-    if (!admitted.has_value()) {
-        return std::unexpected(std::move(admitted).error());
+    if (st != MLDB_CODING_OK) {
+        return std::unexpected(ConsumeVarintError(st));
     }
-
-    const ByteView value = remaining.first(*length);
-    input = remaining.subspan(*length);
-    return value;
+    input = ByteView(reinterpret_cast<const std::byte*>(ptr), size);
+    return ByteView(reinterpret_cast<const std::byte*>(payload), payload_len);
 }
 
 std::size_t VarintLength(std::uint64_t value) noexcept { return VarintLengthTrusted(value); }

@@ -25,6 +25,7 @@
 #include "platform/file_system.h"
 #include "table/block.h"
 #include "table/block_format.h"
+#include "table/block_format_kernel.h"
 #include "table/bloom_filter.h"
 #include "table/filter_block.h"
 #include "table/full_filter.h"
@@ -55,12 +56,8 @@ Status ReadExactly(const RandomAccessFile& file, std::uint64_t offset, MutableBy
 // Reports whether the block and its trailer end before the footer and fit in
 // memory.
 bool InBlockRegion(BlockHandle handle, std::uint64_t blocks_end) noexcept {
-    if (handle.offset > blocks_end) {
-        return false;
-    }
-    const std::uint64_t available = std::min<std::uint64_t>(
-        blocks_end - handle.offset, std::numeric_limits<std::size_t>::max());
-    return available >= BlockTrailerSize && handle.size <= available - BlockTrailerSize;
+    return mldb_in_block_region(
+        mldb_block_handle{.offset = handle.offset, .size = handle.size}, blocks_end);
 }
 
 Result<BlockContents> ReadStoredBlock(const RandomAccessFile& file, std::uint64_t blocks_end,

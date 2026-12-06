@@ -218,6 +218,11 @@ TEST(FooterTest, MixedFaultsKeepMagicHandleAndPaddingPriority) {
               std::byte{0x80});
     ExpectCorruption(DecodeFooter(malformed_index), "block handle offset is malformed");
 
+    auto malformed_index_size = EncodeFooter({});
+    std::fill(malformed_index_size.begin() + 3,
+              malformed_index_size.begin() + 2 * BlockHandleMaxEncodedSize, std::byte{0x80});
+    ExpectCorruption(DecodeFooter(malformed_index_size), "block handle size is malformed");
+
     auto nonzero_padding = EncodeFooter({});
     nonzero_padding[4] = std::byte{0x01};
     ExpectCorruption(DecodeFooter(nonzero_padding), "table footer has nonzero padding");

@@ -2,18 +2,26 @@
 (*
  * TLA+ trace-validation specification for Modern LevelDB's real C++ engine.
  *
- * Consumes an execution trace emitted by `formal/tla/trace_emitter.cc`
- * (running the real `DatabaseEngine` through Open, sync Write, memtable
- * rotations, SSTable flushes, MANIFEST rotations, L0 compaction rewrite,
- * RemoveObsoleteFiles, and simulated power-loss recovery) and proves via TLC
- * that EVERY real C++ filesystem operation obeys the two-plane POSIX
- * durability barriers formalized in `CrashRecovery.tla`:
+ * Consumes execution traces emitted by `formal/tla/trace_emitter.cc` covering:
+ *   1. Real `DatabaseEngine` live execution with `Put`, `Delete`, `DeleteRange`,
+ *      memtable rotations, partitioned Ribbon SSTable flushes, MANIFEST rotations,
+ *      multi-worker parallel subcompactions (`max_subcompactions = 4`),
+ *      obsolete-file GC, and simulated power-loss recovery.
+ *   2. Real `RepairDatabaseEngine` disaster recovery after lost `CURRENT` and
+ *      corrupted `MANIFEST-*`, including WAL/SSTable salvage, overlap resolution,
+ *      repaired MANIFEST + `CURRENT` installation, and obsolete-file archival.
+ *
+ * Proves via TLC that EVERY real C++ filesystem operation obeys the two-plane
+ * POSIX durability barriers formalized in `CrashRecovery.tla`:
  *   1. Temp file bytes MUST be fsynced before RenameFile(tmp, CURRENT).
  *   2. Target MANIFEST bytes AND directory entry MUST be durable before
  *      RenameFile(tmp, CURRENT).
- *   3. Every newly created SSTable MUST have synced bytes AND a synced
- *      directory entry before any MANIFEST Sync can publish it.
- *   4. RemoveFile NEVER unlinks CURRENT or the active live/durable MANIFEST.
+ *   3. Every newly created SSTable MUST have synced bytes before ANY MANIFEST
+ *      Sync, MUST have a synced directory entry before syncing an already-active
+ *      MANIFEST, and MUST have both synced bytes and a synced directory entry
+ *      before RenameFile(tmp, CURRENT) switches CURRENT to a new MANIFEST.
+ *   4. RemoveFile and archival RenameFile NEVER unlink/archive CURRENT or the
+ *      active live/durable MANIFEST.
  *   5. Every event in the real C++ engine trace is consumed to completion.
  *)
 EXTENDS Naturals, Sequences, FiniteSets, TLC, TraceData
@@ -28,7 +36,7 @@ VARIABLES
     durableCurrent,   \* Manifest number referenced by durable CURRENT (0 if none)
     durableManifests, \* Set of manifest numbers whose bytes are fsynced
     pendingTables,    \* SSTable filenames opened and not yet both synced & dir-synced
-    removedFiles,     \* Set of removed file names
+    removedFiles,     \* Set of removed or archived file names
     violation         \* String diagnostic if any barrier precondition is violated
 
 vars == <<
@@ -66,10 +74,17 @@ StepSyncFile(ev) ==
     /\ durableManifests' = IF ev.kind = "MAN"
                            THEN durableManifests \cup {ev.num}
                            ELSE durableManifests
-    (* When a MANIFEST is synced, every newly written SSTable (if any) must already
-     * have both synced bytes and a durably synced directory entry. *)
-    /\ IF ev.kind = "MAN" /\ \E t \in pendingTables : (t \notin syncedFiles \/ t \notin durableDir)
+    (* When syncing an ALREADY-ACTIVE MANIFEST (reachable from CURRENT), every
+     * newly written SSTable must already have both synced bytes and a durably
+     * synced directory entry. For a brand-new UNPUBLISHED MANIFEST (not yet
+     * pointed to by CURRENT, e.g. during RepairDatabase), every pending SSTable
+     * must already have synced bytes, and its directory entry must be synced
+     * before RENAME_CURRENT publishes the new MANIFEST. *)
+    /\ IF ev.kind = "MAN" /\ (ev.num = liveCurrent \/ ev.num = durableCurrent) /\
+          \E t \in pendingTables : (t \notin syncedFiles \/ t \notin durableDir)
        THEN violation' = "TABLE_NOT_DURABLE_BEFORE_MANIFEST_SYNC"
+       ELSE IF ev.kind = "MAN" /\ \E t \in pendingTables : t \notin syncedFiles
+       THEN violation' = "TABLE_BYTES_NOT_SYNCED_BEFORE_MANIFEST_SYNC"
        ELSE UNCHANGED violation
     /\ pendingTables' = IF ev.kind = "TBL" /\ ev.path \in durableDir
                         THEN pendingTables \ {ev.path}
@@ -91,6 +106,8 @@ StepRenameCurrent(ev) ==
            THEN violation' = "MANIFEST_BYTES_NOT_SYNCED_BEFORE_CURRENT_RENAME"
            ELSE IF targetManName \notin durableDir
            THEN violation' = "MANIFEST_DIR_NOT_SYNCED_BEFORE_CURRENT_RENAME"
+           ELSE IF \E t \in pendingTables : (t \notin syncedFiles \/ t \notin durableDir)
+           THEN violation' = "TABLE_NOT_DURABLE_BEFORE_CURRENT_RENAME"
            ELSE UNCHANGED violation
         /\ liveDir' = (liveDir \ {src}) \cup {"CURRENT"}
         /\ liveCurrent' = targetMan
@@ -102,7 +119,7 @@ StepSyncDir(ev) ==
     /\ pendingTables' = { t \in pendingTables : t \notin syncedFiles }
     /\ UNCHANGED <<liveDir, syncedFiles, tempTarget, liveCurrent, durableManifests, removedFiles, violation>>
 
-StepRemove(ev) ==
+StepRemoveOrArchive(ev) ==
     /\ IF ev.path = "CURRENT"
        THEN violation' = "CURRENT_UNLINKED"
        ELSE IF ev.kind = "MAN" /\ (ev.num = liveCurrent \/ ev.num = durableCurrent)
@@ -121,7 +138,8 @@ StepEvent ==
              [] ev.op = "SYNC_FILE" -> StepSyncFile(ev)
              [] ev.op = "RENAME_CURRENT" -> StepRenameCurrent(ev)
              [] ev.op = "SYNC_DIR" -> StepSyncDir(ev)
-             [] ev.op = "REMOVE" -> StepRemove(ev)
+             [] ev.op = "REMOVE" -> StepRemoveOrArchive(ev)
+             [] ev.op = "ARCHIVE" -> StepRemoveOrArchive(ev)
 
 Done ==
     /\ pc > Len(Trace)

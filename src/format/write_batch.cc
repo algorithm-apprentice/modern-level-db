@@ -11,6 +11,7 @@
 
 #include "base/coding_internal.h"
 #include "format/internal_key.h"
+#include "format/internal_key_kernel.h"
 #include "modern_leveldb/base/bytes.h"
 #include "modern_leveldb/base/coding.h"
 #include "modern_leveldb/base/result.h"
@@ -21,42 +22,28 @@ constexpr std::size_t CountOffset = sizeof(std::uint64_t);
 
 namespace {
 
-Status ValidateBatchRecord(ByteView& remaining) {
-    if (remaining.empty()) {
+Status ValidateBatchRecords(ByteView remaining, std::uint32_t count) {
+    const mldb_write_batch_validation_status st = mldb_validate_write_batch_records(
+        reinterpret_cast<const std::uint8_t*>(remaining.data()), remaining.size(), count);
+    if (st == MLDB_WB_OK) {
+        return {};
+    }
+    if (st == MLDB_WB_COUNT_EXCEEDS) {
         return std::unexpected(Error::Corruption("write batch count exceeds encoded records"));
     }
-
-    const ValueKind kind = ConsumeValueKindTrusted(remaining);
-    if (!IsValidValueKind(kind)) {
+    if (st == MLDB_WB_UNKNOWN_KIND) {
         return std::unexpected(Error::Corruption("write batch has an unknown value kind"));
     }
-
-    Result<ByteView> key = ConsumeLengthPrefixed(remaining);
-    if (!key.has_value()) {
-        return std::unexpected(key.error());
+    if (st == MLDB_WB_TRUNCATED_VARINT) {
+        return std::unexpected(Error::Corruption("truncated varint"));
     }
-    if (ValueKindHasValuePayload(kind)) {
-        Result<ByteView> value = ConsumeLengthPrefixed(remaining);
-        if (!value.has_value()) {
-            return std::unexpected(value.error());
-        }
+    if (st == MLDB_WB_OVERFLOW_VARINT) {
+        return std::unexpected(Error::Corruption("varint overflow"));
     }
-    return {};
-}
-
-Status ValidateBatchRecords(ByteView remaining, std::uint32_t count) {
-    for (std::uint32_t index = 0; index < count; ++index) {
-        Status record = ValidateBatchRecord(remaining);
-        if (!record.has_value()) {
-            return std::unexpected(std::move(record).error());
-        }
+    if (st == MLDB_WB_TRUNCATED_PAYLOAD) {
+        return std::unexpected(Error::Corruption("truncated length-prefixed value"));
     }
-
-    if (!remaining.empty()) {
-        return std::unexpected(Error::Corruption("write batch has trailing bytes"));
-    }
-
-    return {};
+    return std::unexpected(Error::Corruption("write batch has trailing bytes"));
 }
 
 std::size_t EncodedRecordSize(ValueKind kind, ByteView key, ByteView value) noexcept {
