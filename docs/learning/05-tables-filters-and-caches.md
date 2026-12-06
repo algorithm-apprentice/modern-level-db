@@ -36,8 +36,13 @@ type buffers.
 The footer contains handles for the metaindex and index, padding, and the
 LevelDB table magic number.
 
-The index maps separator keys to data-block handles.
-The metaindex locates optional metadata such as the filter block.
+The index maps separator keys to data-block handles (or, when two-level
+partitioning is enabled, maps top-level separator keys to leaf index-block
+handles).
+The metaindex locates optional metadata in strict bytewise key order:
+partitioned or full-table filters (`PartBloom1`, `PartRibbon1`, `FullBloom1`,
+`FullRibbon1`, `PrefixBloom1.*`), `modern_leveldb.index_type` (`two_level`),
+and `modern_leveldb.range_del` (persisted range tombstones).
 Immutability lets readers cache these structures without coordinating
 in-place page updates.
 
@@ -143,6 +148,35 @@ about every entry in the selected data block. Changing the backing bytes or
 releasing their owner would invalidate the proof.
 See [formats and trusted loops](02-bytes-and-formats.md#checked-boundaries-and-trusted-loops).
 
+### Two-level partitioned indexes and partitioned filters
+
+For large SSTables, reading and pinning a monolithic index block and a
+monolithic filter block during `Table::Open` makes open latency and resident
+metadata memory grow linearly with table size. Setting
+`Options::partition_filters_and_index = true` splits both structures into
+bounded leaf blocks sized by `Options::metadata_block_size` (default 4 KiB,
+sanitized to `[256 B, 4 MiB]`):
+
+```text
+Table::Open (O(1) reads & memory)
+  -> validate top-level index block (maps leaf max separator -> leaf index handle)
+  -> validate top-level filter index block (maps partition max user key -> leaf filter handle)
+
+Point lookup / MultiGet / Iterator (demand-loaded via BlockCache)
+  1. Seek top-level filter index -> demand-load leaf PartRibbon1 or PartBloom1 block
+  2. Seek top-level index        -> demand-load leaf index block
+  3. Seek leaf index             -> demand-load data block
+```
+
+Every data block, leaf index block, and leaf filter partition occupies a
+strictly increasing, non-overlapping file offset validated by `Table::Open`
+(and proven collision-free by `formal/cbmc/partitioned_index_filter_check.c`),
+so all three share `BlockCache` under `BlockCacheKey(cache_id, handle.offset)`
+with zero key collisions. The builder never splits duplicate versions of the
+same user key across filter partitions, preserving zero false negatives.
+`DatabaseEngine` and `RepairDatabase` auto-detect single-level and partitioned
+tables transparently when opening SSTables.
+
 ## Bloom filters
 
 A Bloom filter answers a narrow question:
@@ -227,6 +261,35 @@ See [ADR-0086](../adr/0086-persisted-full-table-filters.md) for the wire-format
 and ownership proofs; use [API and options](../reference/api-and-options.md)
 for current selection behavior.
 
+### Ribbon filters (`BloomFilterLayout::Ribbon`)
+
+When `Options::bloom_filter_layout = BloomFilterLayout::Ribbon` is selected,
+tables persist a **64-bit bit-sliced Ribbon filter** (`FullRibbon1`, or
+`PartRibbon1` when partitioned) instead of a Bloom filter
+([ADR-0109](../adr/0109-range-scan-and-ribbon-filter-optimizations.md)).
+Rather than setting `k` independent bits per key, construction solves a banded
+system of linear equations over `GF(2)` (band width `W = 64`):
+
+```text
+for each key x:
+  derive (start(x), 64-bit odd band coeff(x), r-bit fingerprint rhs(x))
+  solve sum_{j=0..63} coeff_j(x) * solution[start(x) + j] = rhs(x)  (mod 2)
+```
+
+Because each equation spans only 64 consecutive slots, Gaussian elimination and
+reverse back-substitution run in linear time and emit bit-sliced 64-slot output
+blocks directly at 64-slot boundaries. Adaptive initial slack tiers
+(`5% / 8% / 10% / 12%` by key count, escalating only on rare linear-dependency
+seed retries) keep single-attempt construction success near 100% while cutting
+filter memory by roughly **25–30%** relative to a Bloom filter at the same
+false-positive rate (`r ~= round(bits_per_key * ln 2)`). On x86-64 hosts with
+AVX2, `src/table/ribbon_filter_avx2.cc` evaluates four bit-planes at once using
+pure AVX2 nibble-LUT parity without requiring hardware `POPCNT`. If all build
+seeds were ever exhausted, an explicit zero-`result_bits` sentinel header is
+written that always returns `true`, preserving zero false negatives under every
+input. Both header geometry bounds and scaled GF(2) elimination/back-substitution
+soundness are symbolically verified by `formal/cbmc/ribbon_filter_check.c`.
+
 ## Block compression
 
 The current engine and pinned LevelDB both support None, Snappy, and Zstd.
@@ -257,8 +320,8 @@ Moving a block transfers ownership, not the backing bytes.
 
 | Cache | What it retains |
 |---|---|
-| Table cache | Open table objects and their files (plus inline indexes/filters unless budgeted in the block cache) |
-| Block cache | Independently owned decoded data blocks, and optionally SSTable index and filter blocks when `Options::cache_index_and_filter_blocks = true` ([ADR-0097](../adr/0097-table-multiget-coalescing-and-cached-metadata-blocks.md)) |
+| Table cache & wait-free `PinnedTableCache` | Open table objects and their files (pinned wait-free by active `SuperVersion`s for lock-free `Get`/`MultiGet`, plus inline indexes/filters unless budgeted in the block cache; [ADR-0103](../adr/0103-waitfree-superversion-table-pins-and-lockfree-multiget.md)) |
+| Block cache | Independently owned decoded data blocks, demand-loaded leaf index/filter partitions, and optionally monolithic SSTable index and filter blocks when `Options::cache_index_and_filter_blocks = true` ([ADR-0097](../adr/0097-table-multiget-coalescing-and-cached-metadata-blocks.md)) |
 | Operating-system page cache | File pages maintained by the kernel |
 
 They solve different problems. A table-cache hit is not necessarily a
@@ -466,11 +529,14 @@ see [lesson 12](12-native-filesystem-lifecycles.md).
 | [`block.cc`](../../src/table/block.cc) | `Block::Create`, iterator seek | Which checks establish safe lazy decoding? | [`block_test.cc`](../../tests/unit/table/block_test.cc) |
 | [`table_builder.cc`](../../src/table/table_builder.cc) | `Add`, `Finish`, pending index entry | How are data, filter, metaindex, index, and footer ordered? | [`table_builder_test.cc`](../../tests/unit/table/table_builder_test.cc) |
 | [`bloom_filter.cc`](../../src/table/bloom_filter.cc) | `CreateFilter`, `KeyMayMatch` | Why can a filter reject but not prove presence? | [`bloom_filter_test.cc`](../../tests/unit/table/bloom_filter_test.cc) |
-| [`table.cc`](../../src/table/table.cc) | `Open`, `Get`, data-block lookup | Which objects own or borrow index, filter, and block bytes? | [`table_test.cc`](../../tests/unit/table/table_test.cc) |
+| [`ribbon_filter.cc`](../../src/table/ribbon_filter.cc) | `RibbonFilterBuilder`, `RibbonFilterReader`, AVX2 4-plane probe | How does banded `GF(2)` solving cut filter space while preserving zero false negatives? | [`ribbon_filter_test.cc`](../../tests/unit/table/ribbon_filter_test.cc), [`ribbon_filter_check.c`](../../formal/cbmc/ribbon_filter_check.c) |
+| [`table.cc`](../../src/table/table.cc) | `Open`, `Get`, `MultiGet`, two-level index & partitioned filter loading | Which objects own or cache top/leaf index, filter, and block bytes? | [`table_test.cc`](../../tests/unit/table/table_test.cc), [`partitioned_table_test.cc`](../../tests/unit/table/partitioned_table_test.cc) |
 | [`sharded_lru_cache_core.cc`](../../src/cache/sharded_lru_cache_core.cc) | `CommitAdmission`, `FinishErase`, `Retire`, `DeleteRetired`, `Release` | How are membership and references committed under the mutex while a reentrant value deleter runs after unlocking? | [`sharded_lru_cache_test.cc`](../../tests/unit/cache/sharded_lru_cache_test.cc) |
 
 Follow with [ADR-0014](../adr/0014-sharded-lru-cache.md),
 [ADR-0022](../adr/0022-sstable-block-format.md),
 [ADR-0023](../adr/0023-sstable-filter-blocks.md),
-[ADR-0039](../adr/0039-sstable-block-compression.md), and
-[ADR-0056](../adr/0056-leveldb-table-mmap-parity.md).
+[ADR-0039](../adr/0039-sstable-block-compression.md),
+[ADR-0056](../adr/0056-leveldb-table-mmap-parity.md),
+[ADR-0103](../adr/0103-waitfree-superversion-table-pins-and-lockfree-multiget.md),
+and [ADR-0109](../adr/0109-range-scan-and-ribbon-filter-optimizations.md).

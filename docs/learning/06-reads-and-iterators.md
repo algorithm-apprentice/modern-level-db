@@ -52,6 +52,17 @@ At sequence 40, the tombstone is invisible, so older sources may be needed.
 
 Errors are a fourth, separate outcome. A corrupt table is not a missing key.
 
+Range tombstones (`DeleteRange`) interact with this decision across every
+source ([ADR-0108](../adr/0108-delete-range-and-fragmented-range-tombstones.md)):
+while searching memtables, L0 tables, and deeper levels, the lookup tracks the
+maximum covering range-tombstone sequence `T <= S` observed for the user key.
+If a source yields a visible point record at sequence `P <= S`, the point record
+wins only if `P > T`; otherwise `T` hides it and returns absence immediately.
+Even a table whose point filter rejects `k` still checks its persisted
+`FragmentedRangeTombstoneList` when `has_range_deletions()` is true, because a
+range deletion `[begin, end)` covers keys that were never individually inserted
+into that table's point Bloom or Ribbon filter.
+
 ## Why source order works
 
 The search order is mutable, immutable, L0, and then deeper levels.
@@ -114,15 +125,20 @@ mutable lookup
 Within a table:
 
 ```text
-table cache -> optional full-table filter -> index seek
-            -> optional legacy range filter -> data-block cache/read
-            -> block seek -> visible entry
+table cache / PinnedTableCache
+    -> optional monolithic filter (FullBloom1 / FullRibbon1) OR
+       partitioned filter index -> demand-loaded leaf filter (PartBloom1 / PartRibbon1)
+    -> single-level index seek OR
+       top-level index seek -> demand-loaded leaf index seek
+    -> optional legacy range filter -> data-block cache/read
+    -> block seek -> visible entry (checked against range_tombstones())
 ```
 
 The filter checks are alternative layouts selected from table metadata, not
-two required passes. A full-table negative can avoid the index seek; a legacy
-range filter needs the selected data-block handle first. Tables without
-filters continue through the real lookup.
+multiple required passes. A monolithic or partitioned filter negative avoids
+reading index and data blocks; a legacy range filter needs the selected
+data-block handle first. Tables without filters continue through the real
+lookup.
 
 ## Two public result shapes
 
@@ -170,14 +186,18 @@ See [lesson 08](08-cpp-ownership-errors-and-concurrency.md#batch-lifetime-and-re
 for the startup/exception proof and the
 [API reference](../reference/api-and-options.md) for bounds and result shapes.
 
-Every nonempty `MultiGet` pins one `SuperVersion` for the whole batch; when
-`keys.size() > 8`, it sorts probe indices by the user comparator and coalesces
-table and data-block reads (`LookupValues`, `TableCache::MultiGet`,
+Every nonempty `MultiGet` pins one `SuperVersion` (with wait-free
+`PinnedTableCache` reader pointers, avoiding shared cache-mutex contention on
+open tables) for the whole batch; when `keys.size() > 8`, it sorts probe
+indices by the user comparator and coalesces table, leaf-filter, leaf-index,
+and data-block reads (`LookupValues`, `TableCache::MultiGet`,
 `Table::MultiGet`), dispatching concurrent slices (`max_concurrency > 1`) onto a
 lazily started, database-owned bounded `ReadWorkerPool` before scattering
 results back into caller order. It remains synchronous and is still not a
-promise of lower latency for a one-key lookup ([ADR-0095](../adr/0095-multi-core-read-and-background-scalability.md),
-[ADR-0097](../adr/0097-table-multiget-coalescing-and-cached-metadata-blocks.md)).
+promise of lower latency for a one-key lookup
+([ADR-0095](../adr/0095-multi-core-read-and-background-scalability.md),
+[ADR-0097](../adr/0097-table-multiget-coalescing-and-cached-metadata-blocks.md),
+[ADR-0103](../adr/0103-waitfree-superversion-table-pins-and-lockfree-multiget.md)).
 
 ## Iteration has two layers
 
@@ -195,8 +215,17 @@ L0 needs separate merged children because its files overlap.
 Nonzero levels can concatenate their ordered files.
 `AppendLevelIterators` shares this composition rule between ordinary reads and
 compaction; each caller still selects its own sources and cache options.
-The implementation selects among children directly; do not assume every
-merging iterator uses a heap.
+`MergingIterator` maintains a **binary min-heap** during forward scans and a
+**binary max-heap** during reverse scans (rebuilt lazily on direction changes),
+reducing per-step child selection from `O(m)` to `O(log m)` when many memtables
+and overlapping L0 tables are active
+([ADR-0109](../adr/0109-range-scan-and-ribbon-filter-optimizations.md)).
+
+For sequential table scans, `Table::Iterator` also performs **adaptive
+readahead** (`ReadOptions::readahead_size`, default auto-growing from 8 KiB up
+to 256 KiB after consecutive adjacent block reads, or fixed to a caller-chosen
+window), amortizing `pread`/filesystem syscalls across contiguous data blocks
+and resetting immediately on `Seek` or `Prev`.
 
 ### Derive merge correctness and cost
 
@@ -227,7 +256,10 @@ The **DB iterator** turns internal history into user-visible keys:
 
 1. Ignore entries newer than its captured sequence.
 2. Resolve the newest visible version for each user key.
-3. Suppress deletions and older versions.
+3. Suppress point deletions, older versions, and any entry shadowed by a
+   covering range tombstone (`FragmentedRangeTombstoneList` collected across
+   the pinned memtables and overlapping SSTables with `tombstone_seq <= S` and
+   `tombstone_seq > entry_seq`).
 4. Yield each visible user key once.
 
 At snapshot 40, the running example yields `"color" -> "red"`.
@@ -360,4 +392,7 @@ Follow with [ADR-0030](../adr/0030-point-reads.md),
 [ADR-0095](../adr/0095-multi-core-read-and-background-scalability.md),
 [ADR-0096](../adr/0096-lockfree-iterators-range-bounds-and-runtime-stats.md),
 [ADR-0097](../adr/0097-table-multiget-coalescing-and-cached-metadata-blocks.md),
-and [ADR-0099](../adr/0099-prefix-bloom-filters.md).
+[ADR-0099](../adr/0099-prefix-bloom-filters.md),
+[ADR-0103](../adr/0103-waitfree-superversion-table-pins-and-lockfree-multiget.md),
+[ADR-0108](../adr/0108-delete-range-and-fragmented-range-tombstones.md), and
+[ADR-0109](../adr/0109-range-scan-and-ribbon-filter-optimizations.md).

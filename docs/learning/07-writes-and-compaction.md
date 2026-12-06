@@ -23,18 +23,46 @@ must replace selected storage without changing any protected read view.
 Safety does not imply progress: both protocols can preserve state while
 waiting for I/O or a worker that must eventually run or report failure.
 
-Multiple application threads can call Write, but one queue leader performs
-a commit at a time. Its stack-owned writer remains in the queue until
-completion.
-Followers wait until they are included in a group or become the next leader.
+Multiple application threads can call Write. Rather than serializing every
+writer entry on the global database mutex, `WriteQueue` accepts callers through
+a **lock-free MPSC linked-list enqueue** (`tail_.exchange(node, acq_rel)`) so
+followers enqueue without touching the database mutex, and only the queue front
+leader coordinates group formation, sequence reservation, and completion.
+Its stack-owned writer node remains alive until completion; followers block on
+their per-writer state until included in a group or promoted to leader.
 
 ```text
-queue: [leader A] [B] [C] [D]
-            |
-            +-- choose compatible group A+B+C
-            +-- one WAL append, optional sync, memtable insertion
-            +-- complete A+B+C, wake D
+lock-free MPSC queue: [leader A] -> [B] -> [C] -> [D]
+                          |
+                          +-- choose compatible group A+B+C
+                          +-- one WAL append + optional sync
+                          +-- serial OR concurrent lock-free MemTable insertion
+                          +-- complete A+B+C, promote D
 ```
+
+### Pipelined writes and concurrent MemTable insertion
+
+When `Options::allow_concurrent_memtable_write = true` and
+`Options::enable_pipelined_write = true` are enabled
+([ADR-0107](../adr/0107-concurrent-memtable-and-pipelined-writes.md)), the
+write path decouples WAL I/O from MemTable insertion using two independent
+stages (`pipeline_mutex_` for WAL commit, separate from MemTable insertion and
+the database topology mutex):
+
+```text
+Group N:   [WAL append + sync] -> [parallel lock-free SkipList insert by N's members] -> [publish seq]
+Group N+1:                        [WAL append + sync overlaps Group N's MemTable insert] -> ...
+```
+
+- Followers whose batches are compatible for concurrent insertion write their
+  own `EncodedWriteBatch` directly into `SkipList::InsertConcurrent` in
+  parallel while the next WAL leader begins writing Group `N+1` to the WAL.
+- Sequence publication still completes strictly in group order (Group `N`
+  publishes before Group `N+1` makes its entries visible), preserving atomic
+  batch visibility and total sequence ordering.
+- Both lock-free MPSC handoff and pipelined leader/follower completion are
+  exhaustively checked under C++11 weak memory semantics by
+  `formal/genmc/pipelined_write_check.cc`.
 
 Grouping amortizes log and synchronization work.
 It does not add a timer that deliberately waits for future callers.
@@ -263,10 +291,30 @@ read across bounded histories and include deliberately wrong snapshot/base
 assumptions that produce counterexamples. It is not an input picker, file
 writer, or proof that arbitrary compaction inputs are complete.
 
+### Range-tombstone retention in compaction
+
+Compaction also collects `FragmentedRangeTombstoneList`s from all input files
+(clipped to each subcompaction's `[lower, upper)` user-key range when
+`max_subcompactions > 1`):
+
+1. **Point keys shadowed by a range tombstone:** if a point record `(k, P)` has
+   a covering range tombstone with `T <= S` and `P < T`, then every protected
+   reader (`Q >= S`) observes the range tombstone before `(k, P)` (and no newer
+   snapshot needs `(k, P)`). Compaction drops `(k, P)` immediately.
+2. **Range tombstones themselves:** a range tombstone `[start, end) @ T` may be
+   dropped only when BOTH `T <= S` AND no lower-level file outside the
+   compaction overlaps `[start, end)`. Otherwise it is written into the output
+   SSTable's `modern_leveldb.range_del` metaindex block (clipped to the output
+   file's key bounds, and widening `FileMetadata::{smallest,largest}` so future
+   reads and compactions always discover it;
+   [ADR-0108](../adr/0108-delete-range-and-fragmented-range-tombstones.md)).
+
 ### Analyze merge work and outstanding debt
 
-With I input entries and m sorted streams, linear head selection takes
-O(I*m) comparisons in the abstract model; a heap changes that component.
+With `I` input entries and `m` sorted streams, a linear head scan would take
+`O(I*m)` comparisons; the engine's binary-heap `MergingIterator` reduces head
+selection to `O(I * log m)`
+([ADR-0109](../adr/0109-range-scan-and-ribbon-filter-optimizations.md)).
 Input decoding, variable-length comparisons, retained output bytes, syncing,
 and overlap bookkeeping need separate accounting. Physical write
 amplification requires actual bytes over an explicit interval, including
@@ -398,5 +446,8 @@ failed or stopped background executor can make progress.
 | [`compaction.cc`](../../src/engine/compaction.cc) | retention, tombstones, output splitting | Which history can be dropped without changing any retained view? | [`compaction_test.cc`](../../tests/unit/engine/compaction_test.cc) |
 
 Read [ADR-0032](../adr/0032-write-path.md),
-[ADR-0035](../adr/0035-running-compactions.md), and the completed write
-pipeline audit in [ADR-0060](../adr/0060-leveldb-write-path-parity.md).
+[ADR-0035](../adr/0035-running-compactions.md),
+[ADR-0060](../adr/0060-leveldb-write-path-parity.md),
+[ADR-0098](../adr/0098-parallel-subcompactions.md),
+[ADR-0107](../adr/0107-concurrent-memtable-and-pipelined-writes.md), and
+[ADR-0108](../adr/0108-delete-range-and-fragmented-range-tombstones.md).
