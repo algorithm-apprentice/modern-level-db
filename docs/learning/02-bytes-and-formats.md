@@ -123,6 +123,7 @@ internal key = user key || fixed64((sequence << 8) | kind)
 
 kind 0 = Deletion
 kind 1 = Value
+kind 7 = RangeDeletion (RocksDB-compatible half-open [begin, end) tombstone)
 sequence uses 56 bits
 ```
 
@@ -173,6 +174,16 @@ A Delete record is:
 ```text
 00 | varint32(key length) | key
 ```
+
+A DeleteRange record encodes a half-open `[begin, end)` range deletion:
+
+```text
+07 | varint32(begin length) | begin | varint32(end length) | end
+```
+
+An inverted or empty range (`begin >= end`) is accepted by the batch codec and
+ignored as a logical no-op when applied. See
+[ADR-0108](../adr/0108-delete-range-and-fragmented-range-tombstones.md).
 
 For a batch assigned starting sequence 50:
 
@@ -239,16 +250,29 @@ before a consumer runs, so a throwing consumer leaves that entry consumed
 and the later records available; it does not establish permission to retry
 an uncertain database commit.
 
-The current owned-batch implementation stores its bytes in `std::string`.
-Its mutators preserve the structural private representation, while the commit
-boundary assigns the sequence interval. The commit path can therefore use
-`OpenTrusted` without rescanning external data.
+The current owned-batch implementation (`EncodedWriteBatch`) uses a 256-byte
+inline small-buffer optimization (`std::array<std::byte, 256>`) and spills
+transparently to a heap `std::vector<std::byte>` only when a batch outgrows the
+inline buffer. Typical single-entry `Put` and `Delete` calls therefore avoid
+heap allocation completely on the foreground write path. Its mutators preserve
+the structural private representation, while the commit boundary assigns the
+sequence interval. The commit path can therefore use `OpenTrusted` without
+rescanning external data.
 Record construction reserves the complete suffix and writes its final
 encoding directly. Preserving the old header/records and forbidding input
 views into the private buffer are the premises for that operation.
 Early [ADR-0016](../adr/0016-write-batch-format.md) described vector storage;
-[ADR-0060](../adr/0060-leveldb-write-path-parity.md) records this later
-change.
+[ADR-0060](../adr/0060-leveldb-write-path-parity.md) audited string storage
+before the 256-byte SBO layout replaced it.
+
+To eliminate drift between the production binary codecs and bounded symbolic
+proofs, the lowest-level fixed-word, varint, length-prefixed, WAL-header,
+WriteBatch-validation, Block/Footer, and filter-geometry arithmetic lives in
+dual C11/C++23 headers (`src/base/coding_kernel.h`,
+`src/format/wal_format_kernel.h`, `src/format/internal_key_kernel.h`,
+`src/table/block_format_kernel.h`, and `src/table/filter_kernel.h`) compiled
+directly into both `libmodern_leveldb` and the CBMC harnesses
+([ADR-0105](../adr/0105-cbmc-codec-bounded-symbolic-verification.md)).
 
 "Trusted" never means "bytes from disk are probably fine." It means a
 specific caller has already established the required invariant and
@@ -324,9 +348,13 @@ all return a view over the same data.
 | [`bytes.h`](../../include/modern_leveldb/base/bytes.h) | `ByteView`, mutable views, conversions | Which object owns the bytes behind this view? | [`bytes_test.cc`](../../tests/unit/base/bytes_test.cc) |
 | [`coding.cc`](../../src/base/coding.cc) | fixed/varint encode and consume | Which failures leave the input unchanged? | [`coding_test.cc`](../../tests/unit/base/coding_test.cc) |
 | [`coding_internal.h`](../../src/base/coding_internal.h) | trusted fixed words and unsigned varints | Which caller proved the complete word/varint and stable backing? | [`coding_test.cc`](../../tests/unit/base/coding_test.cc), [`table_test.cc`](../../tests/unit/table/table_test.cc) |
+| [`coding_kernel.h`](../../src/base/coding_kernel.h) | shared C11/C++23 fixed/varint/length-prefixed kernels | How do production decoders and CBMC proofs stay bit-identical? | [`coding_check.c`](../../formal/cbmc/coding_check.c) |
 | [`internal_key.cc`](../../src/format/internal_key.cc) | `InternalKey`, `LookupKey`, comparator | How do sequence and kind affect physical ordering? | [`internal_key_test.cc`](../../tests/unit/format/internal_key_test.cc) |
-| [`write_batch.cc`](../../src/format/write_batch.cc) | `EncodedWriteBatch`, `WriteBatchReader` | Where does external validation end and trusted iteration begin? | [`write_batch_test.cc`](../../tests/unit/format/write_batch_test.cc) |
+| [`range_tombstone.cc`](../../src/format/range_tombstone.cc) | `RangeTombstone`, `FragmentedRangeTombstoneList` | How are overlapping `[begin, end)` tombstones fragmented for O(log F) lookup? | [`range_tombstone_test.cc`](../../tests/unit/format/range_tombstone_test.cc), [`range_tombstone_check.c`](../../formal/cbmc/range_tombstone_check.c) |
+| [`write_batch.cc`](../../src/format/write_batch.cc) | `EncodedWriteBatch` (256 B SBO), `WriteBatchReader` | Where does external validation end and trusted iteration begin? | [`write_batch_test.cc`](../../tests/unit/format/write_batch_test.cc) |
 
 Then read [ADR-0012](../adr/0012-internal-key-format.md),
-[ADR-0016](../adr/0016-write-batch-format.md), and the owned-batch decisions
-in [ADR-0060](../adr/0060-leveldb-write-path-parity.md).
+[ADR-0016](../adr/0016-write-batch-format.md),
+[ADR-0060](../adr/0060-leveldb-write-path-parity.md),
+[ADR-0105](../adr/0105-cbmc-codec-bounded-symbolic-verification.md), and
+[ADR-0108](../adr/0108-delete-range-and-fragmented-range-tombstones.md).

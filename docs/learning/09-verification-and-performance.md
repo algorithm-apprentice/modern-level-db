@@ -39,8 +39,9 @@ failure points, and allowed recovery states.
 | Differential testing | Do Modern, pinned LevelDB, and the model agree? | Agreement alone cannot rule out shared bugs |
 | Deterministic power loss | Is durable ordering correct at modeled I/O boundaries? | The simulator is not every disk/kernel |
 | Abrupt process exit | Does recovery work without orderly destruction? | Process failure is not machine power loss |
-| Fuzzing | Can generated malformed inputs or traces violate invariants? | Finite budgets are not exhaustive |
+| Fuzzing & concurrent chaos | Can generated malformed inputs, `DeleteRange`/`Ribbon`/`readahead_size` traces, or 8-thread chaos violate invariants? | Finite budgets are not exhaustive |
 | Sanitizers | Do exercised paths contain memory/UB/race defects? | Unexecuted paths remain unknown |
+| Formal verification triad (GenMC / CBMC / TLA+) | Do weak-memory atomics, binary codecs, and crash/lifecycle protocols hold across EVERY interleaving, input bit-pattern, or reachable state within bounds? | Bounded scope and abstract hardware/OS models must match real code |
 | Benchmark/profiling | What costs occur under a defined workload? | Not a universal performance ranking |
 
 ## Golden tests versus round trips
@@ -113,6 +114,25 @@ any executable named `clang`.
 
 A clean run means no defect was found in that run; it does not make the
 pre-alpha engine suitable for important production data.
+
+## The formal verification triad (GenMC, CBMC, TLA+/TLC)
+
+Testing and sanitizers sample individual executions; formal verification tools
+explore *all* executions inside a bounded specification and are run as blocking
+CI gates (each paired with automated **negative self-tests** that inject known
+bugs and prove the verifier catches them):
+
+| Verifier | Target domain | What it proves in Modern LevelDB |
+|---|---|---|
+| **GenMC** (`formal/genmc/run.sh`) | Stateless C++11/23 weak-memory model checking (`RC11`) | Exhaustively explores all legal atomic interleavings (including `relaxed`/`acquire`/`release`/`seq_cst` reorderings) for single-writer and concurrent CAS `SkipList`, `SuperVersion` Dekker retirement, `PinnedTableCache` pin/retire, `ClockBlockCache` slot reuse, `ReuseShard`, `HelperCompletion`, and the lock-free MPSC `WriteQueue` + pipelined writes ([ADR-0104](../adr/0104-genmc-weak-memory-formal-verification.md)). |
+| **CBMC** (`formal/cbmc/run.sh`) | Bounded SAT/SMT symbolic verification | Exhaustively proves zero integer overflow, zero shift UB, zero OOB memory access, and algebraic soundness across all 2^32/2^64 inputs for 9 binary codecs and algorithms (`coding`, `block_decoder`, `wal_format`, `write_batch`, `full_filter`, `table_format_and_internal_key`, `range_tombstone`, `ribbon_filter`, `partitioned_index_filter`). Shared C11/C++23 kernel headers (`src/*/*_kernel.h`) are compiled directly into both `libmodern_leveldb` and CBMC to eliminate model-to-code drift ([ADR-0105](../adr/0105-cbmc-codec-bounded-symbolic-verification.md)). |
+| **TLA+ / TLC** (`formal/tla/run.sh`) | Exhaustive protocol & real-engine trace checking | Exhaustively checks two-plane POSIX crash-recovery (`CrashRecovery.tla`) and dual-lane flush/compaction/write/close deadlock-freedom (`EngineLifecycle.tla`), AND validates real C++ traces emitted by `formal/tla/trace_emitter.cc` covering live `DatabaseEngine` (`DeleteRange`, 4-way parallel subcompactions, partitioned Ribbon SSTables, crash recovery) and `RepairDatabaseEngine` disaster recovery against `CrashRecoveryTrace.tla` ([ADR-0106](../adr/0106-tla-crash-recovery-and-lifecycle-verification.md)). |
+
+Formal proofs complement rather than replace tests: a proof's conclusions hold
+only under its stated bounds and environment model, which is why shared
+production kernels (CBMC), C++ execution traces (TLA+), negative self-tests,
+fuzzing, sanitizers, and cross-platform unit/compatibility suites are combined
+together.
 
 ## Practical test tiers
 
@@ -380,13 +400,19 @@ these claims.
 | [`database_model_test.cc`](../../tests/model/database_model_test.cc) | ordered-map oracle | Which logical histories agree independently of file layout? | model CI job |
 | [`database_differential_test.cc`](../../tests/compatibility/database_differential_test.cc) | cross-engine and cross-open checks | Can both implementations read each other's durable state? | compatibility CI job |
 | [`power_loss_test.cc`](../../tests/crash/power_loss_test.cc) | durable-state enumeration | Which states are legal at each mutation boundary? | crash CI job |
-| [`fuzz/`](../../fuzz) | generated formats and operation traces | Which invariants survive generated malformed inputs or histories? | fuzz and sanitizer jobs |
+| [`fuzz/`](../../fuzz) | generated formats and operation traces (`DeleteRange`, `Ribbon`, `readahead_size`) | Which invariants survive generated malformed inputs or histories? | fuzz and sanitizer jobs |
+| [`formal/genmc/`](../../formal/genmc/run.sh) | stateless `RC11` weak-memory harnesses | Do lock-free atomics hold under every legal memory reordering? | `formal-genmc` CI job |
+| [`formal/cbmc/`](../../formal/cbmc/run.sh) | SAT/SMT codec proofs sharing `src/*/*_kernel.h` | Do production binary decoders forbid overflow, OOB, and false negatives across all bit patterns? | `formal-cbmc` CI job |
+| [`formal/tla/`](../../formal/tla/run.sh) | TLC specs + real C++ live & repair trace validation | Do real filesystem barriers and dual-lane lifecycle transitions forbid corruption and deadlock? | `formal-tla` CI job |
 | [`run_performance.py`](../../tools/run_performance.py) | workload/report lifecycle | Are compared trials doing the same work under the same contract? | performance jobs and retained reports |
 | [`run_write_parity.py`](../../tools/run_write_parity.py) | matched write evaluation | Which CPU and wall-time differences remain against pinned LevelDB? | benchmark/profiling artifacts |
 
 Read [ADR-0040](../adr/0040-compatibility-and-crash-harness.md),
 [ADR-0041](../adr/0041-engine-hardening-gates.md),
-[ADR-0045](../adr/0045-fixed-work-write-profiling.md), and
+[ADR-0045](../adr/0045-fixed-work-write-profiling.md),
+[ADR-0104](../adr/0104-genmc-weak-memory-formal-verification.md),
+[ADR-0105](../adr/0105-cbmc-codec-bounded-symbolic-verification.md),
+[ADR-0106](../adr/0106-tla-crash-recovery-and-lifecycle-verification.md), and
 the current
 [benchmarking and profiling guide](../development/benchmarking-and-profiling.md).
 Rejected experiments are also useful: they show why a plausible local

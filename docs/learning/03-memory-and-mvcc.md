@@ -176,14 +176,26 @@ non-convertible prepared representations select the heterogeneous overload;
 implicit conversions do not move into the comparison loop. Selection preserves
 the argument's qualification and value category.
 
-The concurrency contract is deliberately narrow:
+The skip list supports two publication modes under the same append-only node
+lifetime (nodes are never removed while the memtable is live, eliminating
+concurrent reclamation):
 
-- One externally serialized writer inserts nodes.
-- Concurrent readers follow published links.
-- Nodes are never removed while the memtable is live.
+- **Single-writer `Insert`:** one externally serialized writer links each level
+  bottom-up with release stores; concurrent readers follow acquire loads.
+- **Lock-free multi-writer `InsertConcurrent`:** when
+  `Options::allow_concurrent_memtable_write = true`, multiple threads in a
+  write group allocate entries from `ConcurrentArena` (using thread-local/atomic
+  bump blocks) and splice nodes concurrently using level-by-level CAS loops from
+  level 0 upward, recomputing predecessors only when a level CAS fails and
+  raising `max_height_` with an acquire-release CAS loop
+  ([ADR-0107](../adr/0107-concurrent-memtable-and-pipelined-writes.md)).
+  Both single-writer and concurrent CAS publication are exhaustively verified
+  under C++11 weak memory semantics by GenMC
+  ([ADR-0104](../adr/0104-genmc-weak-memory-formal-verification.md)).
 
-This avoids concurrent node reclamation and greatly simplifies reader
-lifetime safety. It is not a general multi-writer lock-free container.
+Because nodes are never unlinked until the entire memtable is retired after all
+reader pins drop to zero, readers still traverse without hazard pointers or
+locks in both modes.
 
 `Next` follows a level-zero link. `Prev` searches for a predecessor; it is
 not a backward link. Forward and reverse traversal need not have equal cost.
@@ -265,6 +277,34 @@ not merely choose a slower search.
 
 The snapshot is a sequence registration, not a copy of the data.
 Compaction must retain the versions needed by registered snapshots.
+
+### Range tombstones in memory and MVCC
+
+A `DeleteRange(begin, end)` operation is too wide to materialize as individual
+point tombstones. Instead, `MemTable` stores range deletions in a dedicated
+tombstone side structure (`AddRangeDeletion`) that is lazily materialized into
+an immutable `FragmentedRangeTombstoneList` via sweep-line endpoint
+fragmentation ([ADR-0108](../adr/0108-delete-range-and-fragmented-range-tombstones.md)):
+
+```text
+raw tombstones:  [a, g) @ 40,  [c, k) @ 45
+fragmented:      [a, c) -> {40},  [c, g) -> {45, 40},  [g, k) -> {45}
+```
+
+Fragments are strictly sorted and pairwise disjoint, and each fragment keeps
+its covering sequence numbers in strictly descending order. For any lookup key
+`k` at snapshot `S`:
+
+1. Binary-search fragments for `[start, end)` containing `k` (`O(log F)`).
+2. Find the largest covering tombstone sequence `T <= S` in that fragment.
+3. A point record `(k, P, Value)` is hidden whenever `T > P` (and `T <= S`);
+   a newer point write with `P > T` resurrects `k` even inside `[start, end)`.
+
+Point lookup targets still use `SeekValueKind = Value` (1) because range
+tombstones are queried through `FragmentedRangeTombstoneList` rather than
+interleaved as point records; `ValueKind::RangeDeletion = 7` is reserved for
+WAL `WriteBatch` encoding and SSTable `modern_leveldb.range_del` metadata
+entries.
 
 ## Atomic batches and visibility
 
@@ -373,14 +413,17 @@ Both can increase resource use without copying the entire database.
 
 | Entry point | Interface or symbol | Question to answer | Representative evidence |
 |---|---|---|---|
-| [`arena.cc`](../../src/memory/arena.cc) | `Arena::Allocate`, aligned allocation | What lifetime and accounting does one allocation join? | [`arena_test.cc`](../../tests/unit/memory/arena_test.cc) |
-| [`skiplist.h`](../../src/memory/skiplist.h) | `Insert`, search, iterator | What does the single writer establish before release publication? | [`skiplist_test.cc`](../../tests/unit/memory/skiplist_test.cc) |
-| [`memtable.cc`](../../src/memory/memtable.cc) | `Add`, `Lookup`, `Iterator`, read pin | How does one packed entry support snapshots and deletions? | [`memtable_test.cc`](../../tests/unit/memory/memtable_test.cc) |
-| [`internal_key.h`](../../src/format/internal_key.h) | `SeekValueKind`, `LookupKey::Create` | Why must the target include the greatest supported kind? | [`internal_key_test.cc`](../../tests/unit/format/internal_key_test.cc) |
+| [`arena.cc`](../../src/memory/arena.cc) | `Arena`, `ConcurrentArena` aligned allocation | What lifetime and thread-safety contract does one allocation join? | [`arena_test.cc`](../../tests/unit/memory/arena_test.cc) |
+| [`skiplist.h`](../../src/memory/skiplist.h) | `Insert`, `InsertConcurrent` (CAS), search, iterator | How do release stores and CAS loops preserve lock-free reader visibility? | [`skiplist_test.cc`](../../tests/unit/memory/skiplist_test.cc), [`concurrent_skiplist_check.cc`](../../formal/genmc/concurrent_skiplist_check.cc) |
+| [`memtable.cc`](../../src/memory/memtable.cc) | `Add`, `AddRangeDeletion`, `Lookup`, `Iterator`, read pin | How do packed entries and fragmented range tombstones support snapshots? | [`memtable_test.cc`](../../tests/unit/memory/memtable_test.cc), [`range_tombstone_test.cc`](../../tests/unit/format/range_tombstone_test.cc) |
+| [`internal_key.h`](../../src/format/internal_key.h) | `SeekValueKind`, `LookupKey::Create` | Why must point lookup targets use `Value` while range tombstones live in a separate index? | [`internal_key_test.cc`](../../tests/unit/format/internal_key_test.cc) |
 | [`database_write.cc`](../../src/engine/database_write.cc) | `CommitWrite` | When does a completed MemTable mutation become visible? | [`database_write_test.cc`](../../tests/unit/engine/database_write_test.cc) |
 | [`snapshot_registry.h`](../../src/engine/snapshot_registry.h) | opaque linked registration, release, oldest sequence | How do duplicate snapshots keep distinct nodes and the oldest visible sequence? | [`snapshot_registry_test.cc`](../../tests/unit/engine/snapshot_registry_test.cc) |
 | [`database_read.cc`](../../src/engine/database_read.cc) | `GetSnapshot`, `ReleaseSnapshot` | Which sequence keeps old state visible to a reader? | [`public_api_native_test.cc`](../../tests/unit/api/public_api_native_test.cc) |
 
 For design history, read [ADR-0015](../adr/0015-concurrent-skiplist.md),
-[ADR-0017](../adr/0017-arena-backed-memtable.md), and the memory invariants
-in [ADR-0060](../adr/0060-leveldb-write-path-parity.md).
+[ADR-0017](../adr/0017-arena-backed-memtable.md),
+[ADR-0060](../adr/0060-leveldb-write-path-parity.md),
+[ADR-0104](../adr/0104-genmc-weak-memory-formal-verification.md),
+[ADR-0107](../adr/0107-concurrent-memtable-and-pipelined-writes.md), and
+[ADR-0108](../adr/0108-delete-range-and-fragmented-range-tombstones.md).
