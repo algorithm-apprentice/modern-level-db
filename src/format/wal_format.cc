@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "base/coding_internal.h"
+#include "format/wal_format_kernel.h"
 #include "modern_leveldb/base/bytes.h"
 #include "modern_leveldb/base/coding.h"
 #include "modern_leveldb/base/crc32c.h"
@@ -18,7 +19,8 @@
 namespace modern_leveldb {
 namespace {
 
-constexpr std::size_t MaximumWalPayload = WalBlockSize - WalHeaderSize;
+static_assert(WalBlockSize == MLDB_WAL_BLOCK_SIZE);
+static_assert(WalHeaderSize == MLDB_WAL_HEADER_SIZE);
 
 constexpr bool IsFragmentType(WalRecordType type) noexcept {
     return type == WalRecordType::Full || type == WalRecordType::First ||
@@ -29,17 +31,8 @@ constexpr std::size_t TypeIndex(WalRecordType type) noexcept {
     return static_cast<std::size_t>(type) - static_cast<std::size_t>(WalRecordType::Full);
 }
 
-constexpr WalRecordType SelectFragmentType(bool begin, bool end) noexcept {
-    if (begin && end) {
-        return WalRecordType::Full;
-    }
-    if (begin) {
-        return WalRecordType::First;
-    }
-    if (end) {
-        return WalRecordType::Last;
-    }
-    return WalRecordType::Middle;
+inline WalRecordType SelectFragmentType(bool begin, bool end) noexcept {
+    return static_cast<WalRecordType>(mldb_wal_select_fragment_type(begin, end));
 }
 
 std::array<std::byte, WalHeaderSize> EncodeHeader(WalRecordType type, ByteView payload,
@@ -75,18 +68,18 @@ std::unexpected<WalDecodeError> DecodeFailure(WalDecodeFailure failure, WalRecov
 }
 
 std::expected<std::size_t, WalDecodeError> ReadWalPayloadSize(ByteView encoded) {
-    if (encoded.size() < WalHeaderSize) {
+    std::size_t payload_size = 0;
+    const mldb_wal_payload_status st = mldb_wal_read_payload_size(
+        reinterpret_cast<const std::uint8_t*>(encoded.data()), encoded.size(), &payload_size);
+    if (st == MLDB_WAL_PAYLOAD_TRUNCATED_HEADER) {
         return DecodeFailure(WalDecodeFailure::TruncatedHeader, WalRecoveryAction::DropBlock,
                              "WAL physical record has a truncated header");
     }
-
-    const std::size_t payload_size =
-        std::to_integer<std::size_t>(encoded[4]) | (std::to_integer<std::size_t>(encoded[5]) << 8U);
-    if (payload_size > MaximumWalPayload) {
+    if (st == MLDB_WAL_PAYLOAD_TOO_LARGE) {
         return DecodeFailure(WalDecodeFailure::PayloadTooLarge, WalRecoveryAction::DropBlock,
                              "WAL physical record payload exceeds block capacity");
     }
-    if (encoded.size() < WalHeaderSize + payload_size) {
+    if (st == MLDB_WAL_PAYLOAD_TRUNCATED_BODY) {
         return DecodeFailure(WalDecodeFailure::TruncatedPayload, WalRecoveryAction::DropBlock,
                              "WAL physical record has a truncated payload");
     }
@@ -124,21 +117,15 @@ WalFragmenter::WalFragmenter(std::uint64_t initial_file_size) noexcept
 // GCOVR_EXCL_STOP
 
 std::size_t WalFragmenter::Cursor::TakePadding() noexcept {
-    const std::size_t bytes_left_in_block = WalBlockSize - *block_offset_;
-    if (bytes_left_in_block >= WalHeaderSize) {
-        return 0;
-    }
-    *block_offset_ = 0;
-    return bytes_left_in_block;
+    return mldb_wal_take_padding(block_offset_);
 }
 
 std::size_t WalFragmenter::Cursor::FragmentPayloadSize() const noexcept {
-    const std::size_t available = WalBlockSize - *block_offset_ - WalHeaderSize;
-    return std::min(remaining_.size(), available);
+    return mldb_wal_fragment_payload_size(*block_offset_, remaining_.size());
 }
 
 void WalFragmenter::Cursor::Advance(std::size_t fragment_size, bool end) noexcept {
-    *block_offset_ = (*block_offset_ + WalHeaderSize + fragment_size) % WalBlockSize;
+    *block_offset_ = mldb_wal_advance_block_offset(*block_offset_, fragment_size);
     remaining_ = remaining_.subspan(fragment_size);
     begin_ = false;
     done_ = end;

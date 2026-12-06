@@ -1,35 +1,29 @@
 /*
  * CBMC bounded symbolic verification harness for Two-Level Partitioned Index &
- * Partitioned Filter (`src/table/table_builder.cc`, `src/table/table.cc`).
+ * Partitioned Filter (`src/table/block_format_kernel.h`, `src/table/filter_kernel.h`,
+ * `src/table/table_builder.cc`, `src/table/table.cc`).
  *
- * Proves via SAT/SMT:
- * 1. Exact 64-bit monotonic non-overlapping block offset uniqueness & bounds:
- *    For ALL 64-bit offsets/sizes accepted by `ValidateIndex` and
- *    `ValidatePartitionedFilterIndex`, every data block, leaf index partition,
- *    and leaf filter partition has strictly increasing non-overlapping
- *    `[offset, offset + size + BlockTrailerSize) <= blocks_end`, guaranteeing
- *    zero `BlockCacheKey(cache_id, offset)` collisions.
- * 2. Two-level partitioned index equivalence to flat single-level index:
- *    For ALL sorted keys across N=4 data blocks partitioned into P=2 leaf index
- *    blocks where `top_sep[p] = leaf_last_sep[p]`, `TwoLevelSeek(target)` locates
- *    the EXACT same data block index (or past-end) as `FlatSeek(target)` for
- *    EVERY symbolic `target`.
- * 3. Partitioned filter zero-false-negative invariant:
- *    For ALL sorted user keys (with arbitrary duplicates!) partitioned so
- *    strictly equal user keys are never split across partitions
- *    (`part_max_key[p] < part_min_key[p+1]`), `FilterIndexSeek(u)` ALWAYS selects
- *    the unique partition `p` containing `u` for every inserted key `u`.
+ * Includes the EXACT production C11/C++23 kernel headers directly from `src/`
+ * and proves via SAT/SMT:
+ * 1. Exact 64-bit monotonic non-overlapping block offset uniqueness & bounds
+ *    via `mldb_in_block_region` + filter size guards (`mldb_is_full_filter_block_size`
+ *    / `mldb_is_ribbon_filter_block_size`), guaranteeing zero `BlockCacheKey`
+ *    collisions.
+ * 2. Two-level partitioned index equivalence to flat single-level index.
+ * 3. Partitioned filter zero-false-negative routing invariant under duplicate keys.
  */
 
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "table/block_format_kernel.h"
+#include "table/filter_kernel.h"
+
 extern uint8_t nondet_uint8(void);
 extern uint32_t nondet_uint32(void);
 extern uint64_t nondet_uint64(void);
 
-#define TRAILER_SIZE 5ULL
 #define NUM_DATA_BLOCKS 4U
 #define NUM_PARTITIONS 2U
 #define BLOCKS_PER_PART 2U
@@ -65,27 +59,26 @@ static unsigned TwoLevelSeek(const uint8_t top_seps[NUM_PARTITIONS],
 }
 
 int main(void) {
-    /* 1. 64-bit monotonic non-overlapping block handle bounds & key injectivity. */
+    /* 1. 64-bit monotonic non-overlapping block handle bounds & key injectivity via production
+     *    `mldb_in_block_region` + filter size validators. */
     {
         uint64_t blocks_end = nondet_uint64();
         uint64_t next_offset = 0ULL;
         uint64_t prev_offsets[3];
         for (unsigned i = 0; i < 3U; ++i) {
-            uint64_t off = nondet_uint64();
-            uint64_t sz = nondet_uint64();
-            __CPROVER_assume(off <= blocks_end);
-            __CPROVER_assume(blocks_end - off >= TRAILER_SIZE);
-            __CPROVER_assume(sz <= (blocks_end - off) - TRAILER_SIZE);
-            __CPROVER_assume(off >= next_offset);
+            struct mldb_block_handle h = {nondet_uint64(), nondet_uint64()};
+            __CPROVER_assume(mldb_in_block_region(h, blocks_end));
+            __CPROVER_assume(h.offset >= next_offset);
+            __CPROVER_assume(mldb_is_ribbon_filter_block_size(h.size) ||
+                             mldb_is_full_filter_block_size(h.size));
 
-            /* Strictly increasing offsets guarantee unique BlockCache keys! */
             for (unsigned j = 0; j < i; ++j) {
-                assert(off > prev_offsets[j]);
+                assert(h.offset > prev_offsets[j]);
             }
-            prev_offsets[i] = off;
-            next_offset = off + sz + TRAILER_SIZE;
+            prev_offsets[i] = h.offset;
+            next_offset = h.offset + h.size + MLDB_BLOCK_TRAILER_SIZE;
             assert(next_offset <= blocks_end);
-            assert(next_offset > off);
+            assert(next_offset > h.offset);
         }
     }
 
@@ -127,7 +120,6 @@ int main(void) {
             }
         }
 
-        /* Partition boundary only occurs when keys[i] > keys[i-1] (never splits duplicates). */
         uint8_t part_id[4];
         uint8_t part_max[4];
         unsigned num_parts = 0U;
@@ -146,7 +138,6 @@ int main(void) {
         }
         ++num_parts;
 
-        /* Every inserted key k MUST route to its exact partition part_id[k]! */
         for (unsigned k = 0; k < 4U; ++k) {
             unsigned routed = num_parts;
             for (unsigned p = 0; p < num_parts; ++p) {

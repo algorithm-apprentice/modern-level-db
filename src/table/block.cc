@@ -17,92 +17,41 @@
 #include "modern_leveldb/base/bytes.h"
 #include "modern_leveldb/base/coding.h"
 #include "modern_leveldb/base/result.h"
+#include "table/block_format_kernel.h"
 
 namespace modern_leveldb {
 namespace {
 
-constexpr std::size_t Fixed32Size = sizeof(std::uint32_t);
+constexpr std::size_t Fixed32Size = MLDB_BLOCK_FIXED32_SIZE;
 constexpr std::size_t MinimumReverseCachePayloadBudget = std::size_t{4} << 10U;
-
-inline const std::byte* DecodeVarint32Fallback(const std::byte* input, const std::byte* limit,
-                                               std::uint32_t& value) noexcept {
-    value = 0;
-    for (unsigned int index = 0; index < 5; ++index) {
-        if (input == limit) {
-            return nullptr;
-        }
-        const unsigned int byte = std::to_integer<unsigned int>(*input++);
-        FoldVarintPayload(value, byte & 0x7fU, index * 7U);
-        if ((byte & 0x80U) == 0U) {
-            return input;
-        }
-    }
-    return nullptr;
-}
-
-inline const std::byte* DecodeVarint32(const std::byte* input, const std::byte* limit,
-                                       std::uint32_t& value) noexcept {
-    if (input != limit && std::to_integer<unsigned int>(*input) < 128U) {
-        value = std::to_integer<unsigned int>(*input);
-        return input + 1;
-    }
-    return DecodeVarint32Fallback(input, limit, value);
-}
-
-inline bool DecodeEntryHeader(const std::byte*& input, const std::byte* limit,
-                              std::uint32_t& shared, std::uint32_t& non_shared,
-                              std::uint32_t& value_size) noexcept {
-    if ((shared | non_shared | value_size) < 128U) {
-        input += 3;
-        return true;
-    }
-    input = DecodeVarint32(input, limit, shared);
-    if (input == nullptr) {
-        return false;
-    }
-    input = DecodeVarint32(input, limit, non_shared);
-    if (input == nullptr) {
-        return false;
-    }
-    input = DecodeVarint32(input, limit, value_size);
-    return input != nullptr;
-}
-
-inline bool HasEntryPayload(const std::byte* input, const std::byte* limit,
-                            std::uint32_t non_shared, std::uint32_t value_size) noexcept {
-    const std::size_t remaining = static_cast<std::size_t>(limit - input);
-    return std::uint64_t{non_shared} + value_size <= remaining;
-}
 
 inline const std::byte* DecodeEntryInline(const std::byte* input, const std::byte* limit,
                                           std::uint32_t& shared, std::uint32_t& non_shared,
                                           std::uint32_t& value_size) noexcept {
-    if (static_cast<std::size_t>(limit - input) < 3) {
-        return nullptr;
-    }
-
-    shared = std::to_integer<unsigned int>(input[0]);
-    non_shared = std::to_integer<unsigned int>(input[1]);
-    value_size = std::to_integer<unsigned int>(input[2]);
-    if (!DecodeEntryHeader(input, limit, shared, non_shared, value_size)) {
-        return nullptr;
-    }
-    if (!HasEntryPayload(input, limit, non_shared, value_size)) {
-        return nullptr;
-    }
-    return input;
+    const std::uint8_t* next = mldb_decode_block_entry_inline(
+        reinterpret_cast<const std::uint8_t*>(input), reinterpret_cast<const std::uint8_t*>(limit),
+        &shared, &non_shared, &value_size);
+    return reinterpret_cast<const std::byte*>(next);
 }
 
-Result<std::size_t> ReadRestartCount(
+struct RestartLayout {
+    std::size_t restart_count;
+    std::size_t entries_end;
+};
+
+Result<RestartLayout> ReadRestartLayout(
     ByteView data, std::source_location location = std::source_location::current()) {
-    if (data.size() < Fixed32Size) {
+    RestartLayout layout{};
+    const mldb_restart_status st = mldb_read_block_restart_count(
+        reinterpret_cast<const std::uint8_t*>(data.data()), data.size(), &layout.restart_count,
+        &layout.entries_end);
+    if (st == MLDB_RESTART_TOO_SHORT) {
         return std::unexpected(Error::Corruption("block is too short", location));
     }
-    const std::size_t restart_count = DecodeFixedTrusted<std::uint32_t>(data.last<Fixed32Size>());
-    if (restart_count > (data.size() - Fixed32Size) / Fixed32Size) {
+    if (st == MLDB_RESTART_INVALID_COUNT) {
         return std::unexpected(Error::Corruption("block restart count is invalid", location));
     }
-    return restart_count;
+    return layout;
 }
 
 ByteView StringBytes(const std::string& value) noexcept {
@@ -166,12 +115,11 @@ Result<Block> Block::Create(std::vector<std::byte> contents) {
 
 Result<Block> Block::Create(BlockContents contents) {
     const ByteView data = contents.data();
-    Result<std::size_t> restart_count = ReadRestartCount(data);
-    if (!restart_count.has_value()) {
-        return std::unexpected(std::move(restart_count).error());
+    Result<RestartLayout> layout = ReadRestartLayout(data);
+    if (!layout.has_value()) {
+        return std::unexpected(std::move(layout).error());
     }
-    const std::size_t entries_end = data.size() - Fixed32Size * (*restart_count + 1);
-    return Block(std::move(contents), entries_end, *restart_count);
+    return Block(std::move(contents), layout->entries_end, layout->restart_count);
 }
 
 Block Block::CreateRaw(BlockContents contents) noexcept {

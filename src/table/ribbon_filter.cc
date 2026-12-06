@@ -14,19 +14,17 @@
 
 #include "modern_leveldb/base/coding.h"
 #include "modern_leveldb/base/hash.h"
+#include "table/filter_kernel.h"
 #include "table/full_filter_probe.h"
 #include "table/ribbon_filter_probe.h"
 
 namespace modern_leveldb {
 namespace {
 
-constexpr std::uint32_t Magic = 0x3142524DU;  // "MRB1"
-constexpr std::size_t HeaderBytes = 24;
-constexpr std::uint32_t BandWidth = 64;
-constexpr std::uint8_t MaxResultBits = 16;
-constexpr std::uint64_t MaximumPayload =
-    std::numeric_limits<std::uint32_t>::max() -
-    ((std::numeric_limits<std::uint32_t>::max() - HeaderBytes) % 8U);
+constexpr std::uint32_t Magic = MLDB_RIBBON_MAGIC;  // "MRB1"
+constexpr std::size_t HeaderBytes = MLDB_RIBBON_HEADER_BYTES;
+constexpr std::uint32_t BandWidth = MLDB_RIBBON_BAND_WIDTH;
+constexpr std::uint8_t MaxResultBits = MLDB_RIBBON_MAX_RESULT_BITS;
 constexpr std::uint32_t KeyHashSeed1 = 0xbc9f1d34U;
 constexpr std::uint32_t KeyHashSeed2 = 0x9e3779b9U;
 constexpr std::uint32_t MaxBuildSeeds = 16;
@@ -62,8 +60,7 @@ RibbonRow DeriveRow(std::uint64_t pre_hash, std::uint32_t seed, std::uint32_t nu
     const std::uint64_t s = static_cast<std::uint64_t>(seed) * 0x9e3779b97f4a7c15ULL;
     const std::uint64_t h1 = Mix64(pre_hash ^ s);
     const std::uint64_t h2 = Mix64(pre_hash + s + 0x517cc1b727220a95ULL);
-    const auto start = static_cast<std::uint32_t>(
-        (std::uint64_t{static_cast<std::uint32_t>(h1)} * num_starts) >> 32U);
+    const auto start = mldb_ribbon_start_of(static_cast<std::uint32_t>(h1), num_starts);
     const std::uint64_t coeff = h2 | 1ULL;
     const auto mask = static_cast<std::uint32_t>((1U << result_bits) - 1U);
     const auto result = static_cast<std::uint16_t>((h1 >> 32U) & mask);
@@ -89,30 +86,11 @@ ribbon_filter_detail::Probe DetectRuntimeRibbonProbe() noexcept {
 namespace ribbon_filter_detail {
 
 std::uint64_t InitialSlackPercent(std::size_t key_count) noexcept {
-    if (key_count <= 32'768U) {
-        return 5;
-    }
-    if (key_count <= 131'072U) {
-        return 8;
-    }
-    if (key_count <= 524'288U) {
-        return 10;
-    }
-    return 12;
+    return mldb_ribbon_initial_slack_percent(key_count);
 }
 
 std::uint32_t NumStartsForAttempt(std::size_t key_count, std::uint32_t attempt) noexcept {
-    std::uint64_t slack_pct = InitialSlackPercent(key_count);
-    if (attempt >= 12U) {
-        slack_pct = std::max<std::uint64_t>(slack_pct + 25U, 35U);
-    } else if (attempt >= 8U) {
-        slack_pct = std::max<std::uint64_t>(slack_pct + 10U, 20U);
-    } else if (attempt >= 4U) {
-        slack_pct = std::max<std::uint64_t>(slack_pct + 4U, 12U);
-    }
-    const std::uint64_t extra = (std::uint64_t{key_count} * slack_pct + 99ULL) / 100ULL;
-    const std::uint64_t slots = std::max<std::uint64_t>(BandWidth, key_count + extra);
-    return static_cast<std::uint32_t>(slots - (BandWidth - 1U));
+    return mldb_ribbon_num_starts_for_attempt(key_count, attempt);
 }
 
 Probe SelectProbe(bool avx2_supported) noexcept {
@@ -158,7 +136,7 @@ bool ScalarMayMatch(const std::byte* base0, const std::byte* base1, std::uint64_
 }  // namespace ribbon_filter_detail
 
 bool IsRibbonFilterBlockSize(std::uint64_t size) noexcept {
-    return size >= HeaderBytes && size <= MaximumPayload && (size - HeaderBytes) % 8U == 0;
+    return mldb_is_ribbon_filter_block_size(size);
 }
 
 std::uint64_t RibbonKeyPreHash(ByteView key) noexcept {
@@ -312,11 +290,7 @@ Result<RibbonFilterReader> RibbonFilterReader::Create(BlockContents contents) {
             return std::unexpected(Error::Corruption("empty ribbon filter layout is invalid"));
         }
     } else {
-        const std::uint64_t active_slots = std::uint64_t{num_starts} + (BandWidth - 1U);
-        const std::uint64_t min_blocks = (active_slots + BandWidth - 1U) / BandWidth;
-        const std::uint64_t expected_size =
-            HeaderBytes + std::uint64_t{num_blocks} * std::uint64_t{result_bits} * 8ULL;
-        if (num_blocks < min_blocks || expected_size != data.size()) {
+        if (!mldb_ribbon_geometry_valid(data.size(), num_starts, num_blocks, result_bits)) {
             return std::unexpected(Error::Corruption("ribbon filter block count is invalid"));
         }
     }
@@ -361,7 +335,8 @@ bool RibbonFilterReader::KeyMayMatch(ByteView data, const RibbonFilterMetadata& 
     const std::uint64_t hi_mask = bit_off == 0 ? 0ULL : (row.coeff >> (64U - bit_off));
 
     const std::size_t stride = std::size_t{metadata.result_bits} * sizeof(std::uint64_t);
-    const std::byte* const base0 = data.data() + HeaderBytes + block * stride;
+    const std::byte* const base0 =
+        data.data() + mldb_ribbon_block_byte_offset(block, metadata.result_bits);
     const std::byte* const base1 = base0 + stride;
     return metadata.probe(base0, base1, lo_mask, hi_mask, row.result, metadata.result_bits);
 }

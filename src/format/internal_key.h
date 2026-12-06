@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "base/coding_internal.h"
+#include "format/internal_key_kernel.h"
 #include "modern_leveldb/base/bytes.h"
 #include "modern_leveldb/base/coding.h"
 #include "modern_leveldb/base/comparator.h"
@@ -24,24 +25,23 @@ using SequenceNumber = std::uint64_t;
 // holds a 56-bit sequence and an 8-bit kind. Comparison orders user keys ascending
 // and numeric trailers descending, so a snapshot seek finds the newest visible entry.
 // See docs/learning/02-bytes-and-formats.md and docs/learning/03-memory-and-mvcc.md.
-inline constexpr SequenceNumber MaxSequenceNumber = (std::uint64_t{1} << 56U) - 1U;
-inline constexpr std::size_t InternalKeyTrailerSize = 8;
+inline constexpr SequenceNumber MaxSequenceNumber = MLDB_MAX_SEQUENCE_NUMBER;
+inline constexpr std::size_t InternalKeyTrailerSize = MLDB_INTERNAL_KEY_TRAILER_SIZE;
 
 enum class ValueKind : std::uint8_t {
-    Deletion = 0,
-    Value = 1,
-    RangeDeletion = 7,
+    Deletion = MLDB_VALUE_KIND_DELETION,
+    Value = MLDB_VALUE_KIND_VALUE,
+    RangeDeletion = MLDB_VALUE_KIND_RANGE_DELETION,
 };
 
 inline constexpr ValueKind SeekValueKind = ValueKind::Value;
 
 [[nodiscard]] constexpr bool IsValidValueKind(ValueKind kind) noexcept {
-    return kind == ValueKind::Deletion || kind == ValueKind::Value ||
-           kind == ValueKind::RangeDeletion;
+    return mldb_is_valid_value_kind(static_cast<std::uint8_t>(kind));
 }
 
 [[nodiscard]] constexpr bool ValueKindHasValuePayload(ValueKind kind) noexcept {
-    return kind == ValueKind::Value || kind == ValueKind::RangeDeletion;
+    return mldb_value_kind_has_payload(static_cast<std::uint8_t>(kind));
 }
 
 [[nodiscard]] constexpr ValueKind DecodeValueKind(std::byte encoded) noexcept {
@@ -57,15 +57,15 @@ inline constexpr ValueKind SeekValueKind = ValueKind::Value;
 
 [[nodiscard]] constexpr std::uint64_t PackInternalKeyTrailer(SequenceNumber sequence,
                                                              ValueKind kind) noexcept {
-    return (sequence << 8U) | static_cast<std::uint8_t>(kind);
+    return mldb_pack_internal_key_trailer(sequence, static_cast<std::uint8_t>(kind));
 }
 
 [[nodiscard]] constexpr SequenceNumber DecodeInternalKeySequence(std::uint64_t trailer) noexcept {
-    return trailer >> 8U;
+    return mldb_decode_internal_key_sequence(trailer);
 }
 
 [[nodiscard]] constexpr ValueKind DecodeInternalKeyValueKind(std::uint64_t trailer) noexcept {
-    return DecodeValueKind(static_cast<std::byte>(trailer & 0xffU));
+    return DecodeValueKind(static_cast<std::byte>(mldb_decode_internal_key_value_kind(trailer)));
 }
 
 // Requires a complete internal-key trailer.

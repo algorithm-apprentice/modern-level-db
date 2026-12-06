@@ -594,6 +594,7 @@ TEST(WriteBatchReaderTest, RejectsUnknownAndTruncatedRecords) {
     const std::vector<std::pair<std::vector<std::byte>, std::string_view>> malformed{
         {Bytes({0x02}), "write batch has an unknown value kind"},
         {Bytes({0x01, 0x80}), "truncated varint"},
+        {Bytes({0x01, 0x80, 0x80, 0x80, 0x80, 0x80}), "varint overflow"},
         {Bytes({0x00, 0x03, 0x61, 0x62}), "truncated length-prefixed value"},
         {Bytes({0x01, 0x00, 0x80}), "truncated varint"},
         {Bytes({0x01, 0x00, 0x03, 0x61, 0x62}), "truncated length-prefixed value"},

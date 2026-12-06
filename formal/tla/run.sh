@@ -60,13 +60,19 @@ if [ "$WITH_TRACE" = "1" ]; then
     -DCMAKE_CXX_COMPILER="${CXX:-g++-13}"
   cmake --build "$TRACE_BUILD" --target modern_leveldb_tla_trace_emitter --parallel
 
-  TRACE_RUN_DIR="$WORK_DIR/trace_ok"
-  mkdir -p "$TRACE_RUN_DIR"
-  cp "$TLA_DIR/CrashRecoveryTrace.tla" "$TLA_DIR/CrashRecoveryTrace.cfg" "$TRACE_RUN_DIR/"
-  "$TRACE_BUILD/modern_leveldb_tla_trace_emitter" "$TRACE_RUN_DIR/TraceData.tla"
+  TRACE_LIVE_DIR="$WORK_DIR/trace_live"
+  TRACE_REPAIR_DIR="$WORK_DIR/trace_repair"
+  mkdir -p "$TRACE_LIVE_DIR" "$TRACE_REPAIR_DIR"
+  cp "$TLA_DIR/CrashRecoveryTrace.tla" "$TLA_DIR/CrashRecoveryTrace.cfg" "$TRACE_LIVE_DIR/"
+  cp "$TLA_DIR/CrashRecoveryTrace.tla" "$TLA_DIR/CrashRecoveryTrace.cfg" "$TRACE_REPAIR_DIR/"
+  "$TRACE_BUILD/modern_leveldb_tla_trace_emitter" \
+    "$TRACE_LIVE_DIR/TraceData.tla" "$TRACE_REPAIR_DIR/TraceData.tla"
 
-  echo ">>> [TLC] Validating real C++ DatabaseEngine trace against CrashRecoveryTrace.tla"
-  run_tlc "$TRACE_RUN_DIR" "CrashRecoveryTrace.cfg" "CrashRecoveryTrace.tla" "$WORK_DIR/meta_trace" | tail -n 12
+  echo ">>> [TLC] Validating real C++ DatabaseEngine trace (DeleteRange + parallel subcompactions + Ribbon)"
+  run_tlc "$TRACE_LIVE_DIR" "CrashRecoveryTrace.cfg" "CrashRecoveryTrace.tla" "$WORK_DIR/meta_trace_live" | tail -n 12
+
+  echo ">>> [TLC] Validating real C++ RepairDatabaseEngine disaster-recovery trace"
+  run_tlc "$TRACE_REPAIR_DIR" "CrashRecoveryTrace.cfg" "CrashRecoveryTrace.tla" "$WORK_DIR/meta_trace_repair" | tail -n 12
 fi
 
 if [ "$SELF_TEST" = "1" ]; then
@@ -115,6 +121,14 @@ if [ "$SELF_TEST" = "1" ]; then
   cp "$TLA_DIR/CrashRecoveryTraceBadData.tla" "$BAD_TRACE_DIR/TraceData.tla"
   check_negative "CrashRecoveryTrace corrupted trace missing SyncDirectory before CURRENT rename" \
     "$BAD_TRACE_DIR" "CrashRecoveryTrace.cfg" "CrashRecoveryTrace.tla" "$WORK_DIR/meta_bug5" \
+    "Invariant Inv_NoBarrierViolation is violated"
+
+  BAD_TBL_TRACE_DIR="$WORK_DIR/trace_bad_tbl"
+  mkdir -p "$BAD_TBL_TRACE_DIR"
+  cp "$TLA_DIR/CrashRecoveryTrace.tla" "$TLA_DIR/CrashRecoveryTrace.cfg" "$BAD_TBL_TRACE_DIR/"
+  cp "$TLA_DIR/CrashRecoveryTraceBadTableData.tla" "$BAD_TBL_TRACE_DIR/TraceData.tla"
+  check_negative "CrashRecoveryTrace corrupted trace publishing unsynced SSTable via CURRENT rename" \
+    "$BAD_TBL_TRACE_DIR" "CrashRecoveryTrace.cfg" "CrashRecoveryTrace.tla" "$WORK_DIR/meta_bug6" \
     "Invariant Inv_NoBarrierViolation is violated"
 fi
 

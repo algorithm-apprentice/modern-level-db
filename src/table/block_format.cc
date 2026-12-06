@@ -17,11 +17,15 @@
 #include "modern_leveldb/base/coding.h"
 #include "modern_leveldb/base/crc32c.h"
 #include "modern_leveldb/base/result.h"
+#include "table/block_format_kernel.h"
 
 namespace modern_leveldb {
 namespace {
 
-constexpr std::size_t FooterHandlesSize = 2 * BlockHandleMaxEncodedSize;
+static_assert(BlockTrailerSize == MLDB_BLOCK_TRAILER_SIZE);
+static_assert(BlockHandleMaxEncodedSize == MLDB_BLOCK_HANDLE_MAX_SIZE);
+static_assert(FooterSize == MLDB_FOOTER_SIZE);
+static_assert(TableMagicNumber == MLDB_TABLE_MAGIC_NUMBER);
 
 struct StoredBlock {
     ByteView contents;
@@ -68,27 +72,6 @@ Result<StoredBlock> ValidateStoredBlock(ByteView stored) {
     };
 }
 
-Result<Footer> DecodeFooterHandles(ByteView& handles) {
-    const Result<BlockHandle> metaindex = ConsumeBlockHandle(handles);
-    if (!metaindex.has_value()) {
-        return std::unexpected(metaindex.error());
-    }
-    const Result<BlockHandle> index = ConsumeBlockHandle(handles);
-    if (!index.has_value()) {
-        return std::unexpected(index.error());
-    }
-    return Footer{.metaindex = *metaindex, .index = *index};
-}
-
-bool PaddingIsZero(ByteView padding) noexcept {
-    for (const std::byte value : padding) {
-        if (value != std::byte{0}) {
-            return false;
-        }
-    }
-    return true;
-}
-
 }  // namespace
 
 BlockContents BlockContents::Owned(std::vector<std::byte> contents) noexcept {
@@ -122,17 +105,18 @@ void AppendBlockHandle(std::vector<std::byte>& output, BlockHandle handle) {
 }
 
 Result<BlockHandle> ConsumeBlockHandle(ByteView& input) {
-    ByteView remaining = input;
-    const Result<std::uint64_t> offset = ConsumeVarint64(remaining);
-    if (!offset.has_value()) {
+    const auto* ptr = reinterpret_cast<const std::uint8_t*>(input.data());
+    std::size_t rem = input.size();
+    mldb_block_handle out{};
+    const mldb_block_handle_status st = mldb_consume_block_handle(&ptr, &rem, &out);
+    if (st == MLDB_HANDLE_BAD_OFFSET) {
         return std::unexpected(Error::Corruption("block handle offset is malformed"));
     }
-    const Result<std::uint64_t> size = ConsumeVarint64(remaining);
-    if (!size.has_value()) {
+    if (st == MLDB_HANDLE_BAD_SIZE) {
         return std::unexpected(Error::Corruption("block handle size is malformed"));
     }
-    input = remaining;
-    return BlockHandle{.offset = *offset, .size = *size};
+    input = ByteView(reinterpret_cast<const std::byte*>(ptr), rem);
+    return BlockHandle{.offset = out.offset, .size = out.size};
 }
 
 std::array<std::byte, FooterSize> EncodeFooter(const Footer& footer) {
@@ -147,19 +131,25 @@ std::array<std::byte, FooterSize> EncodeFooter(const Footer& footer) {
 }
 
 Result<Footer> DecodeFooter(std::span<const std::byte, FooterSize> encoded) {
-    if (DecodeFixedTrusted<std::uint64_t>(encoded.last<sizeof(TableMagicNumber)>()) !=
-        TableMagicNumber) {
+    mldb_footer raw{};
+    const mldb_footer_status st =
+        mldb_decode_footer(reinterpret_cast<const std::uint8_t*>(encoded.data()), &raw);
+    if (st == MLDB_FOOTER_BAD_MAGIC) {
         return std::unexpected(Error::Corruption("table footer has a bad magic number"));
     }
-    ByteView handles = encoded.first<FooterHandlesSize>();
-    Result<Footer> footer = DecodeFooterHandles(handles);
-    if (!footer.has_value()) {
-        return std::unexpected(std::move(footer).error());
+    if (st == MLDB_FOOTER_BAD_OFFSET) {
+        return std::unexpected(Error::Corruption("block handle offset is malformed"));
     }
-    if (!PaddingIsZero(handles)) {
+    if (st == MLDB_FOOTER_BAD_SIZE) {
+        return std::unexpected(Error::Corruption("block handle size is malformed"));
+    }
+    if (st == MLDB_FOOTER_NONZERO_PADDING) {
         return std::unexpected(Error::Corruption("table footer has nonzero padding"));
     }
-    return *footer;
+    return Footer{
+        .metaindex = BlockHandle{.offset = raw.metaindex.offset, .size = raw.metaindex.size},
+        .index = BlockHandle{.offset = raw.index.offset, .size = raw.index.size},
+    };
 }
 
 std::array<std::byte, BlockTrailerSize> EncodeBlockTrailer(ByteView contents,
