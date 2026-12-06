@@ -46,6 +46,7 @@ add_executable(
   unit/engine/iterators_test.cc
   unit/engine/lookup_test.cc
   unit/engine/maintenance_test.cc
+  unit/engine/modern_architecture_regression_test.cc
   unit/engine/rate_limiter_test.cc
   unit/engine/read_worker_pool_test.cc
   unit/engine/recovery_test.cc
