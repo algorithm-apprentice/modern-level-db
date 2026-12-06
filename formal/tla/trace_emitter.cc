@@ -89,20 +89,29 @@ class TracingFileSystem final : public FileSystem {
 public:
     explicit TracingFileSystem(const test_support::CrashImage& image = {}) : inner_(image) {}
 
-    [[nodiscard]] test_support::CrashImage DurableImage() const { return inner_.DurableImage(); }
-    [[nodiscard]] const std::vector<TraceEvent>& events() const { return events_; }
+    [[nodiscard]] test_support::CrashImage DurableImage() const {
+        const std::lock_guard guard(mutex_);
+        return inner_.DurableImage();
+    }
+    [[nodiscard]] std::vector<TraceEvent> events() const {
+        const std::lock_guard guard(mutex_);
+        return events_;
+    }
 
     Result<std::unique_ptr<SequentialFile>> OpenSequential(
         const std::filesystem::path& path) override {
+        const std::lock_guard guard(mutex_);
         return inner_.OpenSequential(path);
     }
 
     Result<std::unique_ptr<RandomAccessFile>> OpenRandomAccess(
         const std::filesystem::path& path, std::optional<std::uint64_t> expected_size) override {
+        const std::lock_guard guard(mutex_);
         return inner_.OpenRandomAccess(path, expected_size);
     }
 
     Result<std::unique_ptr<WritableFile>> OpenWritable(const std::filesystem::path& path) override {
+        const std::lock_guard guard(mutex_);
         auto opened = inner_.OpenWritable(path);
         if (!opened.has_value()) {
             return opened;
@@ -111,56 +120,68 @@ public:
             const std::string name = path.filename().string();
             std::uint64_t num = 0;
             const std::string kind = FileKindString(path.filename(), num);
-            Record({.op = "OPEN",
-                    .path = name,
-                    .kind = kind,
-                    .num = num,
-                    .man_target = 0,
-                    .man_name = ""});
+            events_.push_back({.op = "OPEN",
+                               .path = name,
+                               .kind = kind,
+                               .num = num,
+                               .man_target = 0,
+                               .man_name = ""});
         }
         return std::make_unique<TracingWritableFile>(*this, path, std::move(*opened));
     }
 
     Result<std::unique_ptr<WritableFile>> OpenAppendable(
         const std::filesystem::path& path) override {
+        const std::lock_guard guard(mutex_);
         return inner_.OpenAppendable(path);
     }
 
     Result<bool> FileExists(const std::filesystem::path& path) const override {
+        const std::lock_guard guard(mutex_);
         return inner_.FileExists(path);
     }
 
     Result<std::vector<std::filesystem::path>> ListDirectory(
         const std::filesystem::path& path) const override {
+        const std::lock_guard guard(mutex_);
         return inner_.ListDirectory(path);
     }
 
     Result<std::uint64_t> FileSize(const std::filesystem::path& path) const override {
+        const std::lock_guard guard(mutex_);
         return inner_.FileSize(path);
     }
 
-    Status CreateDir(const std::filesystem::path& path) override { return inner_.CreateDir(path); }
+    Status CreateDir(const std::filesystem::path& path) override {
+        const std::lock_guard guard(mutex_);
+        return inner_.CreateDir(path);
+    }
 
     Status RemoveFile(const std::filesystem::path& path) override {
+        const std::lock_guard guard(mutex_);
         const Status status = inner_.RemoveFile(path);
         if (status.has_value() && path.parent_path() == std::filesystem::path("db")) {
             const std::string name = path.filename().string();
             std::uint64_t num = 0;
             const std::string kind = FileKindString(path.filename(), num);
-            Record({.op = "REMOVE",
-                    .path = name,
-                    .kind = kind,
-                    .num = num,
-                    .man_target = 0,
-                    .man_name = ""});
+            events_.push_back({.op = "REMOVE",
+                               .path = name,
+                               .kind = kind,
+                               .num = num,
+                               .man_target = 0,
+                               .man_name = ""});
         }
         return status;
     }
 
-    Status RemoveDir(const std::filesystem::path& path) override { return inner_.RemoveDir(path); }
+    Status RemoveDir(const std::filesystem::path& path) override {
+        const std::lock_guard guard(mutex_);
+        return inner_.RemoveDir(path);
+    }
 
     Status RenameFile(const std::filesystem::path& source,
                       const std::filesystem::path& destination) override {
+        const std::lock_guard guard(mutex_);
         const std::string src_name = source.filename().string();
         const std::string dst_name = destination.filename().string();
         std::uint64_t man_target = 0;
@@ -181,39 +202,41 @@ public:
             std::uint64_t num = 0;
             const std::string kind = FileKindString(source.filename(), num);
             if (dst_name == "CURRENT" && destination.parent_path() == std::filesystem::path("db")) {
-                Record({.op = "RENAME_CURRENT",
-                        .path = src_name,
-                        .kind = kind,
-                        .num = num,
-                        .man_target = man_target,
-                        .man_name = man_name});
+                events_.push_back({.op = "RENAME_CURRENT",
+                                   .path = src_name,
+                                   .kind = kind,
+                                   .num = num,
+                                   .man_target = man_target,
+                                   .man_name = man_name});
             } else if (destination.parent_path() != std::filesystem::path("db")) {
                 // RepairDatabase archival out of `db/` into `db/lost/`.
-                Record({.op = "ARCHIVE",
-                        .path = src_name,
-                        .kind = kind,
-                        .num = num,
-                        .man_target = 0,
-                        .man_name = ""});
+                events_.push_back({.op = "ARCHIVE",
+                                   .path = src_name,
+                                   .kind = kind,
+                                   .num = num,
+                                   .man_target = 0,
+                                   .man_name = ""});
             }
         }
         return status;
     }
 
     Status SyncDirectory(const std::filesystem::path& path) override {
+        const std::lock_guard guard(mutex_);
         const Status status = inner_.SyncDirectory(path);
         if (status.has_value() && path == std::filesystem::path("db")) {
-            Record({.op = "SYNC_DIR",
-                    .path = "db",
-                    .kind = "DIR",
-                    .num = 0,
-                    .man_target = 0,
-                    .man_name = ""});
+            events_.push_back({.op = "SYNC_DIR",
+                               .path = "db",
+                               .kind = "DIR",
+                               .num = 0,
+                               .man_target = 0,
+                               .man_name = ""});
         }
         return status;
     }
 
     Result<std::unique_ptr<FileLock>> LockFile(const std::filesystem::path& path) override {
+        const std::lock_guard guard(mutex_);
         return inner_.LockFile(path);
     }
 
@@ -224,11 +247,21 @@ private:
                             std::unique_ptr<WritableFile> file)
             : owner_(owner), path_(std::move(path)), file_(std::move(file)) {}
 
-        Status Append(ByteView data) override { return file_->Append(data); }
-        Status Flush() override { return file_->Flush(); }
-        Status Close() override { return file_->Close(); }
+        Status Append(ByteView data) override {
+            const std::lock_guard guard(owner_.mutex_);
+            return file_->Append(data);
+        }
+        Status Flush() override {
+            const std::lock_guard guard(owner_.mutex_);
+            return file_->Flush();
+        }
+        Status Close() override {
+            const std::lock_guard guard(owner_.mutex_);
+            return file_->Close();
+        }
 
         Status Sync() override {
+            const std::lock_guard guard(owner_.mutex_);
             const Status status = file_->Sync();
             if (status.has_value() && path_.parent_path() == std::filesystem::path("db")) {
                 const std::string name = path_.filename().string();
@@ -247,12 +280,12 @@ private:
                         }
                     }
                 }
-                owner_.Record({.op = "SYNC_FILE",
-                               .path = name,
-                               .kind = kind,
-                               .num = num,
-                               .man_target = man_target,
-                               .man_name = man_name});
+                owner_.events_.push_back({.op = "SYNC_FILE",
+                                          .path = name,
+                                          .kind = kind,
+                                          .num = num,
+                                          .man_target = man_target,
+                                          .man_name = man_name});
             }
             return status;
         }
@@ -262,11 +295,6 @@ private:
         std::filesystem::path path_;
         std::unique_ptr<WritableFile> file_;
     };
-
-    void Record(TraceEvent event) {
-        const std::lock_guard guard(mutex_);
-        events_.push_back(std::move(event));
-    }
 
     test_support::CrashFileSystem inner_;
     mutable std::mutex mutex_;
